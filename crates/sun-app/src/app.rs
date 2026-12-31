@@ -15,7 +15,7 @@ use sun_core::config::{
     group_depth, group_leaf, group_parent, group_within, known_hosts_path, normalize_group,
     AuthMethod, Profile, ProfileStore,
 };
-use sun_core::control::DEFAULT_CONTROL_PORT;
+use sun_core::control::{sftp_overwrite, DEFAULT_CONTROL_PORT};
 use sun_core::mcp::{
     cli_command_snippet, client_configured_transport, codex_toml_snippet, configure_client,
     http_json_snippet, http_url, mcp_binary_command, redact_audit_value, sse_json_snippet, sse_url,
@@ -45,6 +45,7 @@ const TOP_BAR_H: f32 = 48.0;
 /// 左侧导航栏宽度。
 const SIDEBAR_W: f32 = 190.0;
 /// macOS 红绿灯占用的顶栏左侧空间。
+#[cfg(target_os = "macos")]
 const MAC_TRAFFIC_LIGHTS_W: f32 = 74.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +112,34 @@ struct SftpSession {
     cmd_rx: Option<UnboundedReceiver<SftpRequest>>,
     ev_tx: Option<UnboundedSender<SftpResponse>>,
     ev_rx: UnboundedReceiver<SftpResponse>,
+}
+
+impl SftpSession {
+    fn matches_profile(&self, p: &Profile) -> bool {
+        self.profile.id == p.id
+            && self.profile.host == p.host
+            && self.profile.port == p.port
+            && self.profile.username == p.username
+    }
+
+    fn handle_response(&mut self, resp: SftpResponse) {
+        if matches!(self.status, TabStatus::Failed(_) | TabStatus::Closed(_)) {
+            return;
+        }
+        if resp.id == 0 && self.status == TabStatus::Connecting {
+            match &resp.event {
+                sftp::SftpEvent::Listed { .. } => self.status = TabStatus::Connected,
+                sftp::SftpEvent::Error { message, .. } => {
+                    self.status = TabStatus::Failed(message.clone());
+                    let _ = self.ssh_cmd_tx.send(SessionCommand::Disconnect);
+                }
+                _ => {}
+            }
+        }
+        if let Some(follow) = self.panel.handle_response(resp) {
+            let _ = dispatch_sftp_session(self, follow);
+        }
+    }
 }
 
 struct HostKeyPrompt {
@@ -376,6 +405,7 @@ pub struct SunApp {
     sftp_new_folder: bool,
     sftp_new_folder_name: String,
     sftp_confirm_delete: Option<String>,
+    sftp_overwrite: Option<(Uuid, SftpCommand, String)>,
     sftp_local_sort: SortState,
     sftp_remote_sort: SortState,
     sftp_session: Option<SftpSession>,
@@ -397,6 +427,57 @@ pub struct SunApp {
     mcp_audit_expanded: BTreeSet<u64>,
     mcp_audit_collapsed_conns: BTreeSet<u64>,
     mcp_disconnected_collapsed: bool,
+}
+
+/// 先解析显式字段，避免同一地址下排在前面的账号抢先匹配。
+fn quick_connect_profile(input: &str, profiles: &[Profile]) -> Result<(Profile, bool), String> {
+    let q = input.strip_prefix("ssh ").unwrap_or(input).trim();
+    let (user, addr) = match q.rsplit_once('@') {
+        Some(("", _)) => return Err("请输入用户名".into()),
+        Some((user, addr)) => (Some(user), addr),
+        None => (None, q),
+    };
+    let parse_port = |raw: &str| {
+        raw.parse::<u16>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| "端口必须是 1 到 65535 的整数".to_string())
+    };
+    let (host, port) = if let Some(ip) = addr.strip_prefix('[') {
+        let (ip, suffix) = ip.split_once(']').ok_or("IPv6 地址缺少右括号")?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(parse_port(
+                suffix.strip_prefix(':').ok_or("IPv6 端口格式错误")?,
+            )?)
+        };
+        (ip, port)
+    } else if addr.matches(':').count() == 1 {
+        let (host, port) = addr.split_once(':').unwrap();
+        (host, Some(parse_port(port)?))
+    } else {
+        (addr, None)
+    };
+    if host.trim().is_empty() {
+        return Err("请输入主机地址或 user@hostname".into());
+    }
+
+    let mut matches = profiles.iter().filter(|p| {
+        (p.host.eq_ignore_ascii_case(host)
+            || (user.is_none() && port.is_none() && p.name.eq_ignore_ascii_case(q)))
+            && user.is_none_or(|u| p.username == u)
+            && port.is_none_or(|n| p.port == n)
+    });
+    if let Some(saved) = matches.next() {
+        if matches.next().is_some() {
+            return Err("匹配到多个主机配置，请指定用户名和端口或从列表选择".into());
+        }
+        return Ok((saved.clone(), true));
+    }
+    let mut profile = Profile::new(host, host, user.unwrap_or("root"));
+    profile.port = port.unwrap_or(22);
+    Ok((profile, false))
 }
 
 fn validate_ssh_port(value: &Value) -> Result<u16, String> {
@@ -593,94 +674,25 @@ fn build_profile_from_args(existing: Option<Profile>, args: &Value) -> Result<Pr
 
 impl SunApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install(&cc.egui_ctx);
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("sun-net")
-            .build()
-            .expect("创建 tokio 运行时失败");
-
-        let telemetry = ControlTelemetry::new();
-        let mcp_settings = McpSettings::load();
-        let mcp_port_input = mcp_settings.port.to_string();
-        let (control, mcp_error) = if control::env_control_forced() {
-            let port = sun_core::control::control_port();
-            match control::start_on_port(cc.egui_ctx.clone(), port, Arc::clone(&telemetry)) {
-                Ok(srv) => (Some(srv), None),
-                Err(e) => {
-                    eprintln!("[control] {e}");
-                    (None, Some(e))
-                }
-            }
-        } else if mcp_settings.enabled {
-            match control::start_on_port(
-                cc.egui_ctx.clone(),
-                mcp_settings.port,
-                Arc::clone(&telemetry),
-            ) {
-                Ok(srv) => (Some(srv), None),
-                Err(e) => {
-                    eprintln!("[control] {e}");
-                    (None, Some(e))
-                }
-            }
+        let mut app = Self::with_store(
+            cc.egui_ctx.clone(),
+            ProfileStore::load(),
+            McpSettings::load(),
+        );
+        let port = if control::env_control_forced() {
+            Some(sun_core::control::control_port())
         } else {
-            (None, None)
+            app.mcp_settings.enabled.then_some(app.mcp_settings.port)
         };
-
-        let mut app = SunApp {
-            ctx: cc.egui_ctx.clone(),
-            rt,
-            store: ProfileStore::load(),
-            tabs: Vec::new(),
-            active: None,
-            editor: None,
-            host_key_prompt: None,
-            host_key_queue: VecDeque::new(),
-            mcp_auth_prompt: None,
-            mcp_auth_queue: VecDeque::new(),
-            mcp_pending_connect_brave: BTreeSet::new(),
-            password_prompt: None,
-            sidebar_search: String::new(),
-            toast: None,
-            control,
-            view: View::Hosts,
-            host_group_filter: None,
-            terminal_theme: 0,
-            terminal_font_size: 14.0,
-            terminal_settings_open: false,
-            known_hosts_cache: None,
-            keychain_cache: None,
-            sftp_local_dir: dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
-            sftp_local_entries: Vec::new(),
-            sftp_local_selected: None,
-            sftp_local_loaded: false,
-            sftp_new_folder: false,
-            sftp_new_folder_name: String::new(),
-            sftp_confirm_delete: None,
-            sftp_local_sort: SortState::default(),
-            sftp_remote_sort: SortState::default(),
-            sftp_session: None,
-            sftp_selecting_host: true,
-            sftp_host_search: String::new(),
-            mcp_settings,
-            mcp_sub_tab: McpSubTab::Server,
-            mcp_port_input,
-            mcp_error,
-            mcp_client_statuses: None,
-            mcp_auto_transport: McpTransport::Http,
-            mcp_manual_format: McpManualFormat::HttpJson,
-            mcp_tool_search: String::new(),
-            mcp_collapsed_groups: BTreeSet::new(),
-            telemetry,
-            mcp_audit_search: String::new(),
-            mcp_audit_status_filter: AuditStatusFilter::All,
-            mcp_audit_conn_filter: None,
-            mcp_audit_expanded: BTreeSet::new(),
-            mcp_audit_collapsed_conns: BTreeSet::new(),
-            mcp_disconnected_collapsed: false,
-        };
+        if let Some(port) = port {
+            match control::start_on_port(app.ctx.clone(), port, Arc::clone(&app.telemetry)) {
+                Ok(srv) => app.control = Some(srv),
+                Err(e) => {
+                    eprintln!("[control] {e}");
+                    app.mcp_error = Some(e);
+                }
+            }
+        }
 
         // 测试钩子：启动时自动连接指定主机（按 id / 名称 / 主机地址匹配）。
         if let Ok(target) = std::env::var("SUN_SHELL_AUTOCONNECT") {
@@ -702,6 +714,72 @@ impl SunApp {
         app
     }
 
+    fn with_store(ctx: egui::Context, store: ProfileStore, mcp_settings: McpSettings) -> Self {
+        theme::install(&ctx);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("sun-net")
+            .build()
+            .expect("创建 tokio 运行时失败");
+
+        let telemetry = ControlTelemetry::new();
+        let mcp_port_input = mcp_settings.port.to_string();
+        SunApp {
+            ctx,
+            rt,
+            store,
+            tabs: Vec::new(),
+            active: None,
+            editor: None,
+            host_key_prompt: None,
+            host_key_queue: VecDeque::new(),
+            mcp_auth_prompt: None,
+            mcp_auth_queue: VecDeque::new(),
+            mcp_pending_connect_brave: BTreeSet::new(),
+            password_prompt: None,
+            sidebar_search: String::new(),
+            toast: None,
+            control: None,
+            view: View::Hosts,
+            host_group_filter: None,
+            terminal_theme: 0,
+            terminal_font_size: 14.0,
+            terminal_settings_open: false,
+            known_hosts_cache: None,
+            keychain_cache: None,
+            sftp_local_dir: dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
+            sftp_local_entries: Vec::new(),
+            sftp_local_selected: None,
+            sftp_local_loaded: false,
+            sftp_new_folder: false,
+            sftp_new_folder_name: String::new(),
+            sftp_confirm_delete: None,
+            sftp_overwrite: None,
+            sftp_local_sort: SortState::default(),
+            sftp_remote_sort: SortState::default(),
+            sftp_session: None,
+            sftp_selecting_host: true,
+            sftp_host_search: String::new(),
+            mcp_settings,
+            mcp_sub_tab: McpSubTab::Server,
+            mcp_port_input,
+            mcp_error: None,
+            mcp_client_statuses: None,
+            mcp_auto_transport: McpTransport::Http,
+            mcp_manual_format: McpManualFormat::HttpJson,
+            mcp_tool_search: String::new(),
+            mcp_collapsed_groups: BTreeSet::new(),
+            telemetry,
+            mcp_audit_search: String::new(),
+            mcp_audit_status_filter: AuditStatusFilter::All,
+            mcp_audit_conn_filter: None,
+            mcp_audit_expanded: BTreeSet::new(),
+            mcp_audit_collapsed_conns: BTreeSet::new(),
+            mcp_disconnected_collapsed: false,
+        }
+    }
+
     fn toast(&mut self, text: impl Into<String>, error: bool) {
         self.toast = Some(Toast {
             text: text.into(),
@@ -716,6 +794,7 @@ impl SunApp {
 
     /// 打开新建 / 编辑主机抽屉，并注入已有分组列表（供分组下拉选择）。
     fn open_editor(&mut self, editor: ProfileEditor) {
+        self.view = View::Hosts;
         self.editor = Some(editor.with_groups(self.store.all_groups()));
     }
 
@@ -753,6 +832,15 @@ impl SunApp {
         self.rt
             .spawn(ssh::run_session(params, cmd_rx, ev_tx, notify));
 
+        self.attach_tab(profile, cmd_tx, ev_rx)
+    }
+
+    fn attach_tab(
+        &mut self,
+        profile: Profile,
+        cmd_tx: UnboundedSender<SessionCommand>,
+        ev_rx: UnboundedReceiver<SessionEvent>,
+    ) -> Uuid {
         let tab_id = Uuid::new_v4();
         self.tabs.push(Tab {
             id: tab_id,
@@ -832,6 +920,7 @@ impl SunApp {
     }
 
     fn disconnect_sftp(&mut self) {
+        self.sftp_overwrite = None;
         if let Some(old) = self.sftp_session.take() {
             self.cancel_host_key_prompts(old.id);
             let _ = old.ssh_cmd_tx.send(SessionCommand::Disconnect);
@@ -895,20 +984,17 @@ impl SunApp {
         self.host_key_queue = retained;
     }
 
-    /// 保存配置并同步到已打开的标签页。
-    fn save_profile(&mut self, profile: Profile) -> Profile {
-        self.store.upsert(profile.clone());
-        if let Err(e) = self.store.save() {
-            self.toast(format!("保存配置失败：{e}"), true);
-        } else {
-            self.toast("连接配置已保存", false);
-        }
-        for tab in &mut self.tabs {
-            if tab.profile.id == profile.id {
-                tab.profile = profile.clone();
-            }
-        }
-        profile
+    /// 活动标签保留建立连接时的目标，编辑和重连时才读取新配置。
+    fn save_profile(&mut self, profile: Profile) -> Result<Profile, String> {
+        self.store
+            .upsert_and_save(profile.clone())
+            .map_err(|e| format!("保存配置失败：{e:#}"))?;
+        self.toast("连接配置已保存", false);
+        Ok(profile)
+    }
+
+    fn latest_profile(&self, snapshot: &Profile) -> Profile {
+        self.store.get(&snapshot.id).unwrap_or(snapshot).clone()
     }
 
     // ------------------------------------------------------------------
@@ -1034,7 +1120,7 @@ impl SunApp {
                         warnings.push(message);
                     }
                     SessionEvent::Connected { handle } => {
-                        sess.status = TabStatus::Connected;
+                        // SSH 认证成功后仍需等待 SFTP 初始化及首次目录读取。
                         if let (Some(cmd_rx), Some(ev_tx)) = (sess.cmd_rx.take(), sess.ev_tx.take())
                         {
                             sess.panel.begin_init();
@@ -1047,7 +1133,9 @@ impl SunApp {
                     }
                     SessionEvent::Data(_) => {}
                     SessionEvent::Closed { reason } => {
-                        sess.status = TabStatus::Closed(reason.clone());
+                        if !matches!(sess.status, TabStatus::Failed(_)) {
+                            sess.status = TabStatus::Closed(reason.clone());
+                        }
                         sess.panel.loading = false;
                         sess.panel.operation_pending = false;
                         sess.panel.progress = None;
@@ -1065,9 +1153,12 @@ impl SunApp {
                 }
             }
             while let Ok(resp) = sess.ev_rx.try_recv() {
-                if let Some(follow) = sess.panel.handle_response(resp) {
-                    let _ = dispatch_sftp_session(sess, follow);
+                if let sftp::SftpEvent::Downloaded { local, .. } = &resp.event {
+                    if local.parent() == Some(self.sftp_local_dir.as_path()) {
+                        self.sftp_local_loaded = false;
+                    }
                 }
+                sess.handle_response(resp);
             }
         }
 
@@ -1282,14 +1373,14 @@ impl SunApp {
         match top_action {
             TabAction::Reconnect => {
                 if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
-                    let profile = self.tabs[i].profile.clone();
+                    let profile = self.latest_profile(&self.tabs[i].profile);
                     self.close_tab(i);
                     self.connect_profile(profile);
                 }
             }
             TabAction::EditProfile => {
                 if let Some(profile) = active_profile {
-                    self.open_editor(ProfileEditor::from_profile(&profile));
+                    self.open_editor(ProfileEditor::from_profile(&self.latest_profile(&profile)));
                 }
             }
             TabAction::None => {}
@@ -1383,6 +1474,9 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn hosts_page(&mut self, ui: &mut Ui) {
+        if let Some(error) = self.store.load_error() {
+            ui.colored_label(Palette::RED, error);
+        }
         let mut new_clicked = false;
         let mut quick_connect: Option<String> = None;
 
@@ -1485,10 +1579,11 @@ impl SunApp {
         for p in self.store.profiles() {
             if !filter.is_empty() {
                 let hay = format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     p.name.to_lowercase(),
                     p.host.to_lowercase(),
-                    p.username.to_lowercase()
+                    p.username.to_lowercase(),
+                    p.display_target().to_lowercase()
                 );
                 if !hay.contains(&filter) {
                     continue;
@@ -1732,8 +1827,7 @@ impl SunApp {
             self.open_editor(ProfileEditor::from_profile(&p));
         }
         if let Some(id) = delete {
-            self.store.remove(&id);
-            if let Err(e) = self.store.save() {
+            if let Err(e) = self.store.remove_and_save(&id) {
                 self.toast(format!("保存配置失败：{e}"), true);
             } else {
                 self.toast("主机已删除", false);
@@ -1743,49 +1837,23 @@ impl SunApp {
 
     /// 快速连接：匹配已保存主机则直接连接；否则解析 `[user@]host[:port]` 并打开新建面板预填。
     fn handle_quick_connect(&mut self, input: &str) {
-        let q = input.trim().to_string();
+        let q = input.trim();
         if q.is_empty() {
             return;
         }
-        let host_only = q.rsplit('@').next().unwrap_or(&q).to_string();
-        if let Some(p) = self
-            .store
-            .profiles()
-            .iter()
-            .find(|p| {
-                p.name.eq_ignore_ascii_case(&q)
-                    || p.display_target().eq_ignore_ascii_case(&q)
-                    || p.host.eq_ignore_ascii_case(&q)
-                    || p.host.eq_ignore_ascii_case(&host_only)
-            })
-            .cloned()
-        {
-            self.sidebar_search.clear();
-            self.connect_profile(p);
-            return;
+        match quick_connect_profile(q, self.store.profiles()) {
+            Ok((profile, true)) => {
+                self.sidebar_search.clear();
+                self.connect_profile(profile);
+            }
+            Ok((profile, false)) => {
+                let mut editor = ProfileEditor::from_profile(&profile);
+                editor.is_new = true;
+                self.open_editor(editor);
+                self.sidebar_search.clear();
+            }
+            Err(error) => self.toast(error, true),
         }
-        // 解析 [user@]host[:port]
-        let (user, hostport) = match q.rsplit_once('@') {
-            Some((u, h)) if !u.is_empty() => (u.to_string(), h.to_string()),
-            _ => ("root".to_string(), q.clone()),
-        };
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) => match p.parse::<u16>() {
-                Ok(port) if port > 0 => (h.to_string(), port),
-                _ => (hostport.clone(), 22),
-            },
-            None => (hostport.clone(), 22),
-        };
-        if host.trim().is_empty() {
-            self.toast("请输入主机地址或 user@hostname", true);
-            return;
-        }
-        let mut profile = Profile::new(host.clone(), host, user);
-        profile.port = port;
-        let mut editor = ProfileEditor::from_profile(&profile).with_groups(self.store.all_groups());
-        editor.is_new = true;
-        self.editor = Some(editor);
-        self.sidebar_search.clear();
     }
 
     // ------------------------------------------------------------------
@@ -2834,6 +2902,7 @@ impl SunApp {
                                                 remote_cmds.push(SftpCommand::Download {
                                                     remote: join_remote(&r.cwd, &e.name),
                                                     local: local_dir.join(&e.name),
+                                                    overwrite: false,
                                                 });
                                             }
                                         }
@@ -2959,7 +3028,11 @@ impl SunApp {
             remote_cmds.push(SftpCommand::List { path: target });
         }
         if let Some((local, remote_dir)) = upload_local {
-            remote_cmds.push(SftpCommand::Upload { local, remote_dir });
+            remote_cmds.push(SftpCommand::Upload {
+                local,
+                remote_dir,
+                overwrite: false,
+            });
         }
         if let Some(sess) = &mut self.sftp_session {
             if let Some(sel) = remote_select {
@@ -2969,7 +3042,29 @@ impl SunApp {
                 if !cmd.is_listing() && sess.panel.is_busy() {
                     continue;
                 }
-                let _ = dispatch_sftp_session(sess, cmd);
+                let conflict = match &cmd {
+                    SftpCommand::Download { local, .. } if local.symlink_metadata().is_ok() => {
+                        Some(format!("本地文件 {}", local.display()))
+                    }
+                    SftpCommand::Upload {
+                        local, remote_dir, ..
+                    } => local.file_name().and_then(|name| {
+                        let name = name.to_string_lossy();
+                        sess.panel.entries.iter().any(|e| e.name == name).then(|| {
+                            format!(
+                                "{} 的远端文件 {}",
+                                sess.profile.display_target(),
+                                join_remote(remote_dir, &name)
+                            )
+                        })
+                    }),
+                    _ => None,
+                };
+                if let Some(target) = conflict {
+                    self.sftp_overwrite = Some((sess.id, cmd, target));
+                } else {
+                    let _ = dispatch_sftp_session(sess, cmd);
+                }
             }
         }
     }
@@ -4744,6 +4839,36 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn modals(&mut self, ctx: &egui::Context) {
+        if let Some((session_id, mut cmd, target)) = self.sftp_overwrite.take() {
+            let mut confirm = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(Id::unique("sftp_overwrite")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading("覆盖已有文件？");
+                ui.label(format!("{target} 已存在，传输成功后将替换原文件。"));
+                ui.horizontal(|ui| {
+                    cancel = small_button(ui, "取消", true).clicked();
+                    confirm = small_button(ui, "确认覆盖", true).clicked();
+                });
+            });
+            if confirm
+                && self
+                    .sftp_session
+                    .as_ref()
+                    .is_some_and(|s| s.id == session_id)
+            {
+                match &mut cmd {
+                    SftpCommand::Download { overwrite, .. }
+                    | SftpCommand::Upload { overwrite, .. } => *overwrite = true,
+                    _ => unreachable!(),
+                }
+                if let Err(e) = self.dispatch_sftp_op("开始传输…", cmd) {
+                    self.toast(e, true);
+                }
+            } else if !cancel && !confirm && !modal.should_close() {
+                self.sftp_overwrite = Some((session_id, cmd, target));
+            }
+        }
         // MCP 工具调用授权
         if self.mcp_auth_prompt.is_none() {
             self.mcp_auth_prompt = self.mcp_auth_queue.pop_front();
@@ -4774,12 +4899,12 @@ impl SunApp {
                 PasswordDecision::None => self.password_prompt = Some(prompt),
                 PasswordDecision::Cancel => {}
                 PasswordDecision::Submit(password) => {
-                    let mut profile = prompt.profile;
+                    let mut profile = prompt.profile.clone();
                     profile.password = Some(password);
-                    self.store.upsert(profile.clone());
-                    // 无论是否保存凭据都同步配置文件。未勾选时会清理磁盘上可能残留的旧密文。
-                    if let Err(e) = self.store.save() {
-                        self.toast(format!("保存凭据失败：{e}"), true);
+                    if let Err(e) = self.store.upsert_and_save(profile.clone()) {
+                        prompt.error = Some(format!("保存凭据失败：{e:#}"));
+                        self.password_prompt = Some(prompt);
+                        return;
                     }
                     match prompt.target {
                         PasswordPromptTarget::Terminal => {
@@ -4964,6 +5089,7 @@ impl SunApp {
         json!({
             "active_tab": self.active.and_then(|i| self.tabs.get(i)).map(|t| t.id.to_string()),
             "profiles": profiles,
+            "profiles_error": self.store.load_error(),
             "tabs": tabs,
             "sftp": sftp_json,
             "host_key_prompt": self.pending_host_key().map(|p| json!({
@@ -4996,6 +5122,30 @@ impl SunApp {
                 if self.mcp_settings.disabled_tools.contains(tool_name) {
                     return Err(format!("工具 {tool_name} 已在 Sun Shell MCP 设置中停用"));
                 }
+            }
+        }
+        // 与实际发送在同一次 UI 事件中校验，避免轮询后切换主机造成误操作。
+        if matches!(
+            cmd,
+            "sftp_list"
+                | "sftp_home"
+                | "sftp_upload"
+                | "sftp_download"
+                | "sftp_delete"
+                | "sftp_mkdir"
+                | "sftp_rename"
+        ) {
+            let sess = self.sftp_session.as_ref().ok_or("SFTP 尚未连接")?;
+            if let Some(id) = args.get("sftp_id") {
+                if id.as_str() != Some(sess.id.to_string().as_str()) {
+                    return Err("SFTP 会话已切换或断开，已停止操作".into());
+                }
+            }
+            if args.get("tab_id").is_some()
+                && (args["tab_id"].as_str().is_none()
+                    || !sess.matches_profile(&self.tabs[self.tab_index(args)?].profile))
+            {
+                return Err("SFTP 主机与指定标签页不匹配".into());
             }
         }
         match cmd {
@@ -5031,7 +5181,6 @@ impl SunApp {
             }
 
             "supply_password" => {
-                // 仅把密码写入进程内存（不落盘），供自动化或用户输入后连接使用。
                 let target = args
                     .get("profile")
                     .and_then(|v| v.as_str())
@@ -5049,10 +5198,8 @@ impl SunApp {
                     .ok_or_else(|| format!("找不到主机配置: {target}"))?;
                 profile.password = Some(password.to_string());
                 let saved = profile.save_secret;
-                self.store.upsert(profile.clone());
-                // 无论保存开关状态都写回配置，确保关闭保存后不会留下旧密文。
                 self.store
-                    .save()
+                    .upsert_and_save(profile.clone())
                     .map_err(|e| format!("保存凭据失败: {e}"))?;
                 Ok(json!({ "profile_id": profile.id, "has_password": true, "saved": saved }))
             }
@@ -5063,7 +5210,7 @@ impl SunApp {
                     .and_then(|v| v.as_str())
                     .and_then(|id| self.store.get(id).cloned());
                 let profile = build_profile_from_args(existing, args)?;
-                let profile = self.save_profile(profile);
+                let profile = self.save_profile(profile)?;
                 Ok(json!({
                     "id": profile.id,
                     "name": profile.name,
@@ -5089,9 +5236,8 @@ impl SunApp {
                     .find(|p| p.id == target || p.name == target || p.host == target)
                     .map(|p| p.id.clone())
                     .ok_or_else(|| format!("找不到主机配置: {target}"))?;
-                self.store.remove(&id);
                 self.store
-                    .save()
+                    .remove_and_save(&id)
                     .map_err(|e| format!("保存配置失败: {e}"))?;
                 Ok(json!({ "removed": id }))
             }
@@ -5329,7 +5475,7 @@ impl SunApp {
                         let idx = self.tab_index(args)?;
                         let profile = self.tabs[idx].profile.clone();
                         let already_connected = self.sftp_session.as_ref().is_some_and(|s| {
-                            s.profile.id == profile.id
+                            s.matches_profile(&profile)
                                 && matches!(s.status, TabStatus::Connecting | TabStatus::Connected)
                         });
                         if !already_connected {
@@ -5398,6 +5544,7 @@ impl SunApp {
                     SftpCommand::Upload {
                         local: local.into(),
                         remote_dir,
+                        overwrite: sftp_overwrite(args)?,
                     },
                 )?;
                 Ok(json!({ "started": true }))
@@ -5419,6 +5566,7 @@ impl SunApp {
                     SftpCommand::Download {
                         remote,
                         local: local.into(),
+                        overwrite: sftp_overwrite(args)?,
                     },
                 )?;
                 Ok(json!({ "started": true }))
@@ -5857,14 +6005,14 @@ impl SunApp {
 }
 
 impl eframe::App for SunApp {
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.pump_events();
         let ctx = ui.ctx().clone();
         self.pump_control(&ctx);
 
         // macOS：把原生红绿灯垂直居中到自绘顶栏里（内容延伸到标题栏下方）。
         #[cfg(target_os = "macos")]
-        frame.set_traffic_lights_position(&ctx, egui::Rangef::new(0.0, TOP_BAR_H), 16.0);
+        _frame.set_traffic_lights_position(&ctx, egui::Rangef::new(0.0, TOP_BAR_H), 16.0);
 
         // 终端视图下顶栏与终端同色，融为一体。
         let top_fill = if self.view == View::Terminal {
@@ -5906,15 +6054,21 @@ impl eframe::App for SunApp {
                     .show(ui, |ui| {
                         action = editor.show_panel(ui);
                     });
+                let connect = matches!(action, EditorAction::SaveAndConnect(_));
                 match action {
                     EditorAction::None => self.editor = Some(editor),
                     EditorAction::Cancel => {}
-                    EditorAction::Save(profile) => {
-                        self.save_profile(profile);
-                    }
-                    EditorAction::SaveAndConnect(profile) => {
-                        let profile = self.save_profile(profile);
-                        self.connect_profile(profile);
+                    EditorAction::Save(profile) | EditorAction::SaveAndConnect(profile) => {
+                        match self.save_profile(profile) {
+                            Ok(profile) if connect => {
+                                self.connect_profile(profile);
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                editor.error = Some(error);
+                                self.editor = Some(editor);
+                            }
+                        }
                     }
                 }
             }
@@ -7788,9 +7942,10 @@ fn small_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
 fn save_screenshot(image: &egui::ColorImage, path: &str, screen_w: f32) -> Result<Value, String> {
     let width = image.width() as u32;
     let height = image.height() as u32;
-    let mut raw = image.as_raw().to_vec();
+    let raw = image.as_raw();
     #[cfg(target_os = "macos")]
-    {
+    let raw = &{
+        let mut raw = raw.to_vec();
         let scale = width as f32 / screen_w.max(1.0);
         let cy = (TOP_BAR_H / 2.0) * scale;
         let r = 6.0 * scale;
@@ -7833,14 +7988,15 @@ fn save_screenshot(image: &egui::ColorImage, path: &str, screen_w: f32) -> Resul
                 }
             }
         }
-    }
+        raw
+    };
     let _ = screen_w;
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    image::save_buffer(path, &raw, width, height, image::ColorType::Rgba8)
+    image::save_buffer(path, raw, width, height, image::ColorType::Rgba8)
         .map_err(|e| format!("保存截图失败: {e}"))?;
     Ok(json!({ "path": path, "width": width, "height": height }))
 }
@@ -7848,6 +8004,170 @@ fn save_screenshot(image: &egui::ColorImage, path: &str, screen_w: f32) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app() -> SunApp {
+        let path = std::env::temp_dir().join(format!("sun-shell-{}.json", Uuid::new_v4()));
+        let store =
+            ProfileStore::load_from_with_key(path, sun_core::secret::SecretBox::from_key([1; 32]));
+        SunApp::with_store(egui::Context::default(), store, McpSettings::default())
+    }
+
+    fn test_frame(app: &mut SunApp) {
+        use eframe::App;
+        let mut output = app.ctx.clone().run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn quick_connect_matches_explicit_account_and_port_or_reports_ambiguity() {
+        let ops = Profile::new("ops", "db", "ops");
+        let dev = Profile::new("dev", "db", "dev");
+        let mut alt = Profile::new("other", "db", "dev");
+        alt.port = 2222;
+        let profiles = [ops, dev, alt];
+        assert_eq!(
+            quick_connect_profile("dev@DB", &profiles[..2])
+                .unwrap()
+                .0
+                .username,
+            "dev"
+        );
+        assert!(quick_connect_profile("db", &profiles).is_err());
+        assert!(quick_connect_profile("dev@db", &profiles).is_err());
+        assert_eq!(
+            quick_connect_profile("dev@db:2222", &profiles)
+                .unwrap()
+                .0
+                .name,
+            "other"
+        );
+        assert!(!quick_connect_profile("Dev@db", &profiles).unwrap().1);
+        let (new, saved) = quick_connect_profile("ssh user@[::1]:2200", &profiles).unwrap();
+        assert!(!saved);
+        assert_eq!(
+            (new.host.as_str(), new.port, new.username.as_str()),
+            ("::1", 2200, "user")
+        );
+        assert!(quick_connect_profile("dev@db:0", &profiles).is_err());
+    }
+
+    #[test]
+    fn editing_profile_keeps_live_target_and_reconnect_gets_update() {
+        let mut app = test_app();
+        let mut p = Profile::new("db", "old", "dev");
+        app.attach_tab(
+            p.clone(),
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().1,
+        );
+        app.tabs[0].status = TabStatus::Connected;
+        p.host = "new".into();
+        app.save_profile(p).unwrap();
+        assert_eq!(app.state_json()["tabs"][0]["target"], "dev@old");
+        let latest = app.latest_profile(&app.tabs[0].profile);
+        assert_eq!(latest.host, "new");
+        app.open_editor(ProfileEditor::from_profile(&latest));
+        test_frame(&mut app);
+        assert_eq!(app.view, View::Hosts);
+        assert_eq!(app.editor.unwrap().working.host, "new");
+        std::fs::remove_file(app.store.path()).unwrap();
+    }
+
+    #[test]
+    fn failed_add_profile_is_not_published() {
+        let mut app = test_app();
+        std::fs::create_dir(app.store.path()).unwrap();
+        let result = app.handle_control("add_profile", &json!({"host":"db"}), 0, "test");
+        assert!(result.is_err());
+        assert!(app.store.profiles().is_empty());
+        std::fs::remove_dir(app.store.path()).unwrap();
+    }
+
+    #[test]
+    fn terminal_sends_latest_size_once_on_connect() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.attach_tab(
+            Profile::new("db", "db", "dev"),
+            tx,
+            mpsc::unbounded_channel().1,
+        );
+        test_frame(&mut app);
+        assert!(rx.try_recv().is_err());
+        app.tabs[0].status = TabStatus::Connected;
+        test_frame(&mut app);
+        let term = &app.tabs[0].term;
+        assert!(
+            matches!(rx.try_recv(), Ok(SessionCommand::Resize { rows, cols })
+            if rows == term.rows() && cols == term.cols())
+        );
+        test_frame(&mut app);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn sftp_waits_for_first_list_and_checks_target_before_dispatch() {
+        let mut app = test_app();
+        let p = Profile::new("db", "db", "dev");
+        let tid = app.attach_tab(
+            p.clone(),
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().1,
+        );
+        let sid = Uuid::new_v4();
+        let (cmd_tx, mut rx) = mpsc::unbounded_channel();
+        let mut session = SftpSession {
+            id: sid,
+            profile: p,
+            status: TabStatus::Connecting,
+            host_key_warning: None,
+            ssh_cmd_tx: mpsc::unbounded_channel().0,
+            ssh_ev_rx: mpsc::unbounded_channel().1,
+            panel: SftpPanel::default(),
+            cmd_tx,
+            cmd_rx: None,
+            ev_tx: None,
+            ev_rx: mpsc::unbounded_channel().1,
+        };
+        session.panel.begin_init();
+        session.handle_response(SftpResponse {
+            id: 0,
+            event: sftp::SftpEvent::Ready {
+                home: "/home".into(),
+            },
+        });
+        assert_eq!(session.status, TabStatus::Connecting);
+        session.handle_response(SftpResponse {
+            id: 0,
+            event: sftp::SftpEvent::Listed {
+                path: "/home".into(),
+                entries: vec![],
+            },
+        });
+        assert_eq!(session.status, TabStatus::Connected);
+        app.sftp_session = Some(session);
+        let args = json!({"tab_id":tid, "sftp_id":sid, "path":"/demo"});
+        let mut stale = args.clone();
+        stale["sftp_id"] = json!(Uuid::new_v4());
+        assert!(app
+            .handle_control("sftp_delete", &stale, 0, "test")
+            .is_err());
+        app.tabs[0].profile.username = "ops".into();
+        assert!(app.handle_control("sftp_delete", &args, 0, "test").is_err());
+        assert!(rx.try_recv().is_err());
+        app.tabs[0].profile.username = "dev".into();
+        app.handle_control("sftp_delete", &args, 0, "test").unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap().command,
+            SftpCommand::Delete { .. }
+        ));
+    }
 
     #[test]
     fn elides() {

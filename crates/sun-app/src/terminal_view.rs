@@ -41,6 +41,7 @@ impl Selection {
 pub struct TerminalView {
     selection: Option<Selection>,
     dragging: bool,
+    sent_size: Option<(u16, u16)>,
 }
 
 impl TerminalView {
@@ -70,8 +71,14 @@ impl TerminalView {
             (((rect.width() - 2.0 * PAD) / cell_w).floor() as i64).clamp(2, u16::MAX as i64) as u16;
         let rows = (((rect.height() - 2.0 * PAD) / cell_h).floor() as i64).clamp(2, u16::MAX as i64)
             as u16;
-        if term.resize(rows, cols) {
-            let _ = cmd_tx.send(SessionCommand::Resize { rows, cols });
+        term.resize(rows, cols);
+        // 本地网格可在握手阶段变化。首次连接成功时必须同步一次最新尺寸。
+        if !connected {
+            self.sent_size = None;
+        } else if self.sent_size != Some((rows, cols))
+            && cmd_tx.send(SessionCommand::Resize { rows, cols }).is_ok()
+        {
+            self.sent_size = Some((rows, cols));
         }
 
         let origin = rect.min + Vec2::splat(PAD);

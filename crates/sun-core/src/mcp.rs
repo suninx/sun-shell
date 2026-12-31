@@ -7,8 +7,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::config::config_dir;
+use crate::config::{config_dir, write_atomic};
 use crate::control::DEFAULT_CONTROL_PORT;
+use toml_edit::{DocumentMut, Item, Table};
 
 fn default_port() -> u16 {
     DEFAULT_CONTROL_PORT
@@ -563,6 +564,25 @@ pub fn client_configured_transport(kind: McpClientKind) -> Option<McpTransport> 
     }
 }
 
+fn read_client_config(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("读取客户端配置失败: {}", path.display())),
+    }
+}
+
+fn save_client_config(path: &Path, body: &str) -> Result<()> {
+    // 用户可能把配置文件链接到 dotfiles 目录，保留链接本身。
+    let target = if path.is_symlink() {
+        std::fs::canonicalize(path)?
+    } else {
+        path.to_owned()
+    };
+    write_atomic(&target, body.as_bytes())
+        .with_context(|| format!("写入客户端配置失败: {}", path.display()))
+}
+
 /// 将 `sun-shell` 写入对应客户端的 MCP 配置文件（保留其他既有配置）。
 pub fn configure_client(
     kind: McpClientKind,
@@ -573,9 +593,9 @@ pub fn configure_client(
     let path = kind
         .config_path()
         .context("无法定位用户目录以写入客户端配置")?;
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_client_config(&path)?;
     let updated = if kind.is_toml() {
-        upsert_codex_toml(&existing, command, port, transport)
+        edit_codex_toml(&existing, Some((command, port, transport)))?
     } else {
         let entry = client_json_entry(kind, transport, command, port);
         upsert_json_mcp_entry(&existing, entry)
@@ -585,8 +605,9 @@ pub fn configure_client(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
     }
-    std::fs::write(&path, updated)
-        .with_context(|| format!("写入客户端配置失败: {}", path.display()))?;
+    if updated != existing {
+        save_client_config(&path, &updated)?;
+    }
     Ok(path)
 }
 
@@ -595,18 +616,19 @@ pub fn unconfigure_client(kind: McpClientKind) -> Result<PathBuf> {
     let path = kind
         .config_path()
         .context("无法定位用户目录以更新客户端配置")?;
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = read_client_config(&path)?;
     if existing.trim().is_empty() {
         return Ok(path);
     }
     let updated = if kind.is_toml() {
-        remove_codex_toml(&existing)
+        edit_codex_toml(&existing, None)?
     } else {
         remove_json_mcp(&existing)
             .with_context(|| format!("解析 {} 配置 JSON 失败", kind.label()))?
     };
-    std::fs::write(&path, updated)
-        .with_context(|| format!("写入客户端配置失败: {}", path.display()))?;
+    if updated != existing {
+        save_client_config(&path, &updated)?;
+    }
     Ok(path)
 }
 
@@ -665,36 +687,14 @@ pub fn remove_json_mcp(raw: &str) -> Result<String> {
     Ok(format!("{out}\n"))
 }
 
-fn is_sun_shell_toml_section(header: &str) -> bool {
-    let h = header.trim();
-    h == "[mcp_servers.sun-shell]" || h == "[mcp_servers.\"sun-shell\"]"
-}
-
 pub fn detect_codex_toml(raw: &str) -> Option<McpTransport> {
-    let mut in_section = false;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            in_section = is_sun_shell_toml_section(t);
-            continue;
-        }
-        if in_section {
-            if t.starts_with("url") {
-                return Some(if t.contains("/sse") {
-                    McpTransport::Sse
-                } else {
-                    McpTransport::Http
-                });
-            }
-            if t.starts_with("command") {
-                return Some(McpTransport::Stdio);
-            }
-        }
-    }
-    if raw.lines().any(is_sun_shell_toml_section) {
-        Some(McpTransport::Http)
-    } else {
-        None
+    let doc = raw.parse::<DocumentMut>().ok()?;
+    let entry = doc.get("mcp_servers")?.get("sun-shell")?.as_table_like()?;
+    match entry.get("url").and_then(Item::as_str) {
+        Some(url) if url.contains("/sse") => Some(McpTransport::Sse),
+        Some(_) => Some(McpTransport::Http),
+        None if entry.get("command").is_some() => Some(McpTransport::Stdio),
+        None => None,
     }
 }
 
@@ -702,40 +702,65 @@ pub fn has_codex_toml(raw: &str) -> bool {
     detect_codex_toml(raw).is_some()
 }
 
-pub fn upsert_codex_toml(raw: &str, command: &str, port: u16, transport: McpTransport) -> String {
-    let cleaned = remove_codex_toml(raw);
-    let snippet = codex_toml_snippet(command, port, transport);
-    let trimmed = cleaned.trim_end();
-    if trimmed.is_empty() {
-        snippet
-    } else {
-        format!("{trimmed}\n\n{snippet}")
+fn edit_codex_toml(raw: &str, replacement: Option<(&str, u16, McpTransport)>) -> Result<String> {
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .context("解析 Codex 配置 TOML 失败")?;
+    if !doc.contains_key("mcp_servers") {
+        if replacement.is_none() {
+            return Ok(raw.to_owned());
+        }
+        let mut table = Table::new();
+        table.set_implicit(true);
+        doc["mcp_servers"] = Item::Table(table);
     }
+    let servers = doc["mcp_servers"]
+        .as_table_like_mut()
+        .context("mcp_servers 必须是 TOML 表")?;
+    if let Some((command, port, transport)) = replacement {
+        let snippet = codex_toml_snippet(command, port, transport).parse::<DocumentMut>()?;
+        let mut entry = snippet["mcp_servers"]["sun-shell"].clone();
+        if let Some(table) = entry.as_table_mut() {
+            table.set_position(None);
+        }
+        servers.insert("sun-shell", entry);
+    } else if servers.remove("sun-shell").is_none() {
+        return Ok(raw.to_owned());
+    }
+    let updated = doc.to_string();
+    updated
+        .parse::<DocumentMut>()
+        .context("更新后的 Codex 配置无效")?;
+    Ok(updated)
+}
+
+// 保留字符串接口，无法解析时原样返回。实际写盘路径会向调用方报告错误。
+pub fn upsert_codex_toml(raw: &str, command: &str, port: u16, transport: McpTransport) -> String {
+    edit_codex_toml(raw, Some((command, port, transport))).unwrap_or_else(|_| raw.to_owned())
 }
 
 pub fn remove_codex_toml(raw: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut skipping = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if is_sun_shell_toml_section(trimmed) {
-                skipping = true;
-                continue;
-            }
-            if skipping {
-                skipping = false;
-            }
-        }
-        if !skipping {
-            kept.push(line);
-        }
+    edit_codex_toml(raw, None).unwrap_or_else(|_| raw.to_owned())
+}
+
+/// 截断时避开 UTF-8 字符边界。调用者仍收到原始工具结果。
+pub fn audit_preview(text: &str) -> String {
+    const LIMIT: usize = 16 * 1024;
+    if text.len() <= LIMIT {
+        return text.to_owned();
     }
-    let joined = kept.join("\n").trim_end().to_string();
-    if joined.is_empty() {
-        String::new()
+    let mut end = LIMIT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…（已截断）", &text[..end])
+}
+
+pub fn audit_output(tool: &str, text: &str, ok: bool) -> String {
+    if tool == "mcp_audit_log" && ok {
+        "审计查询已完成（省略查询结果）".to_owned()
     } else {
-        format!("{joined}\n")
+        audit_preview(text)
     }
 }
 
@@ -806,6 +831,29 @@ mod tests {
         assert!(!has_codex_toml(&removed));
         assert!(removed.contains("[mcp_servers.other]"));
         assert!(removed.contains("model = \"gpt-5\""));
+    }
+
+    #[test]
+    fn codex_edit_preserves_commented_neighbors_and_removes_only_target() {
+        let input = r#"[mcp_servers."sun-shell"] # original
+command = 'old'
+[mcp_servers.sun-shell.env]
+FOO = "bar"
+[mcp_servers.other] # keep
+command='other'
+"#;
+        let updated = edit_codex_toml(input, Some(("new", 47823, McpTransport::Http))).unwrap();
+        let removed = edit_codex_toml(input, None).unwrap();
+        for output in [&updated, &removed] {
+            assert!(output.contains("[mcp_servers.other] # keep"));
+            assert!(output.contains("command='other'"));
+            assert!(!output.contains("FOO"));
+        }
+        assert_eq!(detect_codex_toml(&updated), Some(McpTransport::Http));
+        assert!(!has_codex_toml(&removed));
+        let invalid = "[mcp_servers.bad";
+        assert!(edit_codex_toml(invalid, Some(("new", 47823, McpTransport::Http))).is_err());
+        assert_eq!(remove_codex_toml(invalid), invalid);
     }
 
     #[test]

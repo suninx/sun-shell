@@ -9,6 +9,7 @@ description = "Core SSH / SFTP / terminal engine for Sun Shell"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml_edit = "0.25"
 uuid.workspace = true
 dirs.workspace = true
 tokio.workspace = true

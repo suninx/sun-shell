@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use russh::client::Handle;
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::ssh::ClientHandler;
@@ -33,12 +34,31 @@ pub struct RemoteEntry {
 #[derive(Debug)]
 pub enum SftpCommand {
     Home,
-    List { path: String },
-    Download { remote: String, local: PathBuf },
-    Upload { local: PathBuf, remote_dir: String },
-    Delete { path: String, is_dir: bool },
-    Mkdir { parent: String, name: String },
-    Rename { from: String, to: String },
+    List {
+        path: String,
+    },
+    Download {
+        remote: String,
+        local: PathBuf,
+        overwrite: bool,
+    },
+    Upload {
+        local: PathBuf,
+        remote_dir: String,
+        overwrite: bool,
+    },
+    Delete {
+        path: String,
+        is_dir: bool,
+    },
+    Mkdir {
+        parent: String,
+        name: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
 }
 
 impl SftpCommand {
@@ -149,15 +169,18 @@ pub async fn run_sftp(
                 entries,
             },
         ),
-        Err(message) => emit(
-            0,
-            &events,
-            &notify,
-            SftpEvent::Error {
-                message,
-                operation: false,
-            },
-        ),
+        Err(message) => {
+            emit(
+                0,
+                &events,
+                &notify,
+                SftpEvent::Error {
+                    message,
+                    operation: false,
+                },
+            );
+            return;
+        }
     }
 
     while let Some(req) = commands.recv().await {
@@ -229,17 +252,30 @@ async fn handle_command(
             let entries = list_dir(sftp, &path).await?;
             emit(id, events, notify, SftpEvent::Listed { path, entries });
         }
-        SftpCommand::Download { remote, local } => {
-            download(sftp, id, &remote, &local, events, notify).await?;
+        SftpCommand::Download {
+            remote,
+            local,
+            overwrite,
+        } => {
+            let tmp = download(sftp, id, &remote, &local, events, notify).await?;
+            publish_download(&tmp, &local, overwrite).await?;
             emit(id, events, notify, SftpEvent::Downloaded { remote, local });
         }
-        SftpCommand::Upload { local, remote_dir } => {
+        SftpCommand::Upload {
+            local,
+            remote_dir,
+            overwrite,
+        } => {
             let name = local
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .ok_or_else(|| "无效的本地文件路径".to_string())?;
             let remote = join_remote(&remote_dir, &name);
-            upload(sftp, id, &local, &remote, events, notify).await?;
+            let tmp = upload(sftp, id, &local, &remote, events, notify).await?;
+            if let Err(e) = publish_upload(sftp, &tmp, &remote, overwrite).await {
+                let _ = sftp.remove_file(&tmp).await;
+                return Err(e);
+            }
             emit(id, events, notify, SftpEvent::Uploaded { name, remote });
         }
         SftpCommand::Delete { path, is_dir } => {
@@ -295,6 +331,7 @@ async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>, St
     Ok(entries)
 }
 
+/// 写入同目录独占临时文件。传输、刷新及关闭全部成功后，调用方才发布目标。
 async fn download(
     sftp: &SftpSession,
     id: u64,
@@ -302,67 +339,80 @@ async fn download(
     local: &std::path::Path,
     events: &mpsc::UnboundedSender<SftpResponse>,
     notify: &Notify,
-) -> Result<(), String> {
-    let mut remote_file = sftp
+) -> Result<PathBuf, String> {
+    let mut source = sftp
         .open(remote)
         .await
         .map_err(|e| format!("打开远端文件失败 {remote}: {e}"))?;
-    let total = remote_file
-        .metadata()
+    let total = source.metadata().await.ok().and_then(|m| m.size);
+    let tmp = local.with_file_name(format!(".sun-shell-{}.part", uuid::Uuid::new_v4()));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut dest = options
+        .open(&tmp)
         .await
-        .ok()
-        .and_then(|m| m.size)
-        .unwrap_or(0);
-    let mut local_file = tokio::fs::File::create(local)
-        .await
-        .map_err(|e| format!("创建本地文件失败 {}: {e}", local.display()))?;
+        .map_err(|e| format!("创建本地临时文件失败 {}: {e}", tmp.display()))?;
+    let result = async {
+        copy_progress(
+            &mut source,
+            &mut dest,
+            total,
+            format!("下载 {}", basename(remote)),
+            id,
+            events,
+            notify,
+        )
+        .await?;
+        source
+            .close()
+            .await
+            .map_err(|e| format!("关闭远端文件失败: {e}"))?;
+        dest.sync_all()
+            .await
+            .map_err(|e| format!("同步本地文件失败: {e}"))
+    }
+    .await;
+    drop(dest);
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(tmp)
+}
 
-    let label = format!("下载 {}", basename(remote));
-    let mut done: u64 = 0;
-    let mut last_emit = Instant::now();
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = remote_file
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("读取远端文件失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        local_file
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| format!("写入本地文件失败: {e}"))?;
-        done += n as u64;
-        if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            emit(
-                id,
-                events,
-                notify,
-                SftpEvent::Progress {
-                    label: label.clone(),
-                    done,
-                    total,
-                },
-            );
-            last_emit = Instant::now();
+async fn replace_download(tmp: &std::path::Path, local: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match tokio::fs::symlink_metadata(local).await {
+            Ok(meta) if meta.is_file() => {
+                let mode = meta.permissions().mode() & 0o777;
+                tokio::fs::set_permissions(tmp, std::fs::Permissions::from_mode(mode)).await?;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
     }
-    local_file
-        .flush()
-        .await
-        .map_err(|e| format!("写入本地文件失败: {e}"))?;
-    emit(
-        id,
-        events,
-        notify,
-        SftpEvent::Progress {
-            label,
-            done,
-            total: total.max(done),
-        },
-    );
-    Ok(())
+    tokio::fs::rename(tmp, local).await
+}
+
+async fn publish_download(
+    tmp: &std::path::Path,
+    local: &std::path::Path,
+    overwrite: bool,
+) -> Result<(), String> {
+    let result = if overwrite {
+        replace_download(tmp, local).await
+    } else {
+        // 原子地创建新目录项，防止传输期间出现的同名文件被覆盖。
+        tokio::fs::hard_link(tmp, local).await
+    };
+    if !overwrite || result.is_err() {
+        let _ = tokio::fs::remove_file(tmp).await;
+    }
+    result.map_err(|e| format!("保存下载文件失败 {}: {e}", local.display()))
 }
 
 async fn upload(
@@ -372,32 +422,107 @@ async fn upload(
     remote: &str,
     events: &mpsc::UnboundedSender<SftpResponse>,
     notify: &Notify,
-) -> Result<(), String> {
-    let mut local_file = tokio::fs::File::open(local)
+) -> Result<String, String> {
+    let mut source = tokio::fs::File::open(local)
         .await
         .map_err(|e| format!("打开本地文件失败 {}: {e}", local.display()))?;
-    let total = local_file.metadata().await.map(|m| m.len()).unwrap_or(0);
-    let mut remote_file = sftp
-        .create(remote)
+    let total = source.metadata().await.ok().map(|m| m.len());
+    let tmp = format!(".sun-shell-{}.part", uuid::Uuid::new_v4());
+    let tmp = match remote.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{tmp}"),
+        None => tmp,
+    };
+    let mut attrs = FileAttributes::empty();
+    // 替换已有文件时保留其普通权限位，避免可执行文件丢失执行权限。
+    attrs.permissions = sftp
+        .metadata(remote)
         .await
-        .map_err(|e| format!("创建远端文件失败 {remote}: {e}"))?;
+        .ok()
+        .and_then(|m| m.permissions)
+        .map(|m| m & 0o777);
+    let mut dest = sftp
+        .open_with_flags_and_attributes(
+            &tmp,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            attrs,
+        )
+        .await
+        .map_err(|e| format!("创建远端临时文件失败 {tmp}: {e}"))?;
+    let result = copy_progress(
+        &mut source,
+        &mut dest,
+        total,
+        format!("上传 {}", basename(remote)),
+        id,
+        events,
+        notify,
+    )
+    .await;
+    let close = dest
+        .close()
+        .await
+        .map_err(|e| format!("关闭远端文件失败: {e}"));
+    if let Err(e) = result.and(close) {
+        let _ = sftp.remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(tmp)
+}
 
-    let label = format!("上传 {}", basename(remote));
-    let mut done: u64 = 0;
+async fn publish_upload(
+    sftp: &SftpSession,
+    tmp: &str,
+    remote: &str,
+    overwrite: bool,
+) -> Result<(), String> {
+    if overwrite
+        && sftp
+            .posix_rename(tmp, remote)
+            .await
+            .map_err(|e| format!("原子替换远端文件失败 {remote}: {e}"))?
+    {
+        return Ok(());
+    }
+    // SFTP v3 标准 rename 仅用于新增文件，绝不先删除原文件。
+    if sftp
+        .try_exists(remote)
+        .await
+        .map_err(|e| format!("检查远端目标失败 {remote}: {e}"))?
+    {
+        return Err(if overwrite {
+            format!("服务器不支持原子替换，已保留原文件 {remote}")
+        } else {
+            format!("远端文件已存在，未覆盖 {remote}")
+        });
+    }
+    sftp.rename(tmp, remote)
+        .await
+        .map_err(|e| format!("保存远端文件失败 {remote}: {e}"))
+}
+
+async fn copy_progress(
+    source: &mut (impl AsyncRead + Unpin),
+    dest: &mut (impl AsyncWrite + Unpin),
+    total: Option<u64>,
+    label: String,
+    id: u64,
+    events: &mpsc::UnboundedSender<SftpResponse>,
+    notify: &Notify,
+) -> Result<(), String> {
+    let mut done = 0;
     let mut last_emit = Instant::now();
     let mut buf = vec![0u8; CHUNK];
     loop {
-        let n = local_file
+        let n = source
             .read(&mut buf)
             .await
-            .map_err(|e| format!("读取本地文件失败: {e}"))?;
+            .map_err(|e| format!("{label} 读取失败: {e}"))?;
         if n == 0 {
             break;
         }
-        remote_file
-            .write_all(&buf[..n])
+        dest.write_all(&buf[..n])
             .await
-            .map_err(|e| format!("写入远端文件失败: {e}"))?;
+            .map_err(|e| format!("{label} 写入失败: {e}"))?;
         done += n as u64;
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
             emit(
@@ -407,20 +532,22 @@ async fn upload(
                 SftpEvent::Progress {
                     label: label.clone(),
                     done,
-                    total,
+                    total: total.unwrap_or(0),
                 },
             );
             last_emit = Instant::now();
         }
     }
-    remote_file
-        .flush()
+    dest.flush()
         .await
-        .map_err(|e| format!("写入远端文件失败: {e}"))?;
-    remote_file
-        .close()
-        .await
-        .map_err(|e| format!("关闭远端文件失败: {e}"))?;
+        .map_err(|e| format!("{label} 写入失败: {e}"))?;
+    if let Some(expected) = total {
+        if done < expected {
+            return Err(format!(
+                "{label} 传输不完整，预期 {expected} 字节，实际 {done} 字节"
+            ));
+        }
+    }
     emit(
         id,
         events,
@@ -428,7 +555,7 @@ async fn upload(
         SftpEvent::Progress {
             label,
             done,
-            total: total.max(done),
+            total: done,
         },
     );
     Ok(())
@@ -474,3 +601,6 @@ mod tests {
         assert_eq!(basename("/var/log/syslog"), "syslog");
     }
 }
+
+#[cfg(test)]
+mod transfer_tests;

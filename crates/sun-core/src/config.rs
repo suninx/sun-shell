@@ -197,14 +197,14 @@ pub fn known_hosts_path() -> PathBuf {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ProfilesFile {
-    #[serde(default)]
     profiles: Vec<Profile>,
 }
 
 /// 配置仓库：负责加载/保存/增删改。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ProfileStore {
     path: PathBuf,
+    load_error: Option<String>,
     profiles: Vec<Profile>,
     /// 本机加密密钥盒：凭据写盘前加密、读取后解密（内存中始终是明文）。
     secret: SecretBox,
@@ -218,7 +218,7 @@ impl ProfileStore {
     pub fn load() -> Self {
         let path = profiles_path();
         let store = Self::load_from(path.clone());
-        if raw_needs_credential_cleanup(&path) {
+        if store.load_error().is_none() && raw_needs_credential_cleanup(&path) {
             let _ = store.save();
         }
         store
@@ -231,11 +231,20 @@ impl ProfileStore {
     /// 用指定密钥加载（测试 / 迁移场景）。
     pub fn load_from_with_key(path: impl Into<PathBuf>, secret: SecretBox) -> Self {
         let path = path.into();
-        let mut profiles = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<ProfilesFile>(&s).ok())
-            .map(|f| f.profiles)
-            .unwrap_or_default();
+        let loaded = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str::<ProfilesFile>(&text)
+                .map(|f| f.profiles)
+                .map_err(|e| format!("解析主机配置失败 {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("读取主机配置失败 {}: {e}", path.display())),
+        };
+        let (mut profiles, load_error) = match loaded {
+            Ok(profiles) => (profiles, None),
+            Err(e) => (
+                Vec::new(),
+                Some(format!("{e}。已禁止覆盖，请修复后重新启动")),
+            ),
+        };
         // 只恢复明确勾选保存的凭据。未勾选时即使文件里残留旧值，也不能继续用于连接。
         for p in &mut profiles {
             if p.save_secret {
@@ -256,9 +265,31 @@ impl ProfileStore {
         }
         ProfileStore {
             path,
+            load_error,
             profiles,
             secret,
         }
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    /// 保存成功后才发布变更，避免失败的编辑在下次保存时意外落盘。
+    pub fn upsert_and_save(&mut self, profile: Profile) -> Result<()> {
+        let mut next = self.clone();
+        next.upsert(profile);
+        next.save()?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn remove_and_save(&mut self, id: &str) -> Result<()> {
+        let mut next = self.clone();
+        next.remove(id).context("找不到要删除的主机配置")?;
+        next.save()?;
+        *self = next;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -314,6 +345,9 @@ impl ProfileStore {
     ///
     /// 使用同目录临时文件 + `sync_all` + 原子替换，避免异常中断造成配置截断。
     pub fn save(&self) -> Result<()> {
+        if let Some(error) = self.load_error() {
+            anyhow::bail!("{error}");
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
@@ -352,7 +386,7 @@ impl ProfileStore {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -584,6 +618,39 @@ mod tests {
         assert_eq!(reloaded.profiles().len(), 1);
         assert_eq!(reloaded.get(&id).unwrap().host, "10.0.0.1");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_file_is_read_only_and_preserved_on_later_edits() {
+        let path = std::env::temp_dir().join(format!("sun-shell-{}.json", uuid::Uuid::new_v4()));
+        for raw in [
+            r#"{"profiles":[{"id":"ok","name":"a","username":"a","host":"a"},{"id":"bad","name":"b","host":"b"}]}"#,
+            r#"{"unrecognized":true}"#,
+            "{",
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let mut store = ProfileStore::load_from_with_key(&path, SecretBox::from_key([2; 32]));
+            assert!(store.load_error().is_some());
+            assert!(store.upsert_and_save(Profile::new("c", "c", "c")).is_err());
+            store.upsert(Profile::new("d", "d", "d"));
+            assert!(store.save().is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_save_rolls_back_edits_and_removals() {
+        let path = std::env::temp_dir().join(format!("sun-shell-{}", uuid::Uuid::new_v4()));
+        let mut store = ProfileStore::load_from_with_key(&path, SecretBox::from_key([3; 32]));
+        let mut p = Profile::new("db", "old", "user");
+        store.upsert(p.clone());
+        std::fs::create_dir(&path).unwrap();
+        p.host = "new".into();
+        assert!(store.upsert_and_save(p.clone()).is_err());
+        assert!(store.remove_and_save(&p.id).is_err());
+        assert_eq!(store.get(&p.id).unwrap().host, "old");
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[test]

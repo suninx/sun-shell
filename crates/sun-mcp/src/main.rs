@@ -54,7 +54,7 @@ impl PersistentClient {
         }
         if self.stream.is_none() {
             let mut s = ControlStream::connect(port)?;
-            let _ = s.send("_mcp_hello", self.hello_args(), true);
+            s.send("_mcp_hello", self.hello_args(), true)?;
             self.stream = Some(s);
         }
         Ok(self.stream.as_mut().expect("stream initialized"))
@@ -67,11 +67,19 @@ impl PersistentClient {
             Err(e)
                 if e.starts_with("发送控制命令失败")
                     || e.starts_with("读取控制响应失败")
+                    || e.starts_with("解析控制响应失败")
                     || e == "应用关闭了控制连接" =>
             {
                 self.stream = None;
-                let s2 = self.ensure_stream(port)?;
-                s2.send(cmd, args, internal)
+                // 可能已执行但回包丢失。只对可安全重复的查询重试一次。
+                if !matches!(cmd, "state" | "screen" | "mcp_audit_log") {
+                    return Err(format!("{e}，{cmd} 的执行结果未知，未自动重试"));
+                }
+                let result = self.ensure_stream(port)?.send(cmd, args, internal);
+                if result.is_err() {
+                    self.stream = None;
+                }
+                result
             }
             Err(e) => Err(e),
         }
@@ -229,9 +237,9 @@ fn main() {
                 Err(e) => e.clone(),
             };
             record_audit(McpCallAudit {
+                output: sun_core::mcp::audit_output(&name, &output, ok),
                 tool: name,
                 args: params,
-                output,
                 ok,
                 duration_ms,
             });
@@ -325,5 +333,51 @@ fn serve_stdio() {
     close_control_session();
     if let Some(h) = keepalive {
         let _ = h.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+    use std::net::TcpListener;
+
+    #[test]
+    fn lost_reply_does_not_replay_input_and_next_query_reconnects() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let receiver = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                for line in reader.lines() {
+                    let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                    if msg["cmd"] != "_mcp_hello" {
+                        seen.push(msg["cmd"].as_str().unwrap().to_owned());
+                        if index == 0 {
+                            // 已收到输入，故意丢失第一次回包。
+                            break;
+                        }
+                    }
+                    let response = json!({"id": msg["id"], "ok": true, "data": {}});
+                    writeln!(stream, "{response}").unwrap();
+                    if seen.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            seen
+        });
+        let mut client = PersistentClient::new();
+        let err = client
+            .send(port, "input", json!({"text":"demo"}), true)
+            .unwrap_err();
+        assert!(err.contains("未自动重试"));
+        client.send(port, "state", json!({}), true).unwrap();
+        assert_eq!(receiver.join().unwrap(), ["input", "state"]);
     }
 }

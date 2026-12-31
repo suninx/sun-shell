@@ -17,12 +17,13 @@ use chrono::{DateTime, Local};
 use eframe::egui;
 use serde_json::{json, Value};
 use sun_core::control::{ControlRequest, ControlResponse};
-use sun_core::mcp::redact_audit_value;
+use sun_core::mcp::{audit_output, audit_preview, redact_audit_value};
 use sun_core::mcp_rpc::{handle_rpc, McpBackend};
 use uuid::Uuid;
 
 const MAX_DISCONNECTED_CONNS: usize = 200;
 const MAX_AUDIT_LOGS: usize = 500;
+const MAX_AUDIT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// 单条控制/MCP 连接记录（活跃中或本次启动后已断开）。
@@ -83,6 +84,10 @@ pub struct McpAuditEntry {
 }
 
 impl McpAuditEntry {
+    fn text_bytes(&self) -> usize {
+        self.tool.len() + self.client_label.len() + self.input.len() + self.output.len()
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "seq": self.seq,
@@ -106,6 +111,7 @@ struct TelemetryState {
     active_streams: HashMap<u64, TcpStream>,
     disconnected_conns: VecDeque<ControlConnInfo>,
     audit_logs: VecDeque<McpAuditEntry>,
+    audit_bytes: usize,
 }
 
 /// 跨控制服务启停保留的连接与审计状态（仅记录本次应用启动以来）。
@@ -200,19 +206,23 @@ impl ControlTelemetry {
         };
         g.next_audit_seq += 1;
         let seq = g.next_audit_seq;
-        g.audit_logs.push_front(McpAuditEntry {
+        let entry = McpAuditEntry {
             seq,
             conn_id,
-            client_label,
-            tool,
-            input,
-            output,
+            client_label: audit_preview(&client_label),
+            tool: audit_preview(&tool),
+            input: audit_preview(&input),
+            output: audit_output(&tool, &output, ok),
             ok,
             duration_ms,
             timestamp: Local::now(),
-        });
-        while g.audit_logs.len() > MAX_AUDIT_LOGS {
-            g.audit_logs.pop_back();
+        };
+        g.audit_bytes += entry.text_bytes();
+        g.audit_logs.push_front(entry);
+        while g.audit_logs.len() > MAX_AUDIT_LOGS || g.audit_bytes > MAX_AUDIT_BYTES {
+            if let Some(old) = g.audit_logs.pop_back() {
+                g.audit_bytes -= old.text_bytes();
+            }
         }
     }
 
@@ -283,6 +293,7 @@ impl ControlTelemetry {
     pub fn clear_history(&self) {
         let mut g = self.inner.lock().unwrap();
         g.audit_logs.clear();
+        g.audit_bytes = 0;
         g.disconnected_conns.clear();
     }
 }
@@ -995,6 +1006,36 @@ mod tests {
         assert!(!control_enabled(Some("0")));
         assert!(!control_enabled(Some("")));
         assert!(!control_enabled(None));
+    }
+
+    #[test]
+    fn audit_queries_do_not_nest_and_retained_text_is_bounded() {
+        let tel = ControlTelemetry::new();
+        for _ in 0..6 {
+            let output = json!({"audit_logs": tel.snapshot().2.iter().map(McpAuditEntry::to_json).collect::<Vec<_>>()});
+            tel.record_audit(
+                1,
+                "mcp_audit_log".into(),
+                "{}".into(),
+                output.to_string(),
+                true,
+                1,
+            );
+        }
+        assert!(tel
+            .snapshot()
+            .2
+            .iter()
+            .all(|e| !e.output.contains("audit_logs")));
+        let large = "测".repeat(6000);
+        for _ in 0..300 {
+            tel.record_audit(1, "screen".into(), large.clone(), large.clone(), true, 1);
+        }
+        let logs = tel.snapshot().2;
+        assert!(logs[0].output.ends_with("（已截断）"));
+        assert!(logs.iter().map(McpAuditEntry::text_bytes).sum::<usize>() <= MAX_AUDIT_BYTES);
+        tel.clear_history();
+        assert_eq!(tel.inner.lock().unwrap().audit_bytes, 0);
     }
 
     #[test]

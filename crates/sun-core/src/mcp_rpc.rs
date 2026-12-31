@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::control::sftp_overwrite;
 use crate::mcp::{redact_audit_value, McpSettings, MCP_TOOLS};
 
 /// MCP 后端控制抽象：由 Stdio 桥接或进程内控制通道分别实现。
@@ -208,7 +209,8 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "tab_id": { "type": "string" }
+                    "tab_id": { "type": "string", "description": "要求当前 SFTP 会话与该终端的主机和账号一致" },
+                    "sftp_id": { "type": "string", "description": "限定 sftp_connect 返回的会话，切换连接后拒绝操作" }
                 }
             }),
         ),
@@ -218,9 +220,11 @@ pub fn all_tool_schemas() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
+                    "overwrite": { "type": "boolean", "description": "允许传输成功后替换同名文件，默认 true" },
                     "local": { "type": "string", "description": "本地文件路径" },
                     "remote_dir": { "type": "string", "description": "远端目录，省略则为当前目录" },
-                    "tab_id": { "type": "string" }
+                    "tab_id": { "type": "string", "description": "要求当前 SFTP 会话与该终端的主机和账号一致" },
+                    "sftp_id": { "type": "string", "description": "限定 sftp_connect 返回的会话，切换连接后拒绝操作" }
                 },
                 "required": ["local"]
             }),
@@ -232,8 +236,10 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "remote": { "type": "string", "description": "远端文件路径" },
+                    "overwrite": { "type": "boolean", "description": "允许传输成功后替换同名文件，默认 true" },
                     "local": { "type": "string", "description": "本地保存路径" },
-                    "tab_id": { "type": "string" }
+                    "tab_id": { "type": "string", "description": "要求当前 SFTP 会话与该终端的主机和账号一致" },
+                    "sftp_id": { "type": "string", "description": "限定 sftp_connect 返回的会话，切换连接后拒绝操作" }
                 },
                 "required": ["remote", "local"]
             }),
@@ -246,7 +252,8 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 "properties": {
                     "name": { "type": "string" },
                     "parent": { "type": "string", "description": "父目录，省略则为当前目录" },
-                    "tab_id": { "type": "string" }
+                    "tab_id": { "type": "string", "description": "要求当前 SFTP 会话与该终端的主机和账号一致" },
+                    "sftp_id": { "type": "string", "description": "限定 sftp_connect 返回的会话，切换连接后拒绝操作" }
                 },
                 "required": ["name"]
             }),
@@ -259,7 +266,8 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 "properties": {
                     "path": { "type": "string" },
                     "is_dir": { "type": "boolean" },
-                    "tab_id": { "type": "string" }
+                    "tab_id": { "type": "string", "description": "要求当前 SFTP 会话与该终端的主机和账号一致" },
+                    "sftp_id": { "type": "string", "description": "限定 sftp_connect 返回的会话，切换连接后拒绝操作" }
                 },
                 "required": ["path"]
             }),
@@ -381,9 +389,9 @@ pub fn handle_rpc(msg: &Value, backend: &mut dyn McpBackend) -> RpcOutcome {
                 Err(e) => e,
             };
             let audit = McpCallAudit {
+                output: crate::mcp::audit_output(&name, &text, ok),
                 tool: name,
                 args,
-                output: text.clone(),
                 ok,
                 duration_ms,
             };
@@ -437,30 +445,36 @@ pub fn invoke_tool(
 ) -> (Result<String, String>, u64) {
     let started = Instant::now();
     let settings = McpSettings::load();
-    let res = match settings.check_tool_allowed(name) {
-        Ok(()) => {
-            if settings.needs_authorization(name) {
-                let desc = MCP_TOOLS
-                    .iter()
-                    .find(|t| t.name == name)
-                    .map(|t| t.description)
-                    .unwrap_or("");
-                backend
-                    .control(
-                        "_mcp_authorize",
-                        json!({
-                            "tool": name,
-                            "description": desc,
-                            "args": redact_audit_value(args),
-                        }),
-                    )
-                    .and_then(|_| run_tool(name, args, backend))
-            } else {
-                run_tool(name, args, backend)
+    let res = settings.check_tool_allowed(name).and_then(|_| {
+        if settings.needs_authorization(name) {
+            // 在用户确认之前固定会话，等待期间切换主机不能改变操作目标。
+            let mut args = args.clone();
+            if matches!(
+                name,
+                "sftp_list" | "sftp_upload" | "sftp_download" | "sftp_delete" | "sftp_mkdir"
+            ) {
+                let target = BoundSftp::new(&args, backend)?;
+                args["sftp_id"] = json!(target.id);
             }
+            let desc = MCP_TOOLS
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| t.description)
+                .unwrap_or("");
+            backend
+                .control(
+                    "_mcp_authorize",
+                    json!({
+                        "tool": name,
+                        "description": desc,
+                        "args": redact_audit_value(&args),
+                    }),
+                )
+                .and_then(|_| run_tool(name, &args, backend))
+        } else {
+            run_tool(name, args, backend)
         }
-        Err(e) => Err(e),
-    };
+    });
     let duration_ms = started.elapsed().as_millis() as u64;
     (res, duration_ms)
 }
@@ -519,6 +533,9 @@ fn run_tool(name: &str, args: &Value, backend: &mut dyn McpBackend) -> Result<St
         "app_launch" => Ok(pretty(backend.launch_app()?)),
         "list_profiles" => {
             let s = state(backend)?;
+            if let Some(error) = s["profiles_error"].as_str() {
+                return Err(error.to_owned());
+            }
             Ok(pretty(json!({ "profiles": s["profiles"] })))
         }
         "add_profile" => Ok(pretty(backend.control("add_profile", args.clone())?)),
@@ -596,11 +613,11 @@ fn run_tool(name: &str, args: &Value, backend: &mut dyn McpBackend) -> Result<St
         "close_sftp" => Ok(pretty(
             backend.control("sftp_toggle", json!({ "open": false }))?,
         )),
-        "sftp_list" => tool_sftp_list(args, backend),
-        "sftp_upload" => tool_sftp_upload(args, backend),
-        "sftp_download" => tool_sftp_download(args, backend),
-        "sftp_mkdir" => tool_sftp_mkdir(args, backend),
-        "sftp_delete" => tool_sftp_delete(args, backend),
+        "sftp_list" => tool_sftp_list(args, &mut BoundSftp::new(args, backend)?),
+        "sftp_upload" => tool_sftp_upload(args, &mut BoundSftp::new(args, backend)?),
+        "sftp_download" => tool_sftp_download(args, &mut BoundSftp::new(args, backend)?),
+        "sftp_mkdir" => tool_sftp_mkdir(args, &mut BoundSftp::new(args, backend)?),
+        "sftp_delete" => tool_sftp_delete(args, &mut BoundSftp::new(args, backend)?),
         "screenshot" => tool_screenshot(args, backend),
         "mcp_audit_log" => Ok(pretty(backend.control("mcp_audit_log", args.clone())?)),
         other => Err(format!("未知工具: {other}")),
@@ -677,11 +694,13 @@ fn tool_sftp_connect(args: &Value, backend: &mut dyn McpBackend) -> Result<Strin
             "hint": "该主机没有可用的密码，可先调用 supply_password 提供密码再 sftp_connect；或在应用弹窗中输入。",
         })));
     }
-    let sftp_id = res["sftp_id"].as_str().unwrap_or("").to_string();
+    let sftp_id = str_arg(&res, "sftp_id")?.to_string();
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         std::thread::sleep(Duration::from_millis(150));
         let s = state(backend)?;
+        let sftp = &s["sftp"];
+        check_sftp_id(sftp, &sftp_id)?;
         if let Some(prompt) = s.get("host_key_prompt").filter(|v| v.is_object()) {
             if prompt.get("tab_id").and_then(|v| v.as_str()) == Some(sftp_id.as_str()) {
                 let mismatch = prompt["mismatch"].as_bool() == Some(true);
@@ -698,9 +717,14 @@ fn tool_sftp_connect(args: &Value, backend: &mut dyn McpBackend) -> Result<Strin
                 })));
             }
         }
-        let sftp = &s["sftp"];
         let st = sftp["status_state"].as_str().unwrap_or("");
-        if matches!(st, "connected" | "failed" | "closed") {
+        let listed = sftp["list_seq"].as_u64().unwrap_or(0) > 0;
+        if !listed && !matches!(st, "failed" | "closed") {
+            if let Some(err) = sftp["error"].as_str() {
+                return Err(format!("SFTP 初始化失败: {err}"));
+            }
+        }
+        if matches!(st, "failed" | "closed") || (st == "connected" && listed) {
             return Ok(pretty(json!({
                 "sftp_id": sftp_id,
                 "status": st,
@@ -729,16 +753,81 @@ pub fn operation_is_complete(
     seq > baseline_seq && progress_idle && status == expected_status
 }
 
+fn check_sftp_id(sftp: &Value, expected: &str) -> Result<(), String> {
+    if sftp["id"].as_str() != Some(expected) {
+        return Err("SFTP 会话已切换或断开，已停止操作".into());
+    }
+    Ok(())
+}
+
+/// 同一次调用的操作、轮询和目录刷新必须使用同一个 SFTP 会话。
+struct BoundSftp<'a> {
+    backend: &'a mut dyn McpBackend,
+    id: String,
+    tab_id: Option<String>,
+}
+
+impl<'a> BoundSftp<'a> {
+    fn new(args: &Value, backend: &'a mut dyn McpBackend) -> Result<Self, String> {
+        if !args.is_object() {
+            return Err("SFTP 工具参数必须是 JSON 对象".into());
+        }
+        let s = state(backend)?;
+        let sftp = &s["sftp"];
+        let id = sftp["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("SFTP 尚未连接，请先调用 sftp_connect")?;
+        if args.get("sftp_id").is_some() {
+            check_sftp_id(sftp, str_arg(args, "sftp_id")?)?;
+        }
+        let tab_id = if args.get("tab_id").is_some() {
+            let tid = str_arg(args, "tab_id")?;
+            let tab = find_tab(&s, Some(tid)).ok_or_else(|| format!("找不到标签页 {tid}"))?;
+            if tab["profile_id"] != sftp["profile_id"] || tab["target"] != sftp["target"] {
+                return Err("SFTP 主机与指定标签页不匹配，请先调用 sftp_connect".into());
+            }
+            Some(tid.to_string())
+        } else {
+            None
+        };
+        Ok(Self {
+            backend,
+            id: id.to_owned(),
+            tab_id,
+        })
+    }
+
+    fn state(&mut self) -> Result<Value, String> {
+        let s = state(self.backend)?;
+        let sftp = &s["sftp"];
+        check_sftp_id(sftp, &self.id)?;
+        if matches!(sftp["status_state"].as_str(), Some("failed" | "closed")) {
+            let reason = sftp["status_detail"].as_str().unwrap_or("连接已关闭");
+            return Err(format!("SFTP 会话已断开，已停止等待: {reason}"));
+        }
+        Ok(s)
+    }
+
+    fn control(&mut self, cmd: &str, mut args: Value) -> Result<Value, String> {
+        args["sftp_id"] = json!(self.id);
+        if let Some(tid) = &self.tab_id {
+            args["tab_id"] = json!(tid);
+        }
+        self.backend.control(cmd, args)
+    }
+}
+
 fn wait_sftp_listing(
     target_path: Option<&str>,
     baseline_seq: u64,
     timeout: Duration,
-    backend: &mut dyn McpBackend,
+    backend: &mut BoundSftp<'_>,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
     loop {
         std::thread::sleep(Duration::from_millis(120));
-        let s = state(backend)?;
+        let s = backend.state()?;
         let sftp = &s["sftp"];
         if let Some(err) = sftp["error"].as_str() {
             return Ok(json!({ "ok": false, "error": err, "cwd": sftp["cwd"] }));
@@ -761,8 +850,8 @@ fn wait_sftp_listing(
     }
 }
 
-fn ensure_sftp_cwd(backend: &mut dyn McpBackend) -> Result<String, String> {
-    let s = state(backend)?;
+fn ensure_sftp_cwd(backend: &mut BoundSftp<'_>) -> Result<String, String> {
+    let s = backend.state()?;
     let sftp = &s["sftp"];
     if sftp["connected"].as_bool() != Some(true) {
         return Err("SFTP 尚未连接，请先在 SFTP 面板选择主机或调用 sftp_connect".into());
@@ -786,8 +875,8 @@ fn ensure_sftp_cwd(backend: &mut dyn McpBackend) -> Result<String, String> {
     Ok(cwd)
 }
 
-fn sftp_list_baseline(backend: &mut dyn McpBackend) -> Result<u64, String> {
-    let s = state(backend)?;
+fn sftp_list_baseline(backend: &mut BoundSftp<'_>) -> Result<u64, String> {
+    let s = backend.state()?;
     s["sftp"]["list_seq"]
         .as_u64()
         .ok_or_else(|| "无法读取 SFTP 目录序号".to_string())
@@ -796,14 +885,14 @@ fn sftp_list_baseline(backend: &mut dyn McpBackend) -> Result<u64, String> {
 fn request_sftp_listing(
     path: &str,
     timeout: Duration,
-    backend: &mut dyn McpBackend,
+    backend: &mut BoundSftp<'_>,
 ) -> Result<Value, String> {
     let baseline = sftp_list_baseline(backend)?;
     backend.control("sftp_list", json!({ "path": path }))?;
     wait_sftp_listing(Some(path), baseline, timeout, backend)
 }
 
-fn tool_sftp_list(args: &Value, backend: &mut dyn McpBackend) -> Result<String, String> {
+fn tool_sftp_list(args: &Value, backend: &mut BoundSftp<'_>) -> Result<String, String> {
     let cwd = ensure_sftp_cwd(backend)?;
     let path = opt_str(args, "path").unwrap_or(cwd);
     let baseline = sftp_list_baseline(backend)?;
@@ -817,10 +906,10 @@ fn tool_sftp_list(args: &Value, backend: &mut dyn McpBackend) -> Result<String, 
     Ok(pretty(res))
 }
 
-fn wait_sftp_idle(timeout: Duration, backend: &mut dyn McpBackend) -> Result<Value, String> {
+fn wait_sftp_idle(timeout: Duration, backend: &mut BoundSftp<'_>) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
     loop {
-        let s = state(backend)?;
+        let s = backend.state()?;
         let sftp = &s["sftp"];
         let loading = sftp["loading"].as_bool().unwrap_or(false);
         let op_pending = sftp["operation_pending"].as_bool().unwrap_or(false);
@@ -838,12 +927,17 @@ fn wait_sftp_post_op_listing(
     target_dir: &str,
     list_baseline: u64,
     timeout: Duration,
-    backend: &mut dyn McpBackend,
+    backend: &mut BoundSftp<'_>,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
     let sftp = wait_sftp_idle(timeout, backend)?;
     let seq = sftp["list_seq"].as_u64().unwrap_or(0);
     let cwd = sftp["cwd"].as_str().unwrap_or("");
+    if cwd == target_dir {
+        if let Some(err) = sftp["error"].as_str() {
+            return Err(err.to_owned());
+        }
+    }
     if listing_is_complete(seq, list_baseline, false, cwd == target_dir) {
         return Ok(json!({
             "ok": true,
@@ -858,8 +952,25 @@ fn wait_sftp_post_op_listing(
     request_sftp_listing(target_dir, remaining, backend)
 }
 
-fn sftp_baseline(backend: &mut dyn McpBackend) -> Result<u64, String> {
-    let s = state(backend)?;
+/// 文件操作已经结束，刷新失败不能掩盖操作结果或返回另一个目录的内容。
+fn refreshed_entries(
+    outcome: &Value,
+    dir: &str,
+    baseline: u64,
+    timeout: Duration,
+    backend: &mut BoundSftp<'_>,
+) -> (Value, Option<String>) {
+    if outcome["ok"] != true {
+        return (Value::Null, None);
+    }
+    match wait_sftp_post_op_listing(dir, baseline, timeout, backend) {
+        Ok(mut res) => (res["entries"].take(), opt_str(&res, "error")),
+        Err(e) => (Value::Null, Some(e)),
+    }
+}
+
+fn sftp_baseline(backend: &mut BoundSftp<'_>) -> Result<u64, String> {
+    let s = backend.state()?;
     s["sftp"]["seq"]
         .as_u64()
         .ok_or_else(|| "无法读取 SFTP 操作序号".to_string())
@@ -869,13 +980,13 @@ fn wait_sftp_status_change(
     baseline_seq: u64,
     expected_status: &str,
     timeout: Duration,
-    backend: &mut dyn McpBackend,
+    backend: &mut BoundSftp<'_>,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
     let mut saw_progress = false;
     loop {
         std::thread::sleep(Duration::from_millis(80));
-        let s = state(backend)?;
+        let s = backend.state()?;
         let sftp = &s["sftp"];
         if let Some(err) = sftp["op_error"].as_str() {
             return Ok(json!({ "ok": false, "error": err }));
@@ -895,8 +1006,9 @@ fn wait_sftp_status_change(
     }
 }
 
-fn tool_sftp_upload(args: &Value, backend: &mut dyn McpBackend) -> Result<String, String> {
+fn tool_sftp_upload(args: &Value, backend: &mut BoundSftp<'_>) -> Result<String, String> {
     let local = str_arg(args, "local")?;
+    let overwrite = sftp_overwrite(args)?;
     let cwd = ensure_sftp_cwd(backend)?;
     let remote_dir = opt_str(args, "remote_dir").unwrap_or(cwd);
     let baseline = sftp_baseline(backend)?;
@@ -907,7 +1019,7 @@ fn tool_sftp_upload(args: &Value, backend: &mut dyn McpBackend) -> Result<String
         .ok_or_else(|| "无效的本地文件路径".to_string())?;
     backend.control(
         "sftp_upload",
-        json!({ "local": local, "remote_dir": remote_dir }),
+        json!({ "local": local, "remote_dir": remote_dir, "overwrite": overwrite }),
     )?;
     let outcome = wait_sftp_status_change(
         baseline,
@@ -915,29 +1027,29 @@ fn tool_sftp_upload(args: &Value, backend: &mut dyn McpBackend) -> Result<String
         Duration::from_secs(600),
         backend,
     )?;
-    let mut listing = Value::Null;
-    if outcome["ok"] == json!(true) {
-        if let Ok(res) = wait_sftp_post_op_listing(
-            remote_dir.as_str(),
-            list_baseline,
-            Duration::from_secs(8),
-            backend,
-        ) {
-            listing = res["entries"].clone();
-        }
-    }
+    let (listing, refresh_error) = refreshed_entries(
+        &outcome,
+        &remote_dir,
+        list_baseline,
+        Duration::from_secs(8),
+        backend,
+    );
     Ok(pretty(
-        json!({ "result": outcome, "remote_dir": remote_dir, "entries": listing }),
+        json!({ "result": outcome, "remote_dir": remote_dir, "entries": listing, "refresh_error": refresh_error }),
     ))
 }
 
-fn tool_sftp_download(args: &Value, backend: &mut dyn McpBackend) -> Result<String, String> {
+fn tool_sftp_download(args: &Value, backend: &mut BoundSftp<'_>) -> Result<String, String> {
     let remote = str_arg(args, "remote")?;
     let local = str_arg(args, "local")?;
+    let overwrite = sftp_overwrite(args)?;
     let _ = ensure_sftp_cwd(backend)?;
     let baseline = sftp_baseline(backend)?;
     let remote_name = remote.rsplit('/').next().unwrap_or(remote);
-    backend.control("sftp_download", json!({ "remote": remote, "local": local }))?;
+    backend.control(
+        "sftp_download",
+        json!({ "remote": remote, "local": local, "overwrite": overwrite }),
+    )?;
     let outcome = wait_sftp_status_change(
         baseline,
         &format!("已下载 {remote_name}"),
@@ -949,7 +1061,7 @@ fn tool_sftp_download(args: &Value, backend: &mut dyn McpBackend) -> Result<Stri
     ))
 }
 
-fn tool_sftp_mkdir(args: &Value, backend: &mut dyn McpBackend) -> Result<String, String> {
+fn tool_sftp_mkdir(args: &Value, backend: &mut BoundSftp<'_>) -> Result<String, String> {
     let name = str_arg(args, "name")?;
     let cwd = ensure_sftp_cwd(backend)?;
     let parent = opt_str(args, "parent").unwrap_or(cwd);
@@ -959,17 +1071,19 @@ fn tool_sftp_mkdir(args: &Value, backend: &mut dyn McpBackend) -> Result<String,
     let expected_status = format!("已创建 {}", name.rsplit('/').next().unwrap_or(name));
     let outcome =
         wait_sftp_status_change(baseline, &expected_status, Duration::from_secs(15), backend)?;
-    if outcome["ok"] == json!(true) {
-        let _ = wait_sftp_post_op_listing(&parent, list_baseline, Duration::from_secs(5), backend);
-    }
-    let s = state(backend)?;
-    let entries = s["sftp"]["entries"].clone();
+    let (entries, refresh_error) = refreshed_entries(
+        &outcome,
+        &parent,
+        list_baseline,
+        Duration::from_secs(5),
+        backend,
+    );
     Ok(pretty(
-        json!({ "result": outcome, "cwd": parent, "entries": entries }),
+        json!({ "result": outcome, "cwd": parent, "entries": entries, "refresh_error": refresh_error }),
     ))
 }
 
-fn tool_sftp_delete(args: &Value, backend: &mut dyn McpBackend) -> Result<String, String> {
+fn tool_sftp_delete(args: &Value, backend: &mut BoundSftp<'_>) -> Result<String, String> {
     let path = str_arg(args, "path")?;
     let is_dir = args
         .get("is_dir")
@@ -983,24 +1097,21 @@ fn tool_sftp_delete(args: &Value, backend: &mut dyn McpBackend) -> Result<String
     let expected_status = format!("已删除 {basename}");
     let outcome =
         wait_sftp_status_change(baseline, &expected_status, Duration::from_secs(15), backend)?;
-    let mut listing_cwd = cwd;
-    if outcome["ok"] == json!(true) {
-        if let Ok(s) = state(backend) {
-            if let Some(c) = s["sftp"]["cwd"].as_str() {
-                listing_cwd = c.to_string();
-            }
-        }
-        let _ = wait_sftp_post_op_listing(
-            listing_cwd.as_str(),
-            list_baseline,
-            Duration::from_secs(5),
-            backend,
-        );
-    }
-    let s = state(backend)?;
-    let entries = s["sftp"]["entries"].clone();
+    // 与 SftpPanel 删除当前目录后返回上一级的行为保持一致。
+    let listing_cwd = if outcome["ok"] == true && path == cwd {
+        crate::sftp::parent_remote(&cwd)
+    } else {
+        cwd
+    };
+    let (entries, refresh_error) = refreshed_entries(
+        &outcome,
+        &listing_cwd,
+        list_baseline,
+        Duration::from_secs(5),
+        backend,
+    );
     Ok(pretty(
-        json!({ "result": outcome, "cwd": listing_cwd, "entries": entries }),
+        json!({ "result": outcome, "cwd": listing_cwd, "entries": entries, "refresh_error": refresh_error }),
     ))
 }
 
@@ -1025,6 +1136,142 @@ fn tool_screenshot(args: &Value, backend: &mut dyn McpBackend) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MockSftp {
+        state: Value,
+        requests: Vec<(String, Value)>,
+    }
+
+    impl MockSftp {
+        fn new() -> Self {
+            Self {
+                state: json!({
+                    "tabs": [
+                        {"id": "a", "profile_id": "1", "target": "dev@a"},
+                        {"id": "b", "profile_id": "2", "target": "dev@b"}
+                    ],
+                    "sftp": {"id": "sess", "profile_id": "1", "target": "dev@a",
+                        "status_state": "connected", "connected": true,
+                        "list_seq": 1, "seq": 0, "cwd": "/home"}
+                }),
+                requests: Vec::new(),
+            }
+        }
+    }
+
+    impl McpBackend for MockSftp {
+        fn port(&self) -> u16 {
+            0
+        }
+        fn launch_app(&mut self) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn control(&mut self, cmd: &str, args: Value) -> Result<Value, String> {
+            match cmd {
+                "state" => Ok(self.state.clone()),
+                "sftp_connect" => Ok(json!({"sftp_id":"sess"})),
+                _ => {
+                    self.requests.push((cmd.to_owned(), args));
+                    Err("mock dispatched".to_owned())
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_operations_reject_mismatches_and_forward_both_ids() {
+        for name in [
+            "sftp_upload",
+            "sftp_download",
+            "sftp_delete",
+            "sftp_list",
+            "sftp_mkdir",
+        ] {
+            let mut backend = MockSftp::new();
+            let mut args =
+                json!({"tab_id":"b","name":"demo","local":"demo","remote":"/demo","path":"/demo"});
+            assert!(run_tool(name, &args, &mut backend).is_err());
+            assert!(backend.requests.is_empty());
+            args["tab_id"] = json!("a");
+            args["sftp_id"] = json!("previous");
+            assert!(run_tool(name, &args, &mut backend).is_err());
+            assert!(backend.requests.is_empty());
+            args.as_object_mut().unwrap().remove("sftp_id");
+            assert_eq!(
+                run_tool(name, &args, &mut backend).unwrap_err(),
+                "mock dispatched"
+            );
+            let (cmd, sent) = &backend.requests[0];
+            assert_eq!(cmd, name);
+            assert_eq!(sent["tab_id"], "a");
+            assert_eq!(sent["sftp_id"], "sess");
+        }
+    }
+
+    #[test]
+    fn transfers_distinguish_omitted_false_and_invalid_overwrite() {
+        for name in ["sftp_upload", "sftp_download"] {
+            let mut backend = MockSftp::new();
+            let mut args = json!({"local":"demo","remote":"/demo","overwrite":"false"});
+            assert!(run_tool(name, &args, &mut backend)
+                .unwrap_err()
+                .contains("overwrite"));
+            assert!(backend.requests.is_empty());
+            args["overwrite"] = json!(false);
+            assert_eq!(
+                run_tool(name, &args, &mut backend).unwrap_err(),
+                "mock dispatched"
+            );
+            assert_eq!(backend.requests[0].1["overwrite"], false);
+            args.as_object_mut().unwrap().remove("overwrite");
+            assert_eq!(
+                run_tool(name, &args, &mut backend).unwrap_err(),
+                "mock dispatched"
+            );
+            assert_eq!(backend.requests[1].1["overwrite"], true);
+        }
+    }
+
+    #[test]
+    fn post_operation_refresh_never_returns_stale_entries() {
+        let mut backend = MockSftp::new();
+        let outcome = json!({"ok":true});
+        backend.state["sftp"]["entries"] = json!(["stale"]);
+        backend.state["sftp"]["error"] = json!("read failed");
+        let mut session = BoundSftp::new(&json!({}), &mut backend).unwrap();
+        let (entries, error) =
+            refreshed_entries(&outcome, "/home", 1, Duration::ZERO, &mut session);
+        assert!(entries.is_null());
+        assert_eq!(error.as_deref(), Some("read failed"));
+        session.id = "previous".into();
+        let (entries, error) =
+            refreshed_entries(&outcome, "/home", 1, Duration::ZERO, &mut session);
+        assert!(entries.is_null());
+        assert!(error.unwrap().contains("切换"));
+        assert!(backend.requests.is_empty());
+    }
+
+    #[test]
+    fn waiting_stops_if_session_changes_or_init_fails() {
+        let mut backend = MockSftp::new();
+        let args = json!({"profile":"db"});
+        backend.state["sftp"]["id"] = json!("other");
+        assert!(tool_sftp_connect(&args, &mut backend)
+            .unwrap_err()
+            .contains("切换"));
+        backend.state["sftp"]["id"] = json!("sess");
+        backend.state["sftp"]["list_seq"] = json!(0);
+        backend.state["sftp"]["error"] = json!("initialization failed");
+        assert!(tool_sftp_connect(&args, &mut backend)
+            .unwrap_err()
+            .contains("initialization failed"));
+        let mut session = BoundSftp::new(&json!({}), &mut backend).unwrap();
+        session.id = "old".into();
+        assert!(session.state().is_err());
+        backend.state["sftp"]["status_state"] = json!("closed");
+        let mut session = BoundSftp::new(&json!({}), &mut backend).unwrap();
+        assert!(session.state().unwrap_err().contains("断开"));
+    }
 
     #[test]
     fn listing_wait_requires_a_new_result() {

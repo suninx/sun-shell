@@ -21,6 +21,15 @@ pub fn control_port() -> u16 {
         .unwrap_or(DEFAULT_CONTROL_PORT)
 }
 
+/// 仅在旧客户端省略参数时沿用原覆盖行为，显式传错类型不能放行。
+pub fn sftp_overwrite(args: &Value) -> Result<bool, String> {
+    match args.get("overwrite") {
+        None => Ok(true),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err("overwrite 必须为布尔值".into()),
+    }
+}
+
 /// 应用收到的请求。
 #[derive(Debug, Clone, Deserialize)]
 pub struct ControlRequest {
