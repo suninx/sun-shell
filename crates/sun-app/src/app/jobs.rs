@@ -6,6 +6,10 @@ pub(super) struct CommandTask {
     pub tab: Uuid,
     pub owner: u64,
     pub job: Job,
+    pub client: String,
+    pub target: String,
+    pub at: chrono::DateTime<chrono::Local>,
+    pub launch: super::timeline::Launch,
 }
 pub(super) struct Wait {
     pub args: Value,
@@ -68,6 +72,27 @@ impl SunApp {
             id,
             tab: tab.id,
             owner,
+            client: label.into(),
+            target: tab.profile.display_target(),
+            at: chrono::Local::now(),
+            launch: super::timeline::Launch {
+                tab: tab.id,
+                command: command.into(),
+                timeout: secs,
+                task: args["task_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&id.to_string())
+                    .chars()
+                    .take(128)
+                    .collect(),
+                reason: args["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(512)
+                    .collect(),
+            },
             job,
         });
         Ok(json!({"job_id":id,"tab_id":tab.id,"status":"running","timeout_secs":secs}))

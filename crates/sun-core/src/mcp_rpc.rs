@@ -302,7 +302,11 @@ tool("cancel_command","请求终止 SSH 命令并关闭独立通道，远端进�
     ]
 }
 
-fn tool(name: &str, description: &str, input_schema: Value) -> Value {
+fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
+    input_schema["properties"]["task_id"] =
+        json!({"type":"string","description":"同一连接内用于时间线分组的任务名","maxLength":128});
+    input_schema["properties"]["reason"] =
+        json!({"type":"string","description":"客户端提供的本步操作说明","maxLength":512});
     json!({ "name": name, "description": description, "inputSchema": input_schema })
 }
 
@@ -450,6 +454,13 @@ pub fn invoke_tool(
     let started = Instant::now();
     let settings = McpSettings::load();
     let res = settings.check_tool_allowed(name).and_then(|_| {
+        for (key, limit) in [("task_id", 128), ("reason", 512)] {
+            if let Some(val) = args.get(key) {
+                if val.as_str().is_none_or(|s| s.chars().count() > limit) {
+                    return Err(format!("{key} 必须是最多 {limit} 字符的文本"));
+                }
+            }
+        }
         if settings.needs_authorization(name) {
             // 在用户确认之前固定会话，等待期间切换主机不能改变操作目标。
             let mut args = args.clone();

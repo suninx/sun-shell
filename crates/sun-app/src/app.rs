@@ -43,6 +43,7 @@ mod approvals;
 mod jobs;
 mod pairing;
 mod policy;
+mod timeline;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 /// 顶栏高度（含 macOS 红绿灯所在区域）。
@@ -335,6 +336,7 @@ enum TabClick {
 enum McpSubTab {
     Server,
     Tools,
+    Timeline,
     Clients,
     Policies,
     Audit,
@@ -398,6 +400,7 @@ pub struct SunApp {
     jobs: VecDeque<jobs::CommandTask>,
     waits: Vec<jobs::Wait>,
     pairs: pairing::Pairings,
+    launch: Option<timeline::Launch>,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     grants: std::collections::BTreeMap<(u64, Uuid, String), Instant>,
@@ -753,6 +756,7 @@ impl SunApp {
             jobs: VecDeque::new(),
             waits: Vec::new(),
             pairs: Default::default(),
+            launch: None,
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             grants: Default::default(),
@@ -3493,6 +3497,11 @@ impl SunApp {
                         {
                             self.mcp_sub_tab = McpSubTab::Policies;
                         }
+                        if mcp_pill_tab(ui, "时间线", self.mcp_sub_tab == McpSubTab::Timeline)
+                            .clicked()
+                        {
+                            self.mcp_sub_tab = McpSubTab::Timeline;
+                        }
                         if mcp_pill_tab(ui, &audit_tab_label, self.mcp_sub_tab == McpSubTab::Audit)
                             .clicked()
                         {
@@ -3522,6 +3531,7 @@ impl SunApp {
             McpSubTab::Server => self.mcp_server_tab(ui),
             McpSubTab::Tools => self.mcp_tools_tab(ui),
             McpSubTab::Policies => self.policy_ui(ui),
+            McpSubTab::Timeline => self.timeline_ui(ui),
             McpSubTab::Clients => self.clients_ui(ui),
             McpSubTab::Audit => self.mcp_audit_tab(ui),
         }
@@ -4898,6 +4908,7 @@ impl SunApp {
         }
         if clear_all {
             self.telemetry.clear_history();
+            self.jobs.retain(|j| j.job.running());
             self.mcp_audit_expanded.clear();
             self.mcp_audit_collapsed_conns.clear();
             self.mcp_audit_conn_filter = None;
@@ -4955,6 +4966,7 @@ impl SunApp {
                 self.sftp_overwrite = Some((session_id, cmd, target));
             }
         }
+        self.launch_modal(ctx);
         self.expire_approvals();
         self.pairing_modal(ctx);
         // MCP 工具调用授权
@@ -5364,6 +5376,9 @@ impl SunApp {
                         "server" => McpSubTab::Server,
                         "tools" => McpSubTab::Tools,
                         "audit" => McpSubTab::Audit,
+                        "timeline" => McpSubTab::Timeline,
+                        "clients" => McpSubTab::Clients,
+                        "policies" => McpSubTab::Policies,
                         other => return Err(format!("未知 MCP 子选项卡: {other}")),
                     };
                 }
