@@ -45,6 +45,9 @@ impl SunApp {
                     clients.len(),
                     running
                 ));
+                if ui.button("任务模板").clicked() {
+                    self.templates.load(&self.store);
+                }
                 if ui.button("任务时间线").clicked() {
                     open = Some(McpSubTab::Timeline);
                 }

@@ -8,3 +8,4 @@ pub mod ssh;
 pub mod term;
 
 pub mod job;
+pub mod templates;

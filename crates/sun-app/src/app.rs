@@ -45,6 +45,7 @@ mod jobs;
 mod pairing;
 mod policy;
 mod privacy;
+mod templates;
 mod timeline;
 mod workspace;
 
@@ -408,6 +409,7 @@ pub struct SunApp {
     diagnostics: diagnostics::Diagnostics,
     privacy: privacy::Privacy,
     workspace: workspace::Workspace,
+    templates: templates::Templates,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     grants: std::collections::BTreeMap<(u64, Uuid, String), Instant>,
@@ -767,6 +769,7 @@ impl SunApp {
             diagnostics: Default::default(),
             privacy: Default::default(),
             workspace: Default::default(),
+            templates: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             grants: Default::default(),
@@ -1515,6 +1518,7 @@ impl SunApp {
                 icons::snippets,
             ),
             View::Logs => placeholder_page(ui, "日志", "连接与传输事件记录", icons::logs),
+            View::Workspace if self.templates.open => self.templates_ui(ui),
             View::Workspace => self.workspace_ui(ui),
         }
     }

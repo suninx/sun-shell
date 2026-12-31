@@ -292,6 +292,10 @@ impl ProfileStore {
         Ok(())
     }
 
+    pub(crate) fn template_key(&self) -> &SecretBox {
+        &self.secret
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

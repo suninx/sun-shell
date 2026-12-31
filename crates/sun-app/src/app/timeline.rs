@@ -148,6 +148,10 @@ impl SunApp {
                                     ui.label(format!("客户端说明 · {}", step.reason));
                                 }
                                 if let Some(launch) = &step.repeat {
+                                    if ui.button("保存为模板…").clicked() {
+                                        self.templates.edit_from_launch(&self.store, launch);
+                                        self.view = View::Workspace;
+                                    }
                                     if ui.button("重新执行…").clicked() {
                                         self.launch = Some(launch.clone());
                                     }
@@ -176,6 +180,10 @@ impl SunApp {
         let modal = egui::Modal::new(Id::unique("confirm_job")).show(ctx, |ui| {
             ui.set_width(460.);
             ui.heading("确认执行独立命令");
+            ui.strong(&launch.task);
+            if !launch.reason.is_empty() {
+                ui.label(&launch.reason);
+            }
             ui.label(format!(
                 "{} · {} · {} 秒超时",
                 tab_title(tab),
@@ -201,6 +209,7 @@ impl SunApp {
                 .and_then(|_| self.start_job(&args, 0, "本地确认"));
             match result {
                 Ok(_) => {
+                    self.templates.open = false;
                     self.view = View::Mcp;
                     self.mcp_sub_tab = McpSubTab::Timeline;
                     self.toast("任务已启动", false);
