@@ -75,56 +75,70 @@ impl SunApp {
             .iter()
             .filter(|t| self.mcp_settings.check_tool_allowed(t.name).is_ok())
             .count();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("服务概览");
+        let disabled_names: Vec<&str> = MCP_TOOLS
+            .iter()
+            .filter(|t| self.mcp_settings.check_tool_allowed(t.name).is_err())
+            .map(|t| t.name)
+            .collect();
+        mcp_tab_content(ui, "mcp_overview_scroll", |ui| {
+            mcp_section_header(ui, "服务概览");
+            ui.add_space(12.0);
+            let card_w = ((ui.available_width() - 30.0) / 4.0).max(120.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.y = 10.0;
                 for (label, n) in [
                     ("客户端连接", active),
                     ("在线终端", count),
                     ("运行任务", running),
                     ("待配对 / 审批", pending),
                 ] {
-                    Frame::new()
-                        .fill(Palette::BG_CARD)
-                        .corner_radius(6.)
-                        .inner_margin(14.)
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.weak(label);
-                                ui.heading(n.to_string());
-                            });
-                        });
+                    mcp_stat_card(ui, label, &n.to_string(), card_w);
                 }
             });
-            ui.label(format!(
-                "全局工具可用 {enabled} / {} · 具体操作还受客户端和主机权限限制",
-                MCP_TOOLS.len()
-            ));
-            if enabled < MCP_TOOLS.len() {
-                let names = MCP_TOOLS
-                    .iter()
-                    .filter(|t| self.mcp_settings.check_tool_allowed(t.name).is_err())
-                    .map(|t| t.name)
-                    .collect::<Vec<_>>();
-                ui.label(format!(
-                    "如需使用，请检查工具与服务器设置 · {}",
-                    names.join(", ")
-                ));
-            }
-            if self.mcp_paused {
-                ui.colored_label(Palette::AMBER, "请先恢复全局 MCP。");
-            }
-            if port.is_none() {
+            ui.add_space(12.0);
+            mcp_caption(
+                ui,
+                &format!(
+                    "全局工具可用 {enabled} / {} · 具体操作还受客户端和主机权限限制",
+                    MCP_TOOLS.len()
+                ),
+            );
+            if !disabled_names.is_empty() {
+                ui.add_space(4.0);
                 ui.label(
-                    "未监听，请在服务器页启用服务。若端口被占用，请更换端口并更新客户端配置。",
+                    RichText::new(format!(
+                        "部分工具已停用，如需使用请在「公开的工具」中开启 · {}",
+                        disabled_names.join(", ")
+                    ))
+                    .size(12.5)
+                    .color(Palette::AMBER),
                 );
             }
-            ui.separator();
+            if self.mcp_paused {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("MCP 已全局暂停，请点击顶栏「恢复全局 MCP」继续。")
+                        .size(12.5)
+                        .color(Palette::AMBER),
+                );
+            }
+            if port.is_none() {
+                ui.add_space(8.0);
+                mcp_caption(
+                    ui,
+                    "未监听，请在「MCP 服务器」页启用服务。若端口被占用，请更换端口并更新客户端配置。",
+                );
+            }
+            ui.add_space(20.0);
+            mcp_section_header(ui, "接入诊断");
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.heading("接入诊断");
+                ui.spacing_mut().item_spacing.x = 10.0;
                 if self.diagnostics.pending.is_some() {
                     ui.spinner();
-                } else if ui.button("运行诊断").clicked() {
+                    mcp_caption(ui, "正在检查本地端口与各客户端配置…");
+                } else if small_button(ui, "运行诊断", true).clicked() {
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.diagnostics.pending = Some(rx);
                     self.diagnostics.results.clear();
@@ -168,10 +182,29 @@ impl SunApp {
                         let _ = tx.send(results);
                         ctx.request_repaint();
                     });
+                } else if self.diagnostics.results.is_empty() {
+                    mcp_caption(ui, "检查本地端口、stdio 桥接与各客户端配置状态。");
                 }
             });
-            for row in &self.diagnostics.results {
-                ui.label(row);
+            if !self.diagnostics.results.is_empty() {
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(Palette::BG_INPUT)
+                    .stroke(Stroke::new(1.0, Palette::BORDER))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.vertical(|ui| {
+                            for row in &self.diagnostics.results {
+                                ui.label(
+                                    RichText::new(row)
+                                        .font(FontId::monospace(12.0))
+                                        .color(Palette::TEXT),
+                                );
+                            }
+                        });
+                    });
             }
         });
     }

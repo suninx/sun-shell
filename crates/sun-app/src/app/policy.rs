@@ -81,11 +81,14 @@ impl SunApp {
 
     pub(super) fn policy_ui(&mut self, ui: &mut Ui) {
         let mut changed = false;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("主机和分组权限");
-            ui.label(
+        mcp_tab_content(ui, "policies_scroll", |ui| {
+            mcp_section_header(ui, "主机和分组权限");
+            ui.add_space(12.0);
+            mcp_caption(
+                ui,
                 "主机优先，其次取最近的上级分组。未配置时使用全局设置。取消勾选的操作始终禁止。",
             );
+            ui.add_space(14.0);
             let groups = self
                 .store
                 .all_groups()
@@ -111,66 +114,108 @@ impl SunApp {
                 };
                 ui.push_id((group, &id), |ui| {
                     let mut custom = policies.contains_key(&id);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(label);
-                        if ui.checkbox(&mut custom, "独立策略").changed() {
-                            if custom {
-                                policies.insert(id.clone(), HostPolicy::default());
-                            } else {
-                                policies.remove(&id);
-                            }
-                            changed = true;
-                        }
-                        if !custom {
-                            ui.weak("继承");
-                        }
-                    });
-                    if let Some(rule) = policies.get_mut(&id) {
-                        let before = rule.clone();
-                        ui.horizontal_wrapped(|ui| {
-                            for (mode, name) in [
-                                (PolicyMode::Deny, "禁止"),
-                                (PolicyMode::ReadOnly, "只读"),
-                                (PolicyMode::Confirm, "逐次确认"),
-                                (PolicyMode::Allow, "免确认"),
-                            ] {
-                                ui.selectable_value(&mut rule.mode, mode, name);
-                            }
-                            if ui.button("授权 15 分钟").clicked() {
-                                rule.mode = PolicyMode::Until(chrono::Utc::now().timestamp() + 900);
-                            }
-                            if let PolicyMode::Until(end) = rule.mode {
-                                let left = end - chrono::Utc::now().timestamp();
-                                ui.label(if left > 0 {
-                                    format!("剩余 {} 分钟", (left + 59) / 60)
-                                } else {
-                                    "已到期 · 禁止".into()
-                                });
-                                ui.ctx().request_repaint_after(Duration::from_secs(1));
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            for (key, label) in [
-                                ("get_screen", "读屏"),
-                                ("send_input", "输入"),
-                                ("sftp_list", "列目录"),
-                                ("sftp_download", "下载"),
-                                ("sftp_upload", "上传 / 建目录"),
-                                ("sftp_delete", "删除 / 改名"),
-                            ] {
-                                let mut enabled = !rule.blocked.contains(key);
-                                if ui.checkbox(&mut enabled, label).changed() {
-                                    if enabled {
-                                        rule.blocked.remove(key);
-                                    } else {
-                                        rule.blocked.insert(key.into());
+                    Frame::new()
+                        .fill(Palette::BG_CARD)
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.label(
+                                    RichText::new(&label)
+                                        .font(theme::font_semibold(13.0))
+                                        .color(Palette::TEXT),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !custom {
+                                        ui.label(
+                                            RichText::new("继承全局")
+                                                .size(12.0)
+                                                .color(Palette::TEXT_FAINT),
+                                        );
                                     }
+                                    mcp_checkbox(ui, &mut custom, "独立策略", true);
+                                });
+                            });
+                            if !custom {
+                                if policies.contains_key(&id) {
+                                    policies.remove(&id);
+                                    changed = true;
+                                }
+                            } else {
+                                if !policies.contains_key(&id) {
+                                    policies.insert(id.clone(), HostPolicy::default());
+                                    changed = true;
+                                }
+                                if let Some(rule) = policies.get_mut(&id) {
+                                    let before = rule.clone();
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (mode, name) in [
+                                            (PolicyMode::Deny, "禁止"),
+                                            (PolicyMode::ReadOnly, "只读"),
+                                            (PolicyMode::Confirm, "逐次确认"),
+                                            (PolicyMode::Allow, "免确认"),
+                                        ] {
+                                            if mcp_chip(ui, name, rule.mode == mode).clicked() {
+                                                rule.mode = mode;
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                        if small_button(ui, "授权 15 分钟", true).clicked() {
+                                            rule.mode = PolicyMode::Until(
+                                                chrono::Utc::now().timestamp() + 900,
+                                            );
+                                        }
+                                        if let PolicyMode::Until(end) = rule.mode {
+                                            let left = end - chrono::Utc::now().timestamp();
+                                            let text = if left > 0 {
+                                                format!("剩余 {} 分钟", (left + 59) / 60)
+                                            } else {
+                                                "已到期 · 禁止".into()
+                                            };
+                                            ui.label(RichText::new(text).size(12.0).color(
+                                                if left > 0 {
+                                                    Palette::TEXT_SUB
+                                                } else {
+                                                    Palette::AMBER
+                                                },
+                                            ));
+                                            ui.ctx().request_repaint_after(Duration::from_secs(1));
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        ui.label(
+                                            RichText::new("禁用操作")
+                                                .size(12.0)
+                                                .color(Palette::TEXT_SUB),
+                                        );
+                                        for (key, label) in [
+                                            ("get_screen", "读屏"),
+                                            ("send_input", "输入"),
+                                            ("sftp_list", "列目录"),
+                                            ("sftp_download", "下载"),
+                                            ("sftp_upload", "上传 / 建目录"),
+                                            ("sftp_delete", "删除 / 改名"),
+                                        ] {
+                                            let mut enabled = !rule.blocked.contains(key);
+                                            if mcp_checkbox(ui, &mut enabled, label, true) {
+                                                if enabled {
+                                                    rule.blocked.remove(key);
+                                                } else {
+                                                    rule.blocked.insert(key.into());
+                                                }
+                                            }
+                                        }
+                                    });
+                                    changed |= before != *rule;
                                 }
                             }
                         });
-                        changed |= before != *rule;
-                    }
-                    ui.separator();
+                    ui.add_space(8.0);
                 });
             }
         });

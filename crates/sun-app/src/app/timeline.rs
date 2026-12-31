@@ -96,75 +96,143 @@ fn report(conn: u64, name: &str, steps: &[Step]) -> Value {
 
 impl SunApp {
     pub(super) fn timeline_ui(&mut self, ui: &mut Ui) {
-        ui.heading("任务时间线");
-        ui.label("按客户端连接与任务分组 · 客户端说明仅供参考 · 报告含命令和输出，请检查后分享");
-        let groups = group_entries(&self.telemetry.snapshot().2, &self.jobs);
-        if groups.is_empty() {
-            ui.weak("尚无任务。调用工具时可提供 task_id 和 reason。");
-        }
-        let mut rows: Vec<_> = groups.into_iter().collect();
-        rows.sort_by(|a, b| b.1.last().unwrap().time.cmp(&a.1.last().unwrap().time));
-        egui::ScrollArea::vertical()
-            .id_salt("timeline")
-            .show(ui, |ui| {
-                for ((conn, name), steps) in rows {
-                    let total = steps.len();
-                    let done = steps.iter().filter(|s| s.status != "运行中").count();
-                    if done < total {
-                        ui.ctx().request_repaint_after(Duration::from_millis(400));
-                    }
-                    ui.push_id((conn, &name), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!(
-                                "#{} · {} · {}",
-                                conn,
-                                steps[0].client,
-                                single_line_preview(&name, 60)
-                            ));
-                            ui.label(format!("{done}/{total} 步已结束"));
-                            if ui.button("导出 JSON").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name("sun-shell-report.json")
-                                    .save_file()
-                                {
-                                    let body =
-                                        serde_json::to_vec_pretty(&report(conn, &name, &steps))
+        mcp_tab_content(ui, "timeline_scroll", |ui| {
+            mcp_section_header(ui, "任务时间线");
+            ui.add_space(12.0);
+            mcp_caption(
+                ui,
+                "按客户端连接与任务分组 · 客户端说明仅供参考 · 报告含命令和输出，请检查后分享",
+            );
+            ui.add_space(14.0);
+            let groups = group_entries(&self.telemetry.snapshot().2, &self.jobs);
+            if groups.is_empty() {
+                Frame::new()
+                    .fill(Palette::BG_CARD)
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("尚无任务")
+                                    .font(theme::font_semibold(13.0))
+                                    .color(Palette::TEXT),
+                            );
+                            ui.add_space(4.0);
+                            mcp_caption(
+                                ui,
+                                "调用工具时可提供 task_id 和 reason，执行过程会记录在这里。",
+                            );
+                            ui.add_space(8.0);
+                        });
+                    });
+            }
+            let mut rows: Vec<_> = groups.into_iter().collect();
+            rows.sort_by(|a, b| b.1.last().unwrap().time.cmp(&a.1.last().unwrap().time));
+            for ((conn, name), steps) in rows {
+                let total = steps.len();
+                let done = steps.iter().filter(|s| s.status != "运行中").count();
+                if done < total {
+                    ui.ctx().request_repaint_after(Duration::from_millis(400));
+                }
+                ui.push_id((conn, &name), |ui| {
+                    Frame::new()
+                        .fill(Palette::BG_CARD)
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "#{} · {} · {}",
+                                        conn,
+                                        steps[0].client,
+                                        single_line_preview(&name, 60)
+                                    ))
+                                    .font(theme::font_semibold(13.0))
+                                    .color(Palette::TEXT),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let running = done < total;
+                                    ui.label(
+                                        RichText::new(format!("{done}/{total} 步已结束"))
+                                            .size(12.0)
+                                            .color(if running {
+                                                Palette::AMBER
+                                            } else {
+                                                Palette::TEXT_SUB
+                                            }),
+                                    );
+                                    if small_button(ui, "导出 JSON", true).clicked() {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_file_name("sun-shell-report.json")
+                                            .save_file()
+                                        {
+                                            let body = serde_json::to_vec_pretty(&report(
+                                                conn, &name, &steps,
+                                            ))
                                             .unwrap();
-                                    match std::fs::write(path, body) {
-                                        Ok(_) => self.toast("已导出任务报告", false),
-                                        Err(e) => self.toast(format!("导出失败 {e}"), true),
+                                            match std::fs::write(path, body) {
+                                                Ok(_) => self.toast("已导出任务报告", false),
+                                                Err(e) => self.toast(format!("导出失败 {e}"), true),
+                                            }
+                                        }
                                     }
-                                }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            for (i, step) in steps.iter().enumerate() {
+                                egui::CollapsingHeader::new(
+                                    RichText::new(format!(
+                                        "{}   {}   {}   {} ms",
+                                        step.time, step.tool, step.status, step.duration_ms
+                                    ))
+                                    .size(12.0)
+                                    .color(Palette::TEXT_SUB),
+                                )
+                                .id_salt(i)
+                                .show(ui, |ui| {
+                                    if !step.reason.is_empty() {
+                                        mcp_caption(ui, &format!("客户端说明 · {}", step.reason));
+                                    }
+                                    if let Some(launch) = &step.repeat {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if small_button(ui, "保存为模板…", true).clicked()
+                                            {
+                                                self.templates
+                                                    .edit_from_launch(&self.store, launch);
+                                                self.view = View::Workspace;
+                                            }
+                                            if small_button(ui, "重新执行…", true).clicked() {
+                                                self.launch = Some(launch.clone());
+                                            }
+                                        });
+                                    }
+                                    Frame::new()
+                                        .fill(Palette::BG_INPUT)
+                                        .corner_radius(7.0)
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(sun_core::mcp::audit_preview(
+                                                    &serde_json::to_string_pretty(&step.result)
+                                                        .unwrap_or_default(),
+                                                ))
+                                                .font(FontId::monospace(11.5))
+                                                .color(Palette::TEXT_SUB),
+                                            );
+                                        });
+                                });
                             }
                         });
-                        for (i, step) in steps.iter().enumerate() {
-                            egui::CollapsingHeader::new(format!(
-                                "{}   {}   {}   {} ms",
-                                step.time, step.tool, step.status, step.duration_ms
-                            ))
-                            .id_salt(i)
-                            .show(ui, |ui| {
-                                if !step.reason.is_empty() {
-                                    ui.label(format!("客户端说明 · {}", step.reason));
-                                }
-                                if let Some(launch) = &step.repeat {
-                                    if ui.button("保存为模板…").clicked() {
-                                        self.templates.edit_from_launch(&self.store, launch);
-                                        self.view = View::Workspace;
-                                    }
-                                    if ui.button("重新执行…").clicked() {
-                                        self.launch = Some(launch.clone());
-                                    }
-                                }
-                                ui.monospace(sun_core::mcp::audit_preview(
-                                    &serde_json::to_string_pretty(&step.result).unwrap_or_default(),
-                                ));
-                            });
-                        }
-                        ui.separator();
-                    });
-                }
-            });
+                    ui.add_space(8.0);
+                });
+            }
+        });
     }
 
     pub(super) fn launch_modal(&mut self, ctx: &egui::Context) {

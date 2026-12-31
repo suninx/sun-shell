@@ -18,13 +18,16 @@ impl Pairings {
     }
 }
 fn scopes(ui: &mut Ui, scope: &mut ClientScope) {
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         for (s, name) in [
             (ClientScope::Read, "只读"),
             (ClientScope::Terminal, "终端"),
             (ClientScope::Full, "全部工具"),
         ] {
-            ui.selectable_value(scope, s, name);
+            if mcp_chip(ui, name, *scope == s).clicked() {
+                *scope = s;
+            }
         }
     });
 }
@@ -155,50 +158,68 @@ impl SunApp {
         let active = self.telemetry.active_conn_ids();
         let mut dirty = false;
         let mut affected = BTreeSet::new();
-        egui::ScrollArea::vertical()
-            .id_salt("clients")
-            .show(ui, |ui| {
-                ui.heading("配对与授权");
-                ui.label("每个客户端使用独立配对码。");
-                ui.monospace("stdio    SUN_SHELL_PAIRING_TOKEN");
-                ui.monospace("HTTP / SSE    Authorization: Bearer <配对码>");
-                if ui.button("生成并复制新配对码").clicked() {
-                    ui.ctx().copy_text(Uuid::new_v4().to_string());
-                    self.toast("配对码已复制，请将它保存在客户端配置中", false);
+        mcp_tab_content(ui, "clients_scroll", |ui| {
+            mcp_section_header(ui, "配对与授权");
+            ui.add_space(12.0);
+            mcp_caption(ui, "每个客户端使用独立配对码，接入时按传输方式提供：");
+            ui.add_space(8.0);
+            mcp_code_row(ui, "stdio        SUN_SHELL_PAIRING_TOKEN=<配对码>");
+            ui.add_space(6.0);
+            mcp_code_row(ui, "HTTP / SSE   Authorization: Bearer <配对码>");
+            ui.add_space(10.0);
+            if small_button(ui, "生成并复制新配对码", true).clicked() {
+                ui.ctx().copy_text(Uuid::new_v4().to_string());
+                self.toast("配对码已复制，请将它保存在客户端配置中", false);
+            }
+            ui.add_space(12.0);
+            mcp_caption(ui, "只读可查询会话、屏幕和目录。终端可连接和执行命令。");
+            mcp_caption(ui, "全部工具包含 SFTP 写入、配置修改和审计。");
+
+            ui.add_space(20.0);
+            mcp_section_header(ui, "本次连接");
+            ui.add_space(12.0);
+            let mut local_rows = 0;
+            self.pairs.local.retain(|id, g| {
+                let before = g.clone();
+                let remove = grant_row(ui, &format!("#{id}"), g);
+                local_rows += 1;
+                if before != *g || remove {
+                    affected.insert(*id);
                 }
-                ui.label("只读可查询会话、屏幕和目录。终端可连接和执行命令。");
-                ui.label("全部工具包含 SFTP 写入、配置修改和审计。");
-                ui.separator();
-                ui.strong("本次连接");
-                self.pairs.local.retain(|id, g| {
-                    let before = g.clone();
-                    let remove = grant_row(ui, &format!("#{id}"), g);
-                    if before != *g || remove {
-                        affected.insert(*id);
-                    }
-                    if remove {
-                        self.pairs.denied.insert(*id);
-                    }
-                    !remove
-                });
-                ui.strong("已记住的配对");
-                self.mcp_settings.trusted_clients.retain(|hash, g| {
-                    let before = g.clone();
-                    let remove = grant_row(ui, hash.get(..12).unwrap_or_default(), g);
-                    if remove || before != *g {
-                        dirty = true;
-                        for id in &active {
-                            if self.telemetry.pairing(*id).ok().flatten().as_ref() == Some(hash) {
-                                affected.insert(*id);
-                                if remove {
-                                    self.pairs.denied.insert(*id);
-                                }
+                if remove {
+                    self.pairs.denied.insert(*id);
+                }
+                !remove
+            });
+            if local_rows == 0 {
+                mcp_caption(ui, "尚无客户端连接。配对后在这里管理它们的权限。");
+            }
+
+            ui.add_space(20.0);
+            mcp_section_header(ui, "已记住的配对");
+            ui.add_space(12.0);
+            let mut trusted_rows = 0;
+            self.mcp_settings.trusted_clients.retain(|hash, g| {
+                let before = g.clone();
+                let remove = grant_row(ui, hash.get(..12).unwrap_or_default(), g);
+                trusted_rows += 1;
+                if remove || before != *g {
+                    dirty = true;
+                    for id in &active {
+                        if self.telemetry.pairing(*id).ok().flatten().as_ref() == Some(hash) {
+                            affected.insert(*id);
+                            if remove {
+                                self.pairs.denied.insert(*id);
                             }
                         }
                     }
-                    !remove
-                });
+                }
+                !remove
             });
+            if trusted_rows == 0 {
+                mcp_caption(ui, "暂无记住的配对。勾选「记住此客户端」后自动保存。");
+            }
+        });
         if dirty {
             self.save_mcp_settings();
         }
@@ -212,21 +233,45 @@ fn grant_row(ui: &mut Ui, key: &str, grant: &mut ClientGrant) -> bool {
     let mut remove = false;
     ui.push_id(key, |ui| {
         let until = chrono::DateTime::from_timestamp(grant.expires, 0)
+            .filter(|_| grant.expires < i64::MAX / 2)
             .map(|d| {
                 d.with_timezone(&chrono::Local)
                     .format("%m-%d %H:%M")
                     .to_string()
             })
-            .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} · {} · 到期 {}", key, grant.label, until));
-            ui.checkbox(&mut grant.paused, "暂停");
-            if ui.button("撤销").clicked() {
-                remove = true;
-            }
-        });
-        scopes(ui, &mut grant.scope);
-        ui.separator();
+            .unwrap_or_else(|| "长期".into());
+        Frame::new()
+            .fill(Palette::BG_CARD)
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new(format!("{key} · {}", grant.label))
+                            .font(theme::font_semibold(13.0))
+                            .color(Palette::TEXT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("到期 {until}"))
+                                .size(12.0)
+                                .color(Palette::TEXT_FAINT),
+                        );
+                        if small_button(ui, "撤销", true).clicked() {
+                            remove = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    mcp_checkbox(ui, &mut grant.paused, "暂停", true);
+                    ui.add_space(4.0);
+                    scopes(ui, &mut grant.scope);
+                });
+            });
+        ui.add_space(6.0);
     });
     remove
 }

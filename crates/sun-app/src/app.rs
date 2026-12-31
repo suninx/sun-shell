@@ -3521,7 +3521,7 @@ impl SunApp {
                         ui.weak("未启用");
                     }
                     if !self.mcp_paused
-                        && ui.button("全局暂停 MCP  ·  Ctrl/⌘ + Shift + Esc").clicked()
+                        && small_button(ui, "全局暂停 MCP  ·  Ctrl/⌘ + Shift + Esc", true).clicked()
                     {
                         self.pause_all();
                     }
@@ -7945,6 +7945,104 @@ fn mcp_section_header(ui: &mut Ui, title: &str) {
             Stroke::new(1.0, Palette::BORDER),
         );
     }
+}
+
+/// MCP 子页统一的内容包装：左右 24 边距、限宽 760、卡片式排版（与服务器页一致）。
+fn mcp_tab_content(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .inner_margin(Margin::symmetric(24, 0))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(salt)
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    let content_w = ui.available_width().clamp(360.0, 760.0);
+                    ui.set_max_width(content_w);
+                    ui.add_space(18.0);
+                    add(ui);
+                    ui.add_space(24.0);
+                });
+        });
+}
+
+/// 服务概览统计卡：标签 12px 次级色 + 数值 22px 半粗。
+fn mcp_stat_card(ui: &mut Ui, label: &str, value: &str, min_w: f32) {
+    Frame::new()
+        .fill(Palette::BG_CARD)
+        .corner_radius(8.0)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(min_w);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(label).size(12.0).color(Palette::TEXT_SUB));
+                ui.label(
+                    RichText::new(value)
+                        .font(theme::font_semibold(22.0))
+                        .color(Palette::TEXT),
+                );
+            });
+        });
+}
+
+/// 12.5px 次级说明文字。
+fn mcp_caption(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.5).color(Palette::TEXT_SUB));
+}
+
+/// 代码片段行：等宽字体，输入框底色圆角。
+fn mcp_code_row(ui: &mut Ui, text: &str) {
+    Frame::new()
+        .fill(Palette::BG_INPUT)
+        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .corner_radius(7.0)
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new(text)
+                    .font(FontId::monospace(12.0))
+                    .color(Palette::TEXT),
+            );
+        });
+}
+
+/// 可选中小圆片（权限模式 / 范围选择），激活态用搜索框底色。
+fn mcp_chip(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let w = text_width_est(label, 12.0) + 18.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+    let t = theme::anim(ui, ("mcp_chip", label), resp.hovered());
+    let painter = ui.painter_at(rect);
+    let bg = if active {
+        Palette::BG_SEARCH
+    } else if t > 0.0 {
+        Color32::from_white_alpha((t * 14.0) as u8)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg.a() > 0 {
+        painter.rect_filled(rect, 6.0, bg);
+    }
+    if active {
+        painter.rect_stroke(
+            rect,
+            6.0,
+            Stroke::new(1.0, Palette::BORDER),
+            StrokeKind::Inside,
+        );
+    }
+    let color = if active {
+        Palette::TEXT
+    } else {
+        theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t)
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::font_medium(12.0),
+        color,
+    );
+    resp
 }
 
 /// 自绘圆角复选框（勾选时呈主题蓝底白对勾）。
