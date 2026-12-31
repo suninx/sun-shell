@@ -39,6 +39,7 @@ use crate::sftp_panel::SftpPanel;
 use crate::terminal_view::TerminalView;
 use crate::theme::{self, Palette, TERM_THEMES};
 
+mod jobs;
 mod policy;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -387,6 +388,8 @@ pub struct SunApp {
     host_key_queue: VecDeque<HostKeyPrompt>,
     mcp_auth_prompt: Option<McpAuthPrompt>,
     listing_grants: std::collections::BTreeMap<u64, (Uuid, u64)>,
+    jobs: VecDeque<jobs::CommandTask>,
+    waits: Vec<jobs::Wait>,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     mcp_pending_connect_brave: BTreeSet<u64>,
@@ -739,6 +742,8 @@ impl SunApp {
             host_key_queue: VecDeque::new(),
             mcp_auth_prompt: None,
             listing_grants: Default::default(),
+            jobs: VecDeque::new(),
+            waits: Vec::new(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             mcp_pending_connect_brave: BTreeSet::new(),
@@ -941,6 +946,9 @@ impl SunApp {
             return;
         }
         let tab = self.tabs.remove(idx);
+        for j in self.jobs.iter_mut().filter(|j| j.tab == tab.id) {
+            j.job.cancel();
+        }
         self.cancel_host_key_prompts(tab.id);
         let _ = tab.cmd_tx.send(SessionCommand::Disconnect);
         // tab 被 drop 后，命令通道关闭，会话与 SFTP 任务会自行退出。
@@ -5216,6 +5224,8 @@ impl SunApp {
         }
         match cmd {
             "state" => Ok(self.client_state(conn_id)),
+            "exec_command" => self.start_job(args, conn_id, client_label),
+            "get_command" | "cancel_command" | "wait_output" => self.job_result(cmd, args, conn_id),
 
             "connect" => {
                 let target = args
@@ -5753,9 +5763,21 @@ impl SunApp {
     }
 
     fn resolve_target_tab(&self, tool_or_cmd: &str, args: &Value) -> Option<(Uuid, String, bool)> {
+        if matches!(
+            tool_or_cmd,
+            "get_command" | "wait_output" | "cancel_command"
+        ) {
+            let job = self
+                .jobs
+                .iter()
+                .find(|j| args["job_id"] == j.id.to_string())?;
+            let t = self.tabs.iter().find(|t| t.id == job.tab)?;
+            return Some((t.id, tab_title(t), t.mcp_brave));
+        }
         let tab_scoped = matches!(
             tool_or_cmd,
             "send_input"
+                | "exec_command"
                 | "input"
                 | "close_tab"
                 | "focus_tab"
@@ -5997,6 +6019,16 @@ impl SunApp {
             ctx.request_repaint();
             return;
         }
+        if cmd == "wait_output" {
+            let secs = args["wait_secs"].as_u64().unwrap_or(15).clamp(1, 60);
+            self.waits.push(jobs::Wait {
+                args,
+                conn_id,
+                reply,
+                deadline: Instant::now() + Duration::from_secs(secs),
+            });
+            return;
+        }
         let res = self.handle_control(cmd.as_str(), &args, conn_id, &client_label);
         let _ = reply.send(res);
     }
@@ -6224,6 +6256,7 @@ impl eframe::App for SunApp {
             .show(ui, |ui| self.central(ui));
 
         self.pump_control(&ctx);
+        self.pump_waits();
         self.modals(&ctx);
         self.render_toast(&ctx);
     }

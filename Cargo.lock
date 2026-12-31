@@ -3725,6 +3725,7 @@ dependencies = [
  "anyhow",
  "base64",
  "dirs",
+ "rand",
  "russh",
  "russh-sftp",
  "serde",

@@ -120,6 +120,10 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 }
             }),
         ),
+tool("exec_command","在已连接标签的独立 SSH 通道执行命令，返回任务 ID。",json!({"type":"object","properties":{"tab_id":{"type":"string"},"command":{"type":"string","minLength":1},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600,"default":60}},"required":["command"]})),
+tool("get_command","查看本连接任务的状态、标准输出、标准错误、退出码和耗时。",json!({"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]})),
+tool("wait_output","等待输出包含指定文本，省略文本时等待任务结束。等待超时不会停止任务。",json!({"type":"object","properties":{"job_id":{"type":"string"},"text":{"type":"string"},"wait_secs":{"type":"integer","minimum":1,"maximum":60,"default":15}},"required":["job_id"]})),
+tool("cancel_command","请求终止 SSH 命令并关闭独立通道，远端进程可能继续运行。",json!({"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]})),
         tool(
             "send_input",
             "向终端发送键盘输入。默认在末尾追加回车执行。",
@@ -449,7 +453,9 @@ pub fn invoke_tool(
         if settings.needs_authorization(name) {
             // 在用户确认之前固定会话，等待期间切换主机不能改变操作目标。
             let mut args = args.clone();
-            if matches!(name, "send_input" | "close_tab") && args["tab_id"].as_str().is_none() {
+            if matches!(name, "send_input" | "close_tab" | "exec_command")
+                && args["tab_id"].as_str().is_none()
+            {
                 if !args.is_object() {
                     return Err("工具参数必须是对象".into());
                 }
@@ -585,6 +591,9 @@ fn run_tool(name: &str, args: &Value, backend: &mut dyn McpBackend) -> Result<St
                 a["tab_id"] = json!(t);
             }
             Ok(pretty(backend.control("input", a)?))
+        }
+        "exec_command" | "get_command" | "cancel_command" | "wait_output" => {
+            Ok(pretty(backend.control(name, args.clone())?))
         }
         "set_ui" => Ok(pretty(backend.control("set_ui", args.clone())?)),
         "close_tab" => {

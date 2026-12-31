@@ -39,6 +39,8 @@ impl HostPolicy {
     /// true 表示必须由本机用户确认。超时后拒绝，不回退到全局免确认。
     pub fn requires_confirmation(&self, tool: &str, now: i64) -> Result<bool, String> {
         let capability = match tool {
+            "exec_command" => "send_input",
+            "get_command" | "wait_output" => "get_screen",
             "sftp_mkdir" => "sftp_upload",
             "sftp_rename" => "sftp_delete",
             other => other,
@@ -162,7 +164,7 @@ impl McpSettings {
         if self.brave_mode {
             return Ok(());
         }
-        if matches!(name, "send_input" | "input") && !self.allow_terminal_input {
+        if matches!(name, "send_input" | "input" | "exec_command") && !self.allow_terminal_input {
             return Err("MCP 设置已关闭「允许向终端发送命令（send_input）」".to_string());
         }
         if matches!(
@@ -322,6 +324,10 @@ pub const MCP_TOOLS: &[McpToolMeta] = &[
         description: "回答待确认的主机密钥：accept=true 接受并写入 known_hosts，false 拒绝。",
         read_only: false,
     },
+McpToolMeta{name:"exec_command",description:"在已连接标签的独立 SSH 通道执行命令，返回任务 ID。",category:"终端会话",read_only:false},
+McpToolMeta{name:"get_command",description:"查看本连接任务的状态、标准输出、标准错误、退出码和耗时。",category:"终端会话",read_only:true},
+McpToolMeta{name:"wait_output",description:"等待输出包含指定文本，省略文本时等待任务结束。等待超时不会停止任务。",category:"终端会话",read_only:true},
+McpToolMeta{name:"cancel_command",description:"请求终止 SSH 命令并关闭独立通道，远端进程可能继续运行。",category:"终端会话",read_only:false},
     // SFTP 传输
     McpToolMeta {
         name: "open_sftp",

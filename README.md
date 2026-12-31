@@ -74,7 +74,7 @@
 - 传输调优：64 并发写、64 KiB 写包、8 MiB 通道窗口、120s 请求超时；实测 1.25 GiB 文件上传 ≈ 81 MB/s、下载 ≈ 104 MB/s（本机 → 同网段虚拟机，SHA-256 校验一致）
 
 **MCP 自动化接口**
-- `sun-shell-mcp` 通过本地控制端口驱动应用，提供 24 个工具，便于 AI Agent 或脚本做端到端验证（详见下文）
+- `sun-shell-mcp` 通过本地控制端口驱动应用，提供 28 个工具，便于 AI Agent 或脚本做端到端验证（详见下文）
 
 ## 构建与运行
 
@@ -164,7 +164,7 @@ crates/
 }
 ```
 
-**工具一览**（24 个）
+**工具一览**（28 个）
 
 | 分类 | 工具 | 说明 |
 | --- | --- | --- |
@@ -177,6 +177,9 @@ crates/
 | 会话 | `host_key_reply` | 接受（写入 known_hosts）或拒绝待确认的主机密钥 |
 | 会话 | `list_tabs` / `close_tab` | 列出标签页及状态 / 关闭标签页 |
 | 终端 | `get_screen` | 读取可见屏幕文本、光标位置、会话状态 |
+| 命令任务 | `exec_command` | 在已连接标签页另开 SSH 通道，传入 `command`、可选 `tab_id` 和 `timeout_secs`（默认 60，最多 3600 秒），立即返回 `job_id` |
+| 命令任务 | `get_command` / `wait_output` | 同一客户端连接用 `job_id` 查询输出、退出码和耗时。后者可等到出现 `text` 或任务结束，`wait_secs` 最长 60 秒。每条输出流保留前 128 KiB |
+| 命令任务 | `cancel_command` | 按 `job_id` 请求终止并关闭通道，远端进程是否退出取决于服务器 |
 | 终端 | `send_input` | 发送文本输入（默认追加回车） |
 | SFTP | `open_sftp` / `close_sftp` | 打开 / 关闭 SFTP 面板 |
 | SFTP | `sftp_connect` / `sftp_disconnect` | 按 `profile` 或 `tab_id` 建立独立会话并等待就绪 / 断开当前会话 |
