@@ -69,7 +69,7 @@ impl SunApp {
         self.pairs.local.retain(|k, _| active.contains(k));
         self.pairs.denied.retain(|k| active.contains(k));
         self.pairs.pending.retain(|(t, c)| {
-            if !active.contains(&c.conn_id) || t.elapsed().as_secs() >= 75 {
+            if !active.contains(&c.conn_id) || t.elapsed().as_secs() >= 40 {
                 let _ = c.reply.send(Err("配对超时或连接已关闭".into()));
                 false
             } else {
@@ -182,6 +182,7 @@ impl SunApp {
             self.save_mcp_settings();
         }
         if !affected.is_empty() {
+            self.grants.retain(|(id, _, _), _| !affected.contains(id));
             self.deny_pending(|p| affected.contains(&p.conn_id));
         }
     }
@@ -207,6 +208,21 @@ fn grant_row(ui: &mut Ui, key: &str, grant: &mut ClientGrant) -> bool {
         ui.separator();
     });
     remove
+}
+
+#[cfg(test)]
+impl Pairings {
+    pub(super) fn trust_test(&mut self, id: u64) {
+        self.local.insert(
+            id,
+            ClientGrant {
+                label: "demo".into(),
+                scope: ClientScope::Full,
+                expires: i64::MAX,
+                paused: false,
+            },
+        );
+    }
 }
 
 #[cfg(test)]

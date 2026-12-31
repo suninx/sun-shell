@@ -177,6 +177,7 @@ impl SunApp {
         if changed {
             self.deny_pending(|_| true);
             self.listing_grants.clear();
+            self.grants.clear();
             self.save_mcp_settings();
         }
     }

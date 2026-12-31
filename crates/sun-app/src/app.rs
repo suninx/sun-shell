@@ -39,6 +39,7 @@ use crate::sftp_panel::SftpPanel;
 use crate::terminal_view::TerminalView;
 use crate::theme::{self, Palette, TERM_THEMES};
 
+mod approvals;
 mod jobs;
 mod pairing;
 mod policy;
@@ -166,6 +167,9 @@ struct HostKeyPrompt {
 
 /// 关闭 Brave 模式时，对非只读 MCP 工具弹出的交互授权请求。
 struct McpAuthPrompt {
+    requested: Instant,
+    target_key: Value,
+    grant_key: Option<(u64, Uuid, String)>,
     tool: String,
     description: String,
     client_label: String,
@@ -179,8 +183,9 @@ struct McpAuthPrompt {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum McpAuthDecision {
     Allow,
-    AllowWindowBrave,
-    AllowAndBrave,
+    Timed,
+    Inspect(usize),
+    DenyAll,
     Deny,
 }
 
@@ -395,7 +400,7 @@ pub struct SunApp {
     pairs: pairing::Pairings,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
-    mcp_pending_connect_brave: BTreeSet<u64>,
+    grants: std::collections::BTreeMap<(u64, Uuid, String), Instant>,
     password_prompt: Option<PasswordPrompt>,
     sidebar_search: String,
     toast: Option<Toast>,
@@ -750,7 +755,7 @@ impl SunApp {
             pairs: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
-            mcp_pending_connect_brave: BTreeSet::new(),
+            grants: Default::default(),
             password_prompt: None,
             sidebar_search: String::new(),
             toast: None,
@@ -4950,6 +4955,7 @@ impl SunApp {
                 self.sftp_overwrite = Some((session_id, cmd, target));
             }
         }
+        self.expire_approvals();
         self.pairing_modal(ctx);
         // MCP 工具调用授权
         if self.mcp_auth_prompt.is_none() {
@@ -4958,7 +4964,7 @@ impl SunApp {
         let mcp_decision = self
             .mcp_auth_prompt
             .as_ref()
-            .and_then(|prompt| mcp_auth_modal(ctx, prompt));
+            .and_then(|prompt| mcp_auth_modal(ctx, prompt, &self.mcp_auth_queue));
         if let Some(dec) = mcp_decision {
             self.resolve_mcp_auth(ctx, dec);
         }
@@ -5258,12 +5264,8 @@ impl SunApp {
                     .ok_or_else(|| format!("找不到主机配置: {target}"))?;
                 let tab_id = self.connect_profile(profile);
                 if !tab_id.is_nil() {
-                    let grant_brave = self.mcp_pending_connect_brave.remove(&conn_id);
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.mark_mcp(conn_id, client_label);
-                        if grant_brave {
-                            tab.mcp_brave = true;
-                        }
                     }
                 }
                 let needs_password = tab_id.is_nil() && self.password_prompt.is_some();
@@ -5862,6 +5864,7 @@ impl SunApp {
         t.access = access;
         let id = t.id;
         if access != Access::Open {
+            self.grants.retain(|(_, tid, _), _| *tid != id);
             t.mcp_controlled_by.clear();
             t.mcp_pulse_until = None;
             if access == Access::Revoked {
@@ -5893,7 +5896,7 @@ impl SunApp {
     fn pause_all(&mut self) {
         self.mcp_paused = true;
         self.pairs.clear_pending();
-        self.mcp_pending_connect_brave.clear();
+        self.grants.clear();
         self.deny_pending(|_| true);
         self.toast("已全局暂停 MCP，已发出的操作不会自动撤销", false);
     }
@@ -5957,6 +5960,17 @@ impl SunApp {
             .check_access(&call.cmd, &call.args)
             .and_then(|_| self.mcp_settings.check_tool_allowed(&tool))
             .and_then(|_| self.host_decision(&call.cmd, &call.args));
+        let grant_key = target
+            .as_ref()
+            .filter(|_| {
+                matches!(tool.as_str(), "send_input" | "exec_command")
+                    && matches!(decision, Ok(None))
+            })
+            .map(|t| (call.conn_id, t.0, tool.clone()));
+        let temporary = grant_key
+            .as_ref()
+            .and_then(|k| self.grants.get(k))
+            .is_some_and(|until| Instant::now() < *until);
         let requires = match decision {
             Err(e) => {
                 let _ = call.reply.send(Err(e));
@@ -5968,7 +5982,12 @@ impl SunApp {
                     && self.mcp_settings.needs_authorization(&tool)
             }
         };
-        if requires {
+        if requires && !temporary {
+            if self.mcp_auth_queue.len() >= 64 {
+                let _ = call.reply.send(Err("审批队列已满".into()));
+                return;
+            }
+            let target_key = self.approval_target(&call);
             let profile = self.policy_profile(&call.cmd, &call.args);
             let target_tab_name = profile
                 .map(|p| format!("{} · {}", p.name, p.display_target()))
@@ -5982,6 +6001,9 @@ impl SunApp {
             let args_pretty =
                 serde_json::to_string_pretty(&redact_audit_value(&call.args)).unwrap_or_default();
             self.mcp_auth_queue.push_back(McpAuthPrompt {
+                requested: Instant::now(),
+                target_key,
+                grant_key,
                 tool,
                 description,
                 client_label: call.client_label.clone(),
@@ -6065,6 +6087,16 @@ impl SunApp {
     }
 
     fn complete_mcp_auth(&mut self, ctx: &egui::Context, prompt: McpAuthPrompt, allow: bool) {
+        if allow
+            && (prompt.requested.elapsed().as_secs() >= 70
+                || self.approval_target(&prompt.call) != prompt.target_key)
+        {
+            let _ = prompt
+                .call
+                .reply
+                .send(Err("授权超时或操作目标已变化，请重试".into()));
+            return;
+        }
         let call = prompt.call;
         if !allow {
             let _ = call
@@ -6093,28 +6125,23 @@ impl SunApp {
             McpAuthDecision::Allow => {
                 self.complete_mcp_auth(ctx, prompt, true);
             }
-            McpAuthDecision::AllowWindowBrave => {
-                if prompt.tool == "connect" {
-                    self.mcp_pending_connect_brave.insert(prompt.conn_id);
-                }
-                let target_tid = prompt.target_tab_id;
-                if let Some(tid) = target_tid {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid) {
-                        tab.mcp_brave = true;
-                    }
+            McpAuthDecision::Timed => {
+                if let Some(key) = prompt.grant_key.clone().filter(|_| {
+                    prompt.requested.elapsed().as_secs() < 70
+                        && self.approval_target(&prompt.call) == prompt.target_key
+                }) {
+                    self.grants
+                        .insert(key, Instant::now() + Duration::from_secs(300));
                 }
                 self.complete_mcp_auth(ctx, prompt, true);
-                if let Some(tid) = target_tid {
-                    self.approve_tab_pending_mcp_auth(ctx.clone(), tid);
-                }
-                self.toast("已允许并开启当前窗口 Brave 模式", false);
             }
-            McpAuthDecision::AllowAndBrave => {
-                self.mcp_settings.brave_mode = true;
-                self.save_mcp_settings();
-                self.complete_mcp_auth(ctx, prompt, true);
-                self.approve_all_pending_mcp_auth(ctx.clone());
-                self.toast("已允许并开启全局 Brave 勇敢者模式", false);
+            McpAuthDecision::Inspect(i) => {
+                self.mcp_auth_prompt = self.mcp_auth_queue.remove(i);
+                self.mcp_auth_queue.push_front(prompt);
+            }
+            McpAuthDecision::DenyAll => {
+                self.complete_mcp_auth(ctx, prompt, false);
+                self.deny_pending(|_| true);
             }
             McpAuthDecision::Deny => {
                 self.complete_mcp_auth(ctx, prompt, false);
@@ -7453,10 +7480,15 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
 }
 
 /// 非只读 MCP 工具调用授权弹窗。
-fn mcp_auth_modal(ctx: &egui::Context, prompt: &McpAuthPrompt) -> Option<McpAuthDecision> {
+fn mcp_auth_modal(
+    ctx: &egui::Context,
+    prompt: &McpAuthPrompt,
+    queue: &VecDeque<McpAuthPrompt>,
+) -> Option<McpAuthDecision> {
     let mut decision: Option<McpAuthDecision> = None;
     let modal = egui::Modal::new(Id::unique("mcp_auth_modal")).show(ctx, |ui| {
         ui.set_width(500.0);
+        ctx.request_repaint_after(Duration::from_secs(1));
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
             icons::sun(
@@ -7478,7 +7510,7 @@ fn mcp_auth_modal(ctx: &egui::Context, prompt: &McpAuthPrompt) -> Option<McpAuth
         });
         ui.add_space(8.0);
         ui.label(
-            RichText::new("当前处于安全模式，AI 客户端请求执行以下非只读操作，请核对调用内容：")
+            RichText::new(format!("待审批 {} 项 · 本项剩余 {} 秒",queue.len()+1,70u64.saturating_sub(prompt.requested.elapsed().as_secs())))
                 .size(12.5)
                 .color(Palette::TEXT_DIM),
         );
@@ -7497,7 +7529,7 @@ fn mcp_auth_modal(ctx: &egui::Context, prompt: &McpAuthPrompt) -> Option<McpAuth
                         .corner_radius(4.0)
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
-                            ui.label(RichText::new("非只读").size(11.0).color(Palette::AMBER));
+                            ui.label(RichText::new(if sun_core::mcp::is_tool_read_only(&prompt.tool){"只读"}else{"需确认"}).size(11.0).color(Palette::AMBER));
                         });
                     if let Some(tab_name) = &prompt.target_tab_name {
                         ui.label(
@@ -7518,7 +7550,17 @@ fn mcp_auth_modal(ctx: &egui::Context, prompt: &McpAuthPrompt) -> Option<McpAuth
             });
 
         ui.add_space(10.0);
-        ui.label(theme::medium("调用内容（入参）", 12.0, Palette::TEXT_DIM));
+        ui.monospace(approvals::preview(&prompt.tool,&prompt.call.args));
+        if !queue.is_empty(){
+            ui.collapsing("查看其他待审批操作",|ui|{
+                egui::ScrollArea::vertical().id_salt("approval_queue").max_height(88.).show(ui,|ui|{
+                    for (i,p) in queue.iter().enumerate(){
+                        if ui.button(format!("#{} · {} · {}",p.conn_id,p.tool,p.target_tab_name.as_deref().unwrap_or("应用"))).clicked(){decision=Some(McpAuthDecision::Inspect(i));}
+                    }
+                });
+            });
+        }
+        ui.label(theme::medium("原始参数（敏感字段已隐藏）",12.0,Palette::TEXT_DIM));
         ui.add_space(4.0);
         Frame::new()
             .fill(Palette::BG_PANEL)
@@ -7549,19 +7591,10 @@ fn mcp_auth_modal(ctx: &egui::Context, prompt: &McpAuthPrompt) -> Option<McpAuth
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if (prompt.target_tab_id.is_some() || prompt.tool == "connect")
-                && action_button(ui, "本窗口 Brave", 108.0, 34.0, ActionKind::Outline)
-                    .on_hover_text("允许并仅对当前主机窗口开启 Brave 模式")
-                    .clicked()
-            {
-                decision = Some(McpAuthDecision::AllowWindowBrave);
+            if prompt.grant_key.is_some()&&action_button(ui,"允许 5 分钟",108.,34.,ActionKind::Outline).on_hover_text("同一客户端连接、同一窗口、同一工具的后续调用免确认，命令内容可变。暂停窗口可提前收回。").clicked(){
+                decision=Some(McpAuthDecision::Timed);
             }
-            if action_button(ui, "全局 Brave", 94.0, 34.0, ActionKind::Outline)
-                .on_hover_text("允许并开启全局 Brave 模式")
-                .clicked()
-            {
-                decision = Some(McpAuthDecision::AllowAndBrave);
-            }
+            if !queue.is_empty() && ui.button("全部拒绝").clicked(){decision=Some(McpAuthDecision::DenyAll);}
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if action_button(ui, "允许本次", 92.0, 34.0, ActionKind::Primary).clicked() {
