@@ -4,6 +4,8 @@
 
 ![主界面](docs/screenshots/main.png)
 
+> 截图中的主机和账号均为演示数据。终端输出、文件列表和密钥告警为模拟场景。
+
 | 主机视图（搜索 + 分组 / 主机网格） | 新建主机（右侧抽屉） | 终端视图（右侧外观面板） |
 | --- | --- | --- |
 | ![hosts](docs/screenshots/hosts.png) | ![editor](docs/screenshots/editor.png) | ![appearance](docs/screenshots/appearance.png) |
@@ -19,6 +21,10 @@
 | 分组下拉（已有分组可选，树形缩进） | 嵌套分组下钻（子分组 / 面包屑） | 凭据加密保存 |
 | --- | --- | --- |
 | ![group-dropdown](docs/screenshots/group-dropdown.png) | ![group-nested](docs/screenshots/group-nested.png) | ![credentials](docs/screenshots/credentials.png) |
+
+| MCP 服务器（客户端配置） | 公开的工具（启用与授权） | 连接与审计（调用记录） |
+| --- | --- | --- |
+| [![MCP 服务器的监听地址与客户端配置](docs/screenshots/mcp-server.png)](docs/screenshots/mcp-server.png) | [![安全模式下的只读工具与需授权工具](docs/screenshots/mcp-tools.png)](docs/screenshots/mcp-tools.png) | [![演示客户端的连接状态、调用参数与结果](docs/screenshots/mcp-audit.png)](docs/screenshots/mcp-audit.png) |
 
 ## 界面与视觉细节
 
@@ -45,10 +51,12 @@
 **会话管理**
 - 简洁现代桌面布局：顶部 pill 导航（主机 / SFTP / 工作区 + 终端标签页 + 新建）；左侧图标导航栏（主机 / 密钥 / 端口转发 / 代码片段 / 已知主机 / 日志）
 - 主机视图：顶部与侧栏同色的头部色带（搜索 / 快速连接框内嵌「连接」按钮 + 「新建主机」分体按钮 + 统计 + 黄色「＋」按钮）；下方内容区为分组卡片网格 + 主机卡片网格（`ssh, 用户名` 副标题，悬停编辑/删除）；搜索框输入 `user@host[:port]` 可直接快速连接或预填新建
+- 快速连接会严格匹配指定的用户名和端口。匹配到多个配置时，请补充用户名或端口，或从列表选择。IPv6 地址带端口时使用 `user@[::1]:2222`。
 - **嵌套分组**：分组名用 `/` 表示层级（如 `生产/Web`、`生产/数据库`、`生产/Web/前端`）；主机页分组卡片只展示顶层分组并标注「N 台主机 · M 个子分组」，点击下钻显示直接子分组卡片（可继续下钻），主机列表按「含所有子分组」筛选，标签显示面包屑 `分组: 生产 › Web`；顶部统计按顶层分组计数
 - **分组下拉选择**：新建/编辑抽屉里的分组字段带下拉箭头，展开后以树形缩进列出所有已有分组（保留当前值的祖先层级、高亮当前值），点击即可选中，也可直接输入新分组名或 `父/子` 嵌套路径（保存时自动归一化，如 ` 生产 / Web ` → `生产/Web`），另有「不分组」项可清空
 - 新建 / 编辑主机：右侧抽屉面板（分区卡片：本地配置 / 地址 / 通用 / SSH 端口 / 凭据，底部全宽「连接」按钮），主机网格保持可见
 - 多标签页会话：顶栏 pill 标签（× + 名称 + 终端图标，激活时按连接状态着色），顶栏右侧为编辑 / 重连 / 断开图标按钮；连接后隐藏左侧导航、终端全宽显示
+- 从终端顶栏编辑主机会切换到主机页。保存后，已连接的标签仍显示实际连接的目标，重连时才使用新配置。
 - 终端外观面板：顶栏最右上角面板按钮折叠 / 展开；含 9–28 字号调节与 6 套主题（Sun Dark / Tokyo Night / Catppuccin Mocha / Gruvbox Dark / Solarized Light / Dracula，带缩略预览），切换即时生效
 - 认证：密码（失败后自动尝试 keyboard-interactive，兼容 PAM 类服务器）、私钥（Ed25519 / ECDSA / RSA，支持口令）
 - 主机密钥校验：基于 `~/.ssh/known_hosts`，未知主机弹出指纹确认框，密钥变更直接拒绝并弹出红色告警
@@ -60,11 +68,13 @@
 - 文件表格四列：**名称 / 修改时间 / 大小 / 类型**（文件夹 / 文件）；表头为内容区底色 + 列分隔线 + 底线 + 白色 13px 文字；点击任意列头切换排序（同列升降序切换、换列默认升序），当前排序列显示 ▲/▼ 箭头，目录始终排在文件之前
 - 本地：浏览目录、双击进入；选中文件后「上传」到远端当前目录
 - 远端：双击目录进入、双击文件下载到本地当前目录；新建文件夹、删除（带确认）
-- 复用同一条 SSH 连接（独立 `sftp` 子系统通道），不重复认证
+- SFTP 使用独立的 SSH 连接。读取首个目录成功后才显示已连接。
+- 上传和下载先写入目标目录中的临时文件，传输完成后再发布到目标路径。界面发现同名文件时需要确认覆盖。若服务器不支持 `posix-rename@openssh.com`，上传可新建文件，遇到已有文件会保留原件并报错。
+- 禁止覆盖时，下载通过硬链接创建目标文件。若本地文件系统不支持硬链接，下载会报错。
 - 传输调优：64 并发写、64 KiB 写包、8 MiB 通道窗口、120s 请求超时；实测 1.25 GiB 文件上传 ≈ 81 MB/s、下载 ≈ 104 MB/s（本机 → 同网段虚拟机，SHA-256 校验一致）
 
 **MCP 自动化接口**
-- `sun-shell-mcp` 通过本地控制端口驱动应用，提供 20 个工具，便于 AI Agent 或脚本做端到端验证（详见下文）
+- `sun-shell-mcp` 通过本地控制端口驱动应用，提供 24 个工具，便于 AI Agent 或脚本做端到端验证（详见下文）
 
 ## 构建与运行
 
@@ -111,6 +121,8 @@ crates/
 | 凭据加密密钥 | 程序目录下 `<可执行文件目录>/.runtime/.sun-key`（隐藏目录 + 隐藏文件，权限 0600）；程序目录不可写时回退到配置目录 `.sun-key` |
 | known_hosts | `~/.ssh/known_hosts`（可用 `SUN_SHELL_KNOWN_HOSTS` 覆盖） |
 
+若 `profiles.json` 无法读取或格式有误，主机页和 `list_profiles` 会报告错误，程序会阻止写入该文件。请先备份并修复原文件，再重启应用。保存主机失败时，主机列表保持原样，编辑抽屉会保留未保存的内容。
+
 > 凭据密文（`enc:v1:...`）与密钥分离存放：配置文件里只有密文，没有明文密码。密钥与程序目录绑定，
 > 更换/移动程序目录或删除密钥文件后旧密文无法解密，连接时会弹窗要求重新输入密码（随后用新密钥重新加密保存）。
 > 该方案能避免配置文件被直接查看或随备份/同步泄露明文；本机有权限的攻击者仍可能读取密钥文件，属于本机加密方案的边界。
@@ -127,7 +139,13 @@ crates/
 
 ## MCP 自动化
 
-`sun-shell-mcp` 是一个标准 MCP stdio 服务器，工具通过 `127.0.0.1:47823` 上的控制端口操作正在运行的 Sun Shell 桌面应用。
+`sun-shell-mcp` 是一个标准 MCP stdio 服务器，默认通过 `127.0.0.1:47823` 上的控制端口操作正在运行的 Sun Shell 桌面应用。
+
+在左侧导航栏打开 **MCP**，可以在 [MCP 服务器](docs/screenshots/mcp-server.png) 配置客户端，在 [公开的工具](docs/screenshots/mcp-tools.png) 选择允许调用的工具，在 [连接与审计](docs/screenshots/mcp-audit.png) 查看调用参数、结果和耗时。
+
+当 MCP 客户端操作终端时，顶部会显示客户端名称和最新命令。展开 **AI 命令流** 可查看该标签页的命令记录。下图使用隔离环境中的演示账号和模拟输出。
+
+![演示客户端控制终端并展开 AI 命令流](docs/screenshots/mcp-terminal.png)
 
 **客户端配置示例**（如 `~/.workbuddy/mcp.json`）：
 
@@ -142,12 +160,14 @@ crates/
 }
 ```
 
-**工具一览**（20 个）：
+**工具一览**（24 个）
 
 | 分类 | 工具 | 说明 |
 | --- | --- | --- |
 | 应用 | `app_status` | 应用是否在运行、控制端口状态 |
 | 应用 | `app_launch` | 以 `SUN_SHELL_CONTROL=1` 启动应用并等待端口就绪（独立进程组，不随桥接进程退出） |
+| 应用 | `mcp_audit_log` | 查询本次启动以来的连接和调用记录 |
+| 主机 | `supply_password` | 为已保存的主机提供密码，按配置决定是否加密保存 |
 | 主机 | `list_profiles` / `add_profile` / `remove_profile` | 列出 / 新增或更新 / 删除主机配置 |
 | 会话 | `connect` | 连接主机（按 id/名称/地址），等待结果；遇未知主机密钥返回 `host_key_prompt` |
 | 会话 | `host_key_reply` | 接受（写入 known_hosts）或拒绝待确认的主机密钥 |
@@ -155,8 +175,9 @@ crates/
 | 终端 | `get_screen` | 读取可见屏幕文本、光标位置、会话状态 |
 | 终端 | `send_input` | 发送文本输入（默认追加回车） |
 | SFTP | `open_sftp` / `close_sftp` | 打开 / 关闭 SFTP 面板 |
+| SFTP | `sftp_connect` / `sftp_disconnect` | 按 `profile` 或 `tab_id` 建立独立会话并等待就绪 / 断开当前会话 |
 | SFTP | `sftp_list` | 列出远端目录（等待返回） |
-| SFTP | `sftp_upload` / `sftp_download` | 上传 / 下载（等待完成，返回状态与最新目录） |
+| SFTP | `sftp_upload` / `sftp_download` | 上传 / 下载，等待完成并返回状态。上传还会刷新目录 |
 | SFTP | `sftp_mkdir` / `sftp_delete` | 新建目录 / 删除文件或空目录 |
 | 界面 | `set_ui` | 切换视图（含 SFTP）、开关外观抽屉、切换终端主题、调整字号、按分组筛选、打开/关闭新建主机抽屉、展开/收起分组下拉 |
 | 界面 | `screenshot` | 应用内截取窗口为 PNG（不依赖系统截屏权限；macOS 下合成原生红绿灯） |
@@ -166,14 +187,22 @@ crates/
 ```bash
 sun-shell-mcp tools                                # 列出所有工具
 sun-shell-mcp call app_launch '{}'                 # 启动应用
-sun-shell-mcp call connect '{"profile":"生产机"}'    # 连接主机
+sun-shell-mcp call connect '{"profile":"Web 01"}'    # 连接示例主机
 sun-shell-mcp call get_screen '{}'                 # 读取终端屏幕
 sun-shell-mcp call send_input '{"text":"uname -a"}' # 执行命令
-sun-shell-mcp call sftp_upload '{"local":"/tmp/a.bin","remote_dir":"/root"}'
+sun-shell-mcp call sftp_connect '{"profile":"Web 01"}'
+# 等待状态为 connected，将下方占位符替换为上一步返回的 sftp_id
+sun-shell-mcp call sftp_upload '{"sftp_id":"<sftp_id>","local":"/tmp/a.bin","remote_dir":"/srv/demo","overwrite":false}'
 sun-shell-mcp call screenshot '{"path":"/tmp/app.png"}'
 ```
 
-设计说明：控制端口只绑定 `127.0.0.1` 且默认关闭（需 `SUN_SHELL_CONTROL=1` 或由 `app_launch` 启动）；SFTP 操作完成判定基于应用侧事件序号 `sftp.seq`，避免状态文本误判；`connect` 在等待期间会返回 `host_key_prompt`，需显式调用 `host_key_reply`。
+**调用注意事项**
+
+- 控制端口只绑定 `127.0.0.1`，默认关闭。可在 MCP 设置中开启，也可通过 `SUN_SHELL_CONTROL=1` 或 `app_launch` 启动。若连接返回 `host_key_prompt`，请先核对指纹，再调用 `host_key_reply`。
+- 列目录、上传、下载、建目录和删除操作都可以指定 `sftp_id`。省略时绑定调用开始时的 SFTP 会话。传入 `tab_id` 时，还会校验对应终端的配置 ID、主机、端口和账号。若等待期间切换会话，工具会停止等待，已提交的操作可能仍会完成。
+- 为兼容已有脚本，上传和下载省略 `overwrite` 时默认允许覆盖。传入布尔值 `false` 可阻止覆盖。上传成功但目录刷新失败时，先检查 `result` 和 `refresh_error`，避免重复上传。
+- 控制连接丢失响应时，stdio 桥接只自动重试状态、读屏和审计查询。若写操作返回“执行结果未知”，请先核对实际结果。
+- 审计日志最多保留 500 条，文本总量上限为 4 MiB。过长的字段会截断，审计查询只记录摘要。工具返回给调用方的结果保持完整。
 
 ## 已验证的端到端场景
 
