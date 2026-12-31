@@ -1863,42 +1863,48 @@ impl SunApp {
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(pane_w - 28.0);
-                            ui.horizontal(|ui| {
-                                let (r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                                icons::monitor(ui.painter(), r, Palette::TEXT_SUB);
-                                ui.add_space(2.0);
-                                ui.label(theme::semibold("本地", 13.0, Palette::TEXT));
-                                let can_upload = connected
-                                    && !selecting_host
-                                    && local_selected
-                                        .and_then(|i| local_entries.get(i))
-                                        .map(|e| !e.is_dir)
-                                        .unwrap_or(false);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if pane_icon_button(ui, icons::refresh, "刷新").clicked() {
-                                        local_refresh = true;
-                                    }
-                                    if pane_icon_button(ui, icons::arrow_up, "上一级").clicked()
-                                    {
-                                        local_up = true;
-                                    }
-                                    if small_button(ui, "上传", can_upload).clicked() {
-                                        if let (Some(sel), Some(r)) = (local_selected, &remote) {
-                                            if let Some(e) = local_entries.get(sel) {
-                                                if !e.is_dir {
-                                                    upload_local = Some((
-                                                        local_dir.join(&e.name),
-                                                        r.cwd.clone(),
-                                                    ));
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(pane_w - 28.0, 26.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                    icons::monitor(ui.painter(), r, Palette::TEXT_SUB);
+                                    ui.add_space(2.0);
+                                    ui.label(theme::semibold("本地", 13.0, Palette::TEXT));
+                                    let can_upload = connected
+                                        && !selecting_host
+                                        && local_selected
+                                            .and_then(|i| local_entries.get(i))
+                                            .map(|e| !e.is_dir)
+                                            .unwrap_or(false);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if pane_icon_button(ui, icons::refresh, "刷新").clicked()
+                                        {
+                                            local_refresh = true;
+                                        }
+                                        if pane_icon_button(ui, icons::arrow_up, "上一级").clicked()
+                                        {
+                                            local_up = true;
+                                        }
+                                        if small_button(ui, "上传", can_upload).clicked() {
+                                            if let (Some(sel), Some(r)) = (local_selected, &remote)
+                                            {
+                                                if let Some(e) = local_entries.get(sel) {
+                                                    if !e.is_dir {
+                                                        upload_local = Some((
+                                                            local_dir.join(&e.name),
+                                                            r.cwd.clone(),
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                });
-                            });
-                            ui.add_space(8.0);
+                                    });
+                                },
+                            );
                             if let Some(target) =
                                 breadcrumb(ui, &local_dir.to_string_lossy(), icons::folder)
                             {
@@ -1985,31 +1991,41 @@ impl SunApp {
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
                                 ui.set_width(pane_w - 28.0);
-                                ui.horizontal(|ui| {
-                                    if remote.is_some()
-                                        && pane_icon_button(ui, icons::arrow_left, "返回远端目录")
-                                            .clicked()
-                                    {
-                                        sftp_switch_host = Some(false);
-                                    }
-                                    ui.label(theme::semibold("选择主机", 13.5, Palette::TEXT));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(pane_w - 28.0, 26.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
                                         if remote.is_some()
-                                            && small_button(ui, "断开", true).clicked()
+                                            && pane_icon_button(
+                                                ui,
+                                                icons::arrow_left,
+                                                "返回远端目录",
+                                            )
+                                            .clicked()
                                         {
-                                            sftp_disconnect_clicked = true;
+                                            sftp_switch_host = Some(false);
                                         }
-                                    });
-                                });
-                                ui.add_space(8.0);
+                                        ui.label(theme::semibold("选择主机", 13.0, Palette::TEXT));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if remote.is_some()
+                                                    && small_button(ui, "断开", true).clicked()
+                                                {
+                                                    sftp_disconnect_clicked = true;
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
                                 Frame::new()
                                     .fill(Palette::BG_INPUT)
-                                    .stroke(Stroke::new(1.0, Palette::BORDER_INPUT))
                                     .corner_radius(8.0)
                                     .inner_margin(Margin::symmetric(10, 0))
                                     .show(ui, |ui| {
                                         ui.allocate_ui_with_layout(
-                                            Vec2::new((pane_w - 50.0).max(80.0), 32.0),
+                                            Vec2::new((pane_w - 48.0).max(80.0), 28.0),
                                             Layout::left_to_right(Align::Center),
                                             |ui| {
                                                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -2024,10 +2040,8 @@ impl SunApp {
                                                     egui::TextEdit::singleline(
                                                         &mut self.sftp_host_search,
                                                     )
-                                                    .frame(
-                                                        Frame::new()
-                                                            .inner_margin(Margin::symmetric(0, 2)),
-                                                    )
+                                                    .frame(Frame::new())
+                                                    .align(Align2::LEFT_CENTER)
                                                     .hint_text(
                                                         RichText::new("搜索主机")
                                                             .font(FontId::proportional(13.0)),
@@ -2056,9 +2070,9 @@ impl SunApp {
                             .collect();
 
                         Frame::new()
-                            .inner_margin(Margin::symmetric(16, 14))
+                            .inner_margin(Margin::symmetric(14, 14))
                             .show(ui, |ui| {
-                                ui.set_width(pane_w - 32.0);
+                                ui.set_width(pane_w - 28.0);
                                 ui.label(RichText::new("主机").size(12.5).color(Palette::TEXT_SUB));
                                 ui.add_space(10.0);
                                 if matched.is_empty() {
@@ -2115,106 +2129,122 @@ impl SunApp {
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(pane_w - 28.0);
-                            ui.horizontal(|ui| {
-                                let host_btn = sftp_host_selector_pill(ui, &r.name, &r.target);
-                                if host_btn.clicked() {
-                                    sftp_switch_host = Some(true);
-                                }
-                                match &r.session_status {
-                                    TabStatus::Connecting => {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new("连接中…")
-                                                .size(11.0)
-                                                .color(Palette::AMBER),
-                                        );
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(pane_w - 28.0, 26.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let host_btn = sftp_host_selector_pill(ui, &r.name, &r.target);
+                                    if host_btn.clicked() {
+                                        sftp_switch_host = Some(true);
                                     }
-                                    TabStatus::Failed(_) => {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new("连接失败")
-                                                .size(11.0)
-                                                .color(Palette::RED),
-                                        );
-                                    }
-                                    TabStatus::Closed(_) => {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new("已断开")
-                                                .size(11.0)
-                                                .color(Palette::TEXT_FAINT),
-                                        );
-                                    }
-                                    TabStatus::Connected => {}
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if pane_icon_button(ui, icons::power, "断开 SFTP").clicked() {
-                                        sftp_disconnect_clicked = true;
-                                    }
-                                    if pane_icon_button(ui, icons::refresh, "刷新").clicked()
-                                        && connected
-                                    {
-                                        remote_cmds.push(SftpCommand::List {
-                                            path: r.cwd.clone(),
-                                        });
-                                    }
-                                    if pane_icon_button(ui, icons::arrow_up, "上一级").clicked()
-                                        && connected
-                                    {
-                                        let parent = parent_remote(&r.cwd);
-                                        if parent != r.cwd {
-                                            remote_cmds.push(SftpCommand::List { path: parent });
+                                    match &r.session_status {
+                                        TabStatus::Connecting => {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new("连接中…")
+                                                    .size(11.0)
+                                                    .color(Palette::AMBER),
+                                            );
                                         }
+                                        TabStatus::Failed(_) => {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new("连接失败")
+                                                    .size(11.0)
+                                                    .color(Palette::RED),
+                                            );
+                                        }
+                                        TabStatus::Closed(_) => {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new("已断开")
+                                                    .size(11.0)
+                                                    .color(Palette::TEXT_FAINT),
+                                            );
+                                        }
+                                        TabStatus::Connected => {}
                                     }
-                                    if small_button(ui, "删除", connected && r.selected.is_some())
-                                        .clicked()
-                                    {
-                                        if let Some(sel) = r.selected {
-                                            if let Some(e) = r.entries.get(sel) {
-                                                confirm_delete = Some(join_remote(&r.cwd, &e.name));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if pane_icon_button(ui, icons::power, "断开 SFTP").clicked()
+                                        {
+                                            sftp_disconnect_clicked = true;
+                                        }
+                                        if pane_icon_button(ui, icons::refresh, "刷新").clicked()
+                                            && connected
+                                        {
+                                            remote_cmds.push(SftpCommand::List {
+                                                path: r.cwd.clone(),
+                                            });
+                                        }
+                                        if pane_icon_button(ui, icons::arrow_up, "上一级").clicked()
+                                            && connected
+                                        {
+                                            let parent = parent_remote(&r.cwd);
+                                            if parent != r.cwd {
+                                                remote_cmds
+                                                    .push(SftpCommand::List { path: parent });
                                             }
                                         }
-                                    }
-                                    if small_button(ui, "新建文件夹", connected).clicked() {
-                                        toggle_new_folder = true;
-                                    }
-                                });
-                            });
-                            ui.add_space(8.0);
+                                        if small_button(
+                                            ui,
+                                            "删除",
+                                            connected && r.selected.is_some(),
+                                        )
+                                        .clicked()
+                                        {
+                                            if let Some(sel) = r.selected {
+                                                if let Some(e) = r.entries.get(sel) {
+                                                    confirm_delete =
+                                                        Some(join_remote(&r.cwd, &e.name));
+                                                }
+                                            }
+                                        }
+                                        if small_button(ui, "新建文件夹", connected).clicked()
+                                        {
+                                            toggle_new_folder = true;
+                                        }
+                                    });
+                                },
+                            );
                             if connected {
                                 if let Some(target) = breadcrumb(ui, &r.cwd, icons::folder) {
                                     remote_goto = Some(target);
                                 }
                             } else {
-                                ui.label(
-                                    RichText::new(&r.target).size(11.5).color(Palette::TEXT_SUB),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(pane_w - 28.0, 28.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&r.target)
+                                                .size(11.5)
+                                                .color(Palette::TEXT_SUB),
+                                        );
+                                    },
                                 );
                             }
 
                             // 新建文件夹
                             if self.sftp_new_folder {
-                                ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     Frame::new()
                                         .fill(Palette::BG_INPUT)
-                                        .stroke(Stroke::new(1.0, Palette::BORDER_INPUT))
+                                        .stroke(Stroke::new(1.0, Palette::BORDER))
                                         .corner_radius(8.0)
                                         .inner_margin(Margin::symmetric(10, 0))
                                         .show(ui, |ui| {
                                             ui.allocate_ui_with_layout(
-                                                Vec2::new(170.0, 32.0),
+                                                Vec2::new(170.0, 28.0),
                                                 Layout::left_to_right(Align::Center),
                                                 |ui| {
                                                     ui.add(
                                                         egui::TextEdit::singleline(
                                                             &mut self.sftp_new_folder_name,
                                                         )
-                                                        .frame(
-                                                            Frame::new().inner_margin(
-                                                                Margin::symmetric(0, 2),
-                                                            ),
-                                                        )
+                                                        .frame(Frame::new())
+                                                        .align(Align2::LEFT_CENTER)
                                                         .hint_text(
                                                             RichText::new("目录名")
                                                                 .font(FontId::proportional(13.0)),
@@ -4321,72 +4351,76 @@ fn pane_icon_button(ui: &mut Ui, icon: fn(&Painter, Rect, Color32), tooltip: &st
 fn breadcrumb(ui: &mut Ui, path: &str, icon: fn(&Painter, Rect, Color32)) -> Option<String> {
     let mut clicked = None;
     let max_w = ui.available_width().max(40.0);
-    ui.allocate_ui_with_layout(Vec2::new(max_w, 24.0), Layout::top_down(Align::Min), |ui| {
-        egui::ScrollArea::horizontal()
-            .id_salt(("crumb", ui.next_auto_id()))
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .stick_to_right(true)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let mut segments: Vec<(String, String)> = Vec::new();
-                    if path.starts_with('/') {
-                        segments.push(("/".to_string(), "/".to_string()));
-                        let mut acc = String::new();
-                        for part in path.split('/').filter(|p| !p.is_empty()) {
-                            acc.push('/');
-                            acc.push_str(part);
-                            segments.push((part.to_string(), acc.clone()));
+    ui.allocate_ui_with_layout(
+        Vec2::new(max_w, 28.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("crumb", ui.next_auto_id()))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .stick_to_right(true)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let mut segments: Vec<(String, String)> = Vec::new();
+                        if path.starts_with('/') {
+                            segments.push(("/".to_string(), "/".to_string()));
+                            let mut acc = String::new();
+                            for part in path.split('/').filter(|p| !p.is_empty()) {
+                                acc.push('/');
+                                acc.push_str(part);
+                                segments.push((part.to_string(), acc.clone()));
+                            }
+                        } else if !path.is_empty() {
+                            segments.push((path.to_string(), path.to_string()));
                         }
-                    } else if !path.is_empty() {
-                        segments.push((path.to_string(), path.to_string()));
-                    }
-                    for (i, (name, full)) in segments.iter().enumerate() {
-                        if i > 0 {
-                            let (r, _) =
-                                ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
-                            icons::chevron_right(ui.painter(), r, Palette::TEXT_FAINT);
-                        }
-                        let is_root = name == "/";
-                        let shown = elide(name, 18);
-                        let label_w = if is_root {
-                            0.0
-                        } else {
-                            text_width_est(&shown, 12.5)
-                        };
-                        let w = 4.0 + 13.0 + if is_root { 0.0 } else { 4.0 + label_w } + 6.0;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
-                        let t = theme::anim(ui, ("crumb", full.as_str()), resp.hovered());
-                        if t > 0.0 {
-                            ui.painter().rect_filled(
-                                rect,
-                                5.0,
-                                Color32::from_white_alpha((t * 16.0) as u8),
+                        for (i, (name, full)) in segments.iter().enumerate() {
+                            if i > 0 {
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+                                icons::chevron_right(ui.painter(), r, Palette::TEXT_FAINT);
+                            }
+                            let is_root = name == "/";
+                            let shown = elide(name, 18);
+                            let label_w = if is_root {
+                                0.0
+                            } else {
+                                text_width_est(&shown, 12.5)
+                            };
+                            let w = 4.0 + 13.0 + if is_root { 0.0 } else { 4.0 + label_w } + 6.0;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+                            let t = theme::anim(ui, ("crumb", full.as_str()), resp.hovered());
+                            if t > 0.0 {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    5.0,
+                                    Color32::from_white_alpha((t * 16.0) as u8),
+                                );
+                            }
+                            let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t);
+                            let icon_rect = Rect::from_center_size(
+                                Pos2::new(rect.min.x + 4.0 + 6.5, rect.center().y),
+                                Vec2::splat(13.0),
                             );
+                            icon(ui.painter(), icon_rect, color);
+                            if !is_root {
+                                ui.painter().text(
+                                    Pos2::new(rect.min.x + 4.0 + 13.0 + 4.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    shown,
+                                    theme::font_medium(12.5),
+                                    color,
+                                );
+                            }
+                            if resp.clicked() {
+                                clicked = Some(full.clone());
+                            }
                         }
-                        let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t);
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(rect.min.x + 4.0 + 6.5, rect.center().y),
-                            Vec2::splat(13.0),
-                        );
-                        icon(ui.painter(), icon_rect, color);
-                        if !is_root {
-                            ui.painter().text(
-                                Pos2::new(rect.min.x + 4.0 + 13.0 + 4.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                shown,
-                                theme::font_medium(12.5),
-                                color,
-                            );
-                        }
-                        if resp.clicked() {
-                            clicked = Some(full.clone());
-                        }
-                    }
+                    });
                 });
-            });
-    });
+        },
+    );
     clicked
 }
 
