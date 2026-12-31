@@ -4386,7 +4386,6 @@ impl SunApp {
         let mut clear_all = false;
         let mut copy_toast: Option<(String, String)> = None;
         let mut expand_seq: Option<u64> = None;
-        let mut expand_all_seqs: Option<Vec<u64>> = None;
         let mut collapse_all = false;
         let mut toggle_group_conn: Option<u64> = None;
 
@@ -4718,28 +4717,23 @@ impl SunApp {
                                     toggle_conn_filter = Some(cid);
                                 }
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if small_button(
-                                    ui,
-                                    "清空记录",
-                                    !audit_logs.is_empty() || !disconnected_conns.is_empty(),
-                                )
-                                .clicked()
-                                {
-                                    clear_all = true;
-                                }
-                                if small_button(ui, "全部收起", !self.mcp_audit_expanded.is_empty())
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if small_button(
+                                        ui,
+                                        "清空记录",
+                                        !audit_logs.is_empty() || !disconnected_conns.is_empty(),
+                                    )
                                     .clicked()
-                                {
-                                    collapse_all = true;
-                                }
-                                if small_button(ui, "全部展开", !filtered_logs.is_empty()).clicked()
-                                {
-                                    expand_all_seqs =
-                                        Some(filtered_logs.iter().map(|e| e.seq).collect());
-                                }
-                            });
+                                    {
+                                        clear_all = true;
+                                    }
+                                    if small_button(ui, "全部收起", !self.mcp_audit_expanded.is_empty())
+                                        .clicked()
+                                    {
+                                        collapse_all = true;
+                                    }
+                                });
                         });
                         ui.add_space(10.0);
 
@@ -4791,6 +4785,19 @@ impl SunApp {
                                     Vec2::new(content_w, 30.0),
                                     Sense::click(),
                                 );
+                                #[cfg(debug_assertions)]
+                                if std::env::var("SUN_DEBUG_POINTER").is_ok() {
+                                    if let Some(hp) = ui.input(|i| i.pointer.hover_pos()) {
+                                        eprintln!(
+                                            "PTR pos=({:.0},{:.0}) in_gh={} gh_rect={:?} gh_hovered={}",
+                                            hp.x,
+                                            hp.y,
+                                            gh_rect.contains(hp),
+                                            gh_rect,
+                                            gh_resp.hovered(),
+                                        );
+                                    }
+                                }
                                 let gt = theme::anim(
                                     ui,
                                     ("mcp_audit_grp", conn_id),
@@ -4863,26 +4870,21 @@ impl SunApp {
                                         .inner_margin(Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
                                             ui.set_width((content_w - 22.0).max(200.0));
-                                            egui::ScrollArea::vertical()
-                                                .id_salt(("mcp_audit_conn_scroll", conn_id))
-                                                .max_height(320.0)
-                                                .auto_shrink([false, true])
-                                                .show(ui, |ui| {
-                                                    let card_w = (content_w - 50.0).max(180.0);
-                                                    for entry in entries {
-                                                        let expanded =
-                                                            self.mcp_audit_expanded.contains(&entry.seq);
-                                                        render_audit_entry_card(
-                                                            ui,
-                                                            entry,
-                                                            card_w,
-                                                            expanded,
-                                                            &mut expand_seq,
-                                                            &mut copy_toast,
-                                                        );
-                                                        ui.add_space(6.0);
-                                                    }
-                                                });
+                                            // 展开的条目要完整呈现（手风琴），不加内层滚动区裁剪。
+                                            let card_w = (content_w - 50.0).max(180.0);
+                                            for entry in entries {
+                                                let expanded =
+                                                    self.mcp_audit_expanded.contains(&entry.seq);
+                                                render_audit_entry_card(
+                                                    ui,
+                                                    entry,
+                                                    card_w,
+                                                    expanded,
+                                                    &mut expand_seq,
+                                                    &mut copy_toast,
+                                                );
+                                                ui.add_space(6.0);
+                                            }
                                         });
                                 }
                                 ui.add_space(10.0);
@@ -4915,14 +4917,11 @@ impl SunApp {
             self.mcp_audit_collapsed_conns.clear();
             self.mcp_audit_conn_filter = None;
         }
+        // 手风琴：点开一条就只展开这一条（完整显示），再点同一条则手动收起。
         if let Some(seq) = expand_seq {
             if !self.mcp_audit_expanded.remove(&seq) {
-                self.mcp_audit_expanded.insert(seq);
+                self.mcp_audit_expanded = BTreeSet::from([seq]);
             }
-        }
-        if let Some(seqs) = expand_all_seqs {
-            self.mcp_audit_collapsed_conns.clear();
-            self.mcp_audit_expanded = seqs.into_iter().collect();
         }
         if collapse_all {
             self.mcp_audit_expanded.clear();
@@ -8159,50 +8158,93 @@ fn render_audit_entry_card(
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width((card_w - 24.0).max(160.0));
-            let hdr = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (cr, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                if expanded {
-                    icons::chevron_down(ui.painter(), cr, Palette::TEXT_SUB);
-                } else {
-                    icons::chevron_right(ui.painter(), cr, Palette::TEXT_SUB);
+            // 头部行采用与分组头完全相同的机制：先注册整行可点击区域，再 painter 直绘内容。
+            // （此前 horizontal + interact 的组合在真实窗口中点击不生效。）
+            let row_w = ui.available_width().max(160.0);
+            let (row_rect, row_resp) =
+                ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+            let t = theme::anim(ui, ("audit_entry_hdr", entry.seq), row_resp.hovered());
+            let painter = ui.painter_at(row_rect);
+            let cy = row_rect.center().y;
+            let (badge_bg, badge_fg, badge_txt) = if entry.ok {
+                (
+                    Color32::from_rgba_unmultiplied(0x4A, 0xDE, 0x80, 32),
+                    Palette::GREEN,
+                    "成功",
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 32),
+                    Palette::RED,
+                    "失败",
+                )
+            };
+            let chev = Rect::from_center_size(
+                Pos2::new(row_rect.min.x + 10.0, cy),
+                Vec2::splat(11.0),
+            );
+            if expanded {
+                icons::chevron_down(&painter, chev, Palette::TEXT_SUB);
+            } else {
+                icons::chevron_right(&painter, chev, Palette::TEXT_SUB);
+            }
+            let badge_txt_w = text_width_est(badge_txt, 11.0) + 12.0;
+            let badge_rect = Rect::from_min_size(
+                Pos2::new(row_rect.min.x + 24.0, cy - 9.0),
+                Vec2::new(badge_txt_w, 18.0),
+            );
+            painter.rect_filled(badge_rect, 4.0, badge_bg);
+            painter.text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                badge_txt,
+                theme::font_medium(11.0),
+                badge_fg,
+            );
+            let tool_x = badge_rect.max.x + 8.0;
+            painter.text(
+                Pos2::new(tool_x, cy),
+                Align2::LEFT_CENTER,
+                &entry.tool,
+                theme::font_semibold(13.0),
+                Palette::TEXT,
+            );
+            let dur_txt = format!("{} ms", entry.duration_ms);
+            let time_txt = entry.timestamp.format("%H:%M:%S%.3f").to_string();
+            let dur_w = text_width_est(&dur_txt, 11.5);
+            let time_w = text_width_est(&time_txt, 11.5);
+            let hover_k = theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t);
+            painter.text(
+                Pos2::new(row_rect.max.x - 2.0, cy),
+                Align2::RIGHT_CENTER,
+                &dur_txt,
+                theme::font_medium(11.5),
+                Palette::TEXT_FAINT,
+            );
+            painter.text(
+                Pos2::new(row_rect.max.x - 2.0 - dur_w - 10.0, cy),
+                Align2::RIGHT_CENTER,
+                &time_txt,
+                theme::font_medium(11.5),
+                hover_k,
+            );
+            #[cfg(debug_assertions)]
+            if std::env::var("SUN_DEBUG_POINTER").is_ok() {
+                if let Some(hp) = ui.input(|i| i.pointer.hover_pos()) {
+                    eprintln!(
+                        "ENTRY seq={} row=({:.0},{:.0})-({:.0},{:.0}) contains={} hovered={} clicked={}",
+                        entry.seq,
+                        row_rect.min.x,
+                        row_rect.min.y,
+                        row_rect.max.x,
+                        row_rect.max.y,
+                        row_rect.contains(hp),
+                        row_resp.hovered(),
+                        row_resp.clicked(),
+                    );
                 }
-                let (badge_bg, badge_fg, badge_txt) = if entry.ok {
-                    (
-                        Color32::from_rgba_unmultiplied(0x4A, 0xDE, 0x80, 32),
-                        Palette::GREEN,
-                        "成功",
-                    )
-                } else {
-                    (
-                        Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 32),
-                        Palette::RED,
-                        "失败",
-                    )
-                };
-                Frame::new()
-                    .fill(badge_bg)
-                    .corner_radius(4.0)
-                    .inner_margin(Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(badge_txt).size(11.0).color(badge_fg));
-                    });
-                ui.label(theme::semibold(&entry.tool, 13.0, Palette::TEXT));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        RichText::new(format!("{} ms", entry.duration_ms))
-                            .size(11.5)
-                            .color(Palette::TEXT_FAINT),
-                    );
-                    ui.label(
-                        RichText::new(entry.timestamp.format("%H:%M:%S%.3f").to_string())
-                            .size(11.5)
-                            .color(Palette::TEXT_SUB),
-                    );
-                });
-            });
-            if hdr.response.interact(Sense::click()).clicked() {
+            }
+            if row_resp.clicked() {
                 *expand_seq = Some(entry.seq);
             }
 
@@ -8421,6 +8463,149 @@ mod tests {
             |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
         );
         output.textures_delta.clear();
+    }
+
+    /// 审计条目手风琴交互：点开一条只展开这一条、再点同一条手动收起。
+    #[test]
+    fn audit_entries_expand_like_accordion_and_toggle_manually() {
+        use eframe::App;
+        fn render(app: &mut SunApp, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+            let mut output = app.ctx.clone().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        }
+        fn text_rect(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Rect> {
+            shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(label) => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+        }
+        /// 同名文本取 y 最大的（连接卡片在分组头上方）。
+        fn text_rect_last(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Rect> {
+            shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(label) => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .max_by_key(|r| r.center().y as i64)
+        }
+        fn click_at(pos: Pos2) -> Vec<egui::Event> {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }
+
+        let mut app = test_app();
+        app.view = View::Mcp;
+        app.mcp_sub_tab = McpSubTab::Audit;
+        let conn = app
+            .telemetry
+            .register_conn_with_label("demo".into(), "demo", None);
+        app.telemetry
+            .record_audit(conn, "set_ui".into(), "{}".into(), "{}".into(), true, 10);
+        app.telemetry.record_audit(
+            conn,
+            "screenshot".into(),
+            "{}".into(),
+            "{}".into(),
+            true,
+            20,
+        );
+
+        // 对照组：点击「成功」筛选 pill 应该生效（证明页面点击机制本身可用）。
+        let ok_pill = text_rect(&render(&mut app, vec![]), "成功").expect("筛选 pill 可见");
+        render(&mut app, click_at(ok_pill.center()));
+        assert!(
+            matches!(app.mcp_audit_status_filter, AuditStatusFilter::Ok),
+            "点击筛选 pill 应切换状态过滤"
+        );
+
+        // 点击分组头：整组折叠 / 再点展开。
+        // 「#1 demo」同时出现在连接卡片和分组头里，分组头是 y 更大的那个。
+        let group = text_rect_last(&render(&mut app, vec![]), "#1 demo").expect("分组头可见");
+        render(&mut app, click_at(group.center()));
+        assert!(
+            app.mcp_audit_collapsed_conns.contains(&1),
+            "点击分组头应折叠该组"
+        );
+        let group2 = text_rect_last(&render(&mut app, vec![]), "#1 demo").expect("分组头仍可见");
+        render(&mut app, click_at(group2.center()));
+        assert!(
+            !app.mcp_audit_collapsed_conns.contains(&1),
+            "再点分组头应重新展开"
+        );
+
+        // 点击第一条（set_ui）的头部：仅它展开。
+        let first = text_rect(&render(&mut app, vec![]), "set_ui").expect("第一条可见");
+        render(&mut app, click_at(first.center()));
+        let expanded: Vec<u64> = app.mcp_audit_expanded.iter().copied().collect();
+        assert_eq!(expanded, vec![1], "点开第一条后只有它处于展开状态");
+
+        // 点击第二条（screenshot）的头部：第一条自动折叠（手风琴）。
+        let second = text_rect(&render(&mut app, vec![]), "screenshot").expect("第二条可见");
+        render(&mut app, click_at(second.center()));
+        let expanded: Vec<u64> = app.mcp_audit_expanded.iter().copied().collect();
+        assert_eq!(expanded, vec![2], "点开第二条后第一条应被折叠");
+
+        // 再点同一条：手动收起。
+        let second_again =
+            text_rect(&render(&mut app, vec![]), "screenshot").expect("第二条仍可见");
+        render(&mut app, click_at(second_again.center()));
+        assert!(app.mcp_audit_expanded.is_empty(), "再次点击应手动收起条目");
+
+        // 两帧节奏（按下帧与释放帧分离，贴近真实输入事件流）也应生效。
+        let first2 = text_rect(&render(&mut app, vec![]), "set_ui").expect("第一条可见");
+        let pos = first2.center();
+        render(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            app.mcp_audit_expanded.iter().copied().collect::<Vec<_>>(),
+            vec![1],
+            "两帧点击也应展开条目"
+        );
     }
 
     #[test]

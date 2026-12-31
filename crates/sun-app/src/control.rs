@@ -220,7 +220,7 @@ impl ControlTelemetry {
         }
     }
 
-    fn record_audit(
+    pub(crate) fn record_audit(
         &self,
         conn_id: u64,
         tool: String,
