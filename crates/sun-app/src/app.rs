@@ -5937,13 +5937,14 @@ impl SunApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
+                    // 三段文字统一 13px，同一基线上光学对齐，避免混排大小不一。
                     ui.label(theme::semibold("MCP 已全局暂停", 13.0, Palette::AMBER));
                     ui.label(theme::medium(
                         "已发送的操作可能仍在执行",
-                        12.0,
+                        13.0,
                         Palette::TEXT_DIM,
                     ));
-                    if small_button(ui, "恢复全局 MCP", true).clicked() {
+                    if small_button_sized(ui, "恢复全局 MCP", true, 13.0).clicked() {
                         self.mcp_paused = false;
                         ui.ctx().request_repaint();
                     }
@@ -8189,7 +8190,12 @@ fn audit_code_box(ui: &mut Ui, content: &str, width: f32, ok: bool) {
 }
 
 fn small_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    let w = text_width_est(text, 12.0) + 20.0;
+    small_button_sized(ui, text, enabled, 12.0)
+}
+
+/// `size` 同时决定文字与按钮内边距，横幅等需要与 13px 正文同基线的场景用 13.0。
+fn small_button_sized(ui: &mut Ui, text: &str, enabled: bool, size: f32) -> Response {
+    let w = text_width_est(text, size) + 20.0;
     let sense = if enabled {
         Sense::click()
     } else {
@@ -8217,7 +8223,7 @@ fn small_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        theme::font_medium(12.0),
+        theme::font_medium(size),
         color,
     );
     resp
