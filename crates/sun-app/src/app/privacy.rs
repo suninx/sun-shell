@@ -89,6 +89,7 @@ impl SunApp {
                     }
                 });
             });
+        self.mcp_pause_banner(ui);
         egui::CentralPanel::no_frame().frame(Frame::new().fill(Palette::BG_WINDOW).inner_margin(24.)).show(ui,|ui|{
             ui.heading("会话概览");
             ui.label("已隐藏账号、路径、指纹、终端内容和审计详情。已暂停新的 MCP 请求，正在运行的任务仍可继续。");

@@ -3491,6 +3491,7 @@ impl SunApp {
             .fill(Palette::BG_SIDEBAR)
             .inner_margin(Margin::symmetric(16, 8))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     for (page, label) in [
                         (McpSubTab::Overview, "概览与诊断"),
@@ -3508,7 +3509,12 @@ impl SunApp {
                 });
                 ui.horizontal_wrapped(|ui| {
                     if let Some(srv) = &self.control {
-                        ui.colored_label(Palette::GREEN, format!("监听中 127.0.0.1:{}", srv.port));
+                        let (color, status) = if self.mcp_paused {
+                            (Palette::AMBER, "请求已暂停 · 仍在监听")
+                        } else {
+                            (Palette::GREEN, "监听中")
+                        };
+                        ui.colored_label(color, format!("{status} 127.0.0.1:{}", srv.port));
                     } else if self.mcp_error.is_some() {
                         ui.colored_label(Palette::RED, "启动失败");
                     } else {
@@ -5913,7 +5919,36 @@ impl SunApp {
         self.pairs.clear_pending();
         self.grants.clear();
         self.deny_pending(|_| true);
-        self.toast("已全局暂停 MCP，已发出的操作不会自动撤销", false);
+        self.ctx.request_repaint();
+    }
+
+    /// 普通和隐私视图都先布局标题栏，避免占用 macOS 原生窗口按钮的位置。
+    fn mcp_pause_banner(&mut self, ui: &mut Ui) {
+        if !self.mcp_paused {
+            return;
+        }
+        egui::Panel::top("mcp_pause_banner")
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::lerp_color(Palette::BG_PANEL, Palette::AMBER, 0.08))
+                    .inner_margin(Margin::symmetric(16, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.label(theme::semibold("MCP 已全局暂停", 13.0, Palette::AMBER));
+                    ui.label(theme::medium(
+                        "已发送的操作可能仍在执行",
+                        12.0,
+                        Palette::TEXT_DIM,
+                    ));
+                    if small_button(ui, "恢复全局 MCP", true).clicked() {
+                        self.mcp_paused = false;
+                        ui.ctx().request_repaint();
+                    }
+                });
+            });
     }
 
     fn is_tab_brave(&self, tool_or_cmd: &str, args: &Value) -> bool {
@@ -6237,16 +6272,6 @@ impl eframe::App for SunApp {
         }) {
             self.pause_all();
         }
-        if self.mcp_paused {
-            egui::Panel::top("paused").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(Palette::AMBER, "MCP 已全局暂停 · 已发送的操作可能仍在执行");
-                    if ui.button("恢复全局 MCP").clicked() {
-                        self.mcp_paused = false;
-                    }
-                });
-            });
-        }
 
         // macOS：把原生红绿灯垂直居中到自绘顶栏里（内容延伸到标题栏下方）。
         #[cfg(target_os = "macos")]
@@ -6293,6 +6318,8 @@ impl eframe::App for SunApp {
                 Stroke::new(1.0, Palette::BORDER),
             );
         }
+
+        self.mcp_pause_banner(ui);
 
         // 新建 / 编辑主机：右侧抽屉面板（只属于主机视图；连接进入终端视图后自动收起）
         if self.view == View::Hosts {
@@ -8290,6 +8317,81 @@ mod tests {
             |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn global_pause_keeps_titlebar_clear_and_resume_clickable() {
+        use eframe::App;
+        fn render(
+            app: &mut SunApp,
+            width: f32,
+            events: Vec<egui::Event>,
+        ) -> Vec<egui::epaint::ClippedShape> {
+            let mut output = app.ctx.clone().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 640.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        }
+        fn text_rect(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Rect> {
+            shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(label) => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+        }
+
+        for (view, private, width) in [
+            (View::Mcp, false, 1280.),
+            (View::Terminal, false, 980.),
+            (View::Hosts, true, 980.),
+        ] {
+            let mut app = test_app();
+            app.mcp_client_statuses = Some(Vec::new());
+            if view == View::Terminal {
+                app.attach_tab(
+                    Profile::new("demo", "demo", "demo"),
+                    mpsc::unbounded_channel().0,
+                    mpsc::unbounded_channel().1,
+                );
+            }
+            app.view = view;
+            app.privacy.enabled = private;
+            let title = if private { "Sun Shell" } else { "工作区" };
+            let before = text_rect(&render(&mut app, width, vec![]), title).unwrap();
+            app.pause_all();
+            let shapes = render(&mut app, width, vec![]);
+            let banner = text_rect(&shapes, "MCP 已全局暂停").unwrap();
+            let resume = text_rect(&shapes, "恢复全局 MCP").unwrap();
+            assert!(
+                banner.top() >= TOP_BAR_H && resume.top() >= TOP_BAR_H,
+                "{banner:?} {resume:?}"
+            );
+            assert_eq!(text_rect(&shapes, title), Some(before));
+            let pos = resume.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(
+                &mut app,
+                width,
+                vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+            );
+            assert!(!app.mcp_paused);
+            let restored = render(&mut app, width, vec![]);
+            assert!(text_rect(&restored, "恢复全局 MCP").is_none());
+            assert_eq!(text_rect(&restored, title), Some(before));
+            assert_eq!(app.privacy.enabled, private);
+        }
     }
 
     #[test]
