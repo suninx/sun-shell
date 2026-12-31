@@ -1,0 +1,10 @@
+# 构建产物
+/target
+
+# 本机凭据加密密钥（首次运行生成，绝不入库）
+**/.runtime/
+
+# 项目本地数据 / 工作日志
+.workbuddy/
+*.miora
+.DS_Store

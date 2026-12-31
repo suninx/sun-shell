@@ -1,0 +1,5155 @@
+//! Sun Shell 主应用：深色暗蓝灰桌面界面。
+//!
+//! 布局：顶部栏 / 左侧主机列表 / 中央标签页 + 终端 / 右侧 SFTP 面板 / 弹窗。
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Align2, Color32, FontFamily, FontId, Frame, Id, Layout, Margin, Painter, Pos2,
+    Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
+use serde_json::{json, Value};
+use sun_core::config::{
+    group_depth, group_leaf, group_parent, group_within, known_hosts_path, normalize_group,
+    AuthMethod, Profile, ProfileStore,
+};
+use sun_core::sftp::{
+    self, basename, join_remote, parent_remote, SftpCommand, SftpRequest, SftpResponse,
+};
+use sun_core::ssh::{
+    self, ClientHandle, HostKeyReply, SessionCommand, SessionEvent, SessionParams,
+};
+use sun_core::term::Terminal;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use uuid::Uuid;
+
+use crate::control::{self, ControlServer};
+use crate::icons;
+use crate::profile_editor::{EditorAction, ProfileEditor};
+use crate::sftp_panel::SftpPanel;
+use crate::terminal_view::TerminalView;
+use crate::theme::{self, Palette, TERM_THEMES};
+
+const TOAST_DURATION: Duration = Duration::from_secs(3);
+/// 顶栏高度（含 macOS 红绿灯所在区域）。
+const TOP_BAR_H: f32 = 48.0;
+/// 左侧导航栏宽度。
+const SIDEBAR_W: f32 = 190.0;
+/// macOS 红绿灯占用的顶栏左侧空间。
+const MAC_TRAFFIC_LIGHTS_W: f32 = 74.0;
+
+#[derive(Clone, Debug, PartialEq)]
+enum TabStatus {
+    Connecting,
+    Connected,
+    Closed(String),
+    Failed(String),
+}
+
+struct Tab {
+    id: Uuid,
+    profile: Profile,
+    term: Terminal,
+    cmd_tx: UnboundedSender<SessionCommand>,
+    events_rx: UnboundedReceiver<SessionEvent>,
+    status: TabStatus,
+    host_key_warning: Option<String>,
+    handle: Option<Arc<ClientHandle>>,
+    view: TerminalView,
+}
+
+/// 独立的 SFTP 面板会话（在 SFTP 视图手动选择主机后建立，不随终端标签页自动启动）。
+struct SftpSession {
+    id: Uuid,
+    profile: Profile,
+    status: TabStatus,
+    host_key_warning: Option<String>,
+    ssh_cmd_tx: UnboundedSender<SessionCommand>,
+    ssh_ev_rx: UnboundedReceiver<SessionEvent>,
+    panel: SftpPanel,
+    cmd_tx: UnboundedSender<SftpRequest>,
+    cmd_rx: Option<UnboundedReceiver<SftpRequest>>,
+    ev_tx: Option<UnboundedSender<SftpResponse>>,
+    ev_rx: UnboundedReceiver<SftpResponse>,
+}
+
+struct HostKeyPrompt {
+    tab_id: Uuid,
+    host: String,
+    port: u16,
+    fingerprint: String,
+    reply: Option<HostKeyReply>,
+    mismatch: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasswordPromptTarget {
+    Terminal,
+    Sftp,
+}
+
+/// 连接前的密码输入请求（凭据不落盘，重启后需重新输入）。
+struct PasswordPrompt {
+    profile: Profile,
+    target: PasswordPromptTarget,
+    input: String,
+    error: Option<String>,
+    focus_requested: bool,
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    at: Instant,
+}
+
+/// 本地目录项。
+#[derive(Clone)]
+struct LocalEntry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// 文件表格的排序列。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SortKey {
+    Name,
+    Modified,
+    Size,
+    Kind,
+}
+
+/// 排序状态：排序列 + 是否升序。
+#[derive(Clone, Copy, Debug)]
+struct SortState {
+    key: SortKey,
+    asc: bool,
+}
+
+impl Default for SortState {
+    fn default() -> Self {
+        SortState {
+            key: SortKey::Name,
+            asc: true,
+        }
+    }
+}
+
+impl SortState {
+    /// 点击表头：同列切换升降序，换列则默认升序。
+    fn toggle(&mut self, key: SortKey) {
+        if self.key == key {
+            self.asc = !self.asc;
+        } else {
+            self.key = key;
+            self.asc = true;
+        }
+    }
+}
+
+/// 排序比较用的行键：(是否目录, 小写名称, 大小, 修改时间秒)。
+type RowKey = (bool, String, u64, Option<u64>);
+
+/// 比较两行：目录始终在前，其余按排序列比较；相等时按名称兜底。
+fn compare_rows(a: &RowKey, b: &RowKey, sort: SortState) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let dir_ord = b.0.cmp(&a.0);
+    if dir_ord != Ordering::Equal {
+        return dir_ord;
+    }
+    let ord = match sort.key {
+        SortKey::Name | SortKey::Kind => a.1.cmp(&b.1),
+        SortKey::Modified => a.3.unwrap_or(u64::MAX).cmp(&b.3.unwrap_or(u64::MAX)),
+        SortKey::Size => a.2.cmp(&b.2),
+    };
+    let ord = if sort.asc { ord } else { ord.reverse() };
+    if ord == Ordering::Equal {
+        a.1.cmp(&b.1)
+    } else {
+        ord
+    }
+}
+
+/// 本地条目 → 排序键。
+fn local_row_key(e: &LocalEntry) -> RowKey {
+    let ts = e
+        .modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    (e.is_dir, e.name.to_lowercase(), e.size, ts)
+}
+
+/// 远端条目 → 排序键。
+fn remote_row_key(e: &sun_core::sftp::RemoteEntry) -> RowKey {
+    (
+        e.is_dir,
+        e.name.to_lowercase(),
+        e.size,
+        e.modified.map(|t| t as u64),
+    )
+}
+
+/// SFTP 页面里远端窗格的快照。
+struct RemoteSnapshot {
+    name: String,
+    target: String,
+    session_status: TabStatus,
+    cwd: String,
+    entries: Vec<sun_core::sftp::RemoteEntry>,
+    selected: Option<usize>,
+    loading: bool,
+    error: Option<String>,
+    status: Option<String>,
+    progress: Option<(String, u64, u64)>,
+}
+
+enum TabAction {
+    None,
+    Reconnect,
+    EditProfile,
+}
+
+enum CardAction {
+    None,
+    Connect,
+    Edit,
+    Delete,
+}
+
+enum TabClick {
+    None,
+    Activate,
+    Close,
+}
+
+/// 当前显示的页面。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum View {
+    Hosts,
+    Sftp,
+    Keychain,
+    PortForwarding,
+    Snippets,
+    KnownHosts,
+    Logs,
+    Workspace,
+    Terminal,
+}
+
+/// 左侧导航项：(页面, 名称, 图标)。
+type NavItem = (View, &'static str, fn(&Painter, Rect, Color32));
+
+const NAV_ITEMS: [NavItem; 6] = [
+    (View::Hosts, "主机", icons::hosts),
+    (View::Keychain, "密钥", icons::key),
+    (View::PortForwarding, "端口转发", icons::port_forward),
+    (View::Snippets, "代码片段", icons::snippets),
+    (View::KnownHosts, "已知主机", icons::shield),
+    (View::Logs, "日志", icons::logs),
+];
+
+/// 应用主体。
+pub struct SunApp {
+    ctx: egui::Context,
+    rt: tokio::runtime::Runtime,
+    store: ProfileStore,
+    tabs: Vec<Tab>,
+    active: Option<usize>,
+    editor: Option<ProfileEditor>,
+    host_key_prompt: Option<HostKeyPrompt>,
+    host_key_queue: VecDeque<HostKeyPrompt>,
+    password_prompt: Option<PasswordPrompt>,
+    sidebar_search: String,
+    toast: Option<Toast>,
+    control: Option<ControlServer>,
+    view: View,
+    host_group_filter: Option<String>,
+    terminal_theme: usize,
+    terminal_font_size: f32,
+    terminal_settings_open: bool,
+    known_hosts_cache: Option<Vec<(String, String, String)>>,
+    keychain_cache: Option<Vec<(String, u64)>>,
+    sftp_local_dir: std::path::PathBuf,
+    sftp_local_entries: Vec<LocalEntry>,
+    sftp_local_selected: Option<usize>,
+    sftp_local_loaded: bool,
+    sftp_new_folder: bool,
+    sftp_new_folder_name: String,
+    sftp_confirm_delete: Option<String>,
+    sftp_local_sort: SortState,
+    sftp_remote_sort: SortState,
+    sftp_session: Option<SftpSession>,
+    sftp_selecting_host: bool,
+    sftp_host_search: String,
+}
+
+fn validate_ssh_port(value: &Value) -> Result<u16, String> {
+    value
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port > 0)
+        .ok_or_else(|| "端口必须是 1 到 65535 的整数".to_string())
+}
+
+fn dispatch_sftp_session(sess: &mut SftpSession, cmd: SftpCommand) -> Result<(), String> {
+    if sess.status != TabStatus::Connected {
+        return Err("SFTP 尚未连接，请先选择并连接主机".into());
+    }
+    let is_listing = cmd.is_listing();
+    let req = sess.panel.prepare_command(cmd);
+    let req_id = req.id;
+    let result = sess
+        .cmd_tx
+        .send(req)
+        .map_err(|_| "SFTP 会话已关闭".to_string());
+    if let Err(error) = &result {
+        sess.panel.fail_command(req_id, is_listing, error.clone());
+    }
+    result
+}
+
+fn build_session_params(profile: &Profile) -> SessionParams {
+    let (key_path, passphrase) = match &profile.auth {
+        AuthMethod::PrivateKey {
+            key_path,
+            passphrase,
+        } => (Some(key_path.clone()), passphrase.clone()),
+        AuthMethod::Password => (None, None),
+    };
+    SessionParams {
+        host: profile.host.clone(),
+        port: profile.port,
+        username: profile.username.clone(),
+        password: profile.password.clone().filter(|p| !p.is_empty()),
+        key_path,
+        passphrase,
+        cols: 80,
+        rows: 24,
+        known_hosts: std::env::var_os("SUN_SHELL_KNOWN_HOSTS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(known_hosts_path),
+    }
+}
+
+fn build_profile_from_args(existing: Option<Profile>, args: &Value) -> Result<Profile, String> {
+    let host = args
+        .get("host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少 host 参数".to_string())?
+        .to_string();
+    let username = args
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut profile = existing.unwrap_or_else(|| {
+        Profile::new(
+            name.clone(),
+            host.clone(),
+            username.as_deref().unwrap_or("root"),
+        )
+    });
+    if !name.trim().is_empty() {
+        profile.name = name;
+    }
+    profile.host = host;
+    if let Some(username) = username {
+        profile.username = username;
+    }
+    if let Some(value) = args.get("port") {
+        profile.port = validate_ssh_port(value)?;
+    }
+    if let Some(group) = args.get("group").and_then(|v| v.as_str()) {
+        profile.group = Some(group.to_string()).filter(|g| !g.is_empty());
+    }
+    if let Some(color) = args.get("color").and_then(|v| v.as_str()) {
+        profile.color = Some(color.to_string());
+    }
+    if let Some(save) = args.get("save_secret").and_then(|v| v.as_bool()) {
+        profile.save_secret = save;
+    }
+
+    let auth_mode = match args.get("auth") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| "auth 必须是 \"password\" 或 \"private_key\"".to_string())?,
+        ),
+    };
+    let key_path = match args.get("key_path") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .map(str::trim)
+                .map(str::to_string)
+                .ok_or_else(|| "key_path 必须是字符串".to_string())?,
+        ),
+    };
+    let passphrase_arg = args.get("passphrase");
+    let passphrase = passphrase_arg
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+    let password_arg = args.get("password");
+    let password = password_arg
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+
+    match auth_mode {
+        Some("password") => {
+            if key_path.as_deref().is_some_and(|p| !p.is_empty()) {
+                return Err("auth=password 时不能同时指定 key_path".into());
+            }
+            profile.auth = AuthMethod::Password;
+            if password_arg.is_some() {
+                profile.password = password;
+            }
+        }
+        Some("private_key") => {
+            let (existing_key, existing_passphrase) = match &profile.auth {
+                AuthMethod::PrivateKey {
+                    key_path,
+                    passphrase,
+                } => (Some(key_path.clone()), passphrase.clone()),
+                AuthMethod::Password => (None, None),
+            };
+            let resolved_key = match key_path {
+                Some(kp) if !kp.is_empty() => kp,
+                Some(_) => return Err("私钥认证时 key_path 不能为空".into()),
+                None => existing_key
+                    .filter(|kp| !kp.is_empty())
+                    .ok_or_else(|| "私钥认证需要提供 key_path".to_string())?,
+            };
+            let resolved_passphrase = if passphrase_arg.is_some() {
+                passphrase
+            } else {
+                existing_passphrase
+            };
+            profile.password = None;
+            profile.auth = AuthMethod::PrivateKey {
+                key_path: resolved_key,
+                passphrase: resolved_passphrase,
+            };
+        }
+        Some(other) => {
+            return Err(format!(
+                "未知认证方式: {other}（支持 password / private_key）"
+            ));
+        }
+        None => {
+            if let Some(kp) = key_path {
+                if kp.is_empty() {
+                    return Err("key_path 不能为空；若要切回密码认证请传 auth=\"password\"".into());
+                }
+                profile.password = None;
+                profile.auth = AuthMethod::PrivateKey {
+                    key_path: kp,
+                    passphrase,
+                };
+            } else {
+                if password_arg.is_some() {
+                    profile.password = password;
+                }
+                if passphrase_arg.is_some() {
+                    if let AuthMethod::PrivateKey {
+                        passphrase: slot, ..
+                    } = &mut profile.auth
+                    {
+                        *slot = passphrase;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(profile)
+}
+
+impl SunApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("sun-net")
+            .build()
+            .expect("创建 tokio 运行时失败");
+
+        let mut app = SunApp {
+            ctx: cc.egui_ctx.clone(),
+            rt,
+            store: ProfileStore::load(),
+            tabs: Vec::new(),
+            active: None,
+            editor: None,
+            host_key_prompt: None,
+            host_key_queue: VecDeque::new(),
+            password_prompt: None,
+            sidebar_search: String::new(),
+            toast: None,
+            control: control::start(cc.egui_ctx.clone()),
+            view: View::Hosts,
+            host_group_filter: None,
+            terminal_theme: 0,
+            terminal_font_size: 14.0,
+            terminal_settings_open: false,
+            known_hosts_cache: None,
+            keychain_cache: None,
+            sftp_local_dir: dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
+            sftp_local_entries: Vec::new(),
+            sftp_local_selected: None,
+            sftp_local_loaded: false,
+            sftp_new_folder: false,
+            sftp_new_folder_name: String::new(),
+            sftp_confirm_delete: None,
+            sftp_local_sort: SortState::default(),
+            sftp_remote_sort: SortState::default(),
+            sftp_session: None,
+            sftp_selecting_host: true,
+            sftp_host_search: String::new(),
+        };
+
+        // 测试钩子：启动时自动连接指定主机（按 id / 名称 / 主机地址匹配）。
+        if let Ok(target) = std::env::var("SUN_SHELL_AUTOCONNECT") {
+            let target = target.trim().to_string();
+            if let Some(profile) = app
+                .store
+                .profiles()
+                .iter()
+                .find(|p| p.id == target || p.name == target || p.host == target)
+                .cloned()
+            {
+                app.connect_profile(profile.clone());
+                if std::env::var_os("SUN_SHELL_OPEN_SFTP").is_some() {
+                    app.connect_sftp_profile(profile);
+                    app.view = View::Sftp;
+                }
+            }
+        }
+        app
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 连接管理
+    // ------------------------------------------------------------------
+
+    /// 打开新建 / 编辑主机抽屉，并注入已有分组列表（供分组下拉选择）。
+    fn open_editor(&mut self, editor: ProfileEditor) {
+        self.editor = Some(editor.with_groups(self.store.all_groups()));
+    }
+
+    fn connect_profile(&mut self, profile: Profile) -> Uuid {
+        // 发起连接后收起新建/编辑抽屉（进入终端视图时右侧不应再显示抽屉）。
+        self.editor = None;
+        // 发起新连接时收起之前遗留的密码输入框。
+        self.password_prompt = None;
+        // 密码认证但内存中没有密码（未保存或密钥不匹配无法解密）→ 弹窗询问。
+        if matches!(profile.auth, AuthMethod::Password)
+            && profile
+                .password
+                .as_deref()
+                .map(|p| p.is_empty())
+                .unwrap_or(true)
+        {
+            self.password_prompt = Some(PasswordPrompt {
+                profile,
+                target: PasswordPromptTarget::Terminal,
+                input: String::new(),
+                error: None,
+                focus_requested: false,
+            });
+            return Uuid::nil();
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+
+        let params = build_session_params(&profile);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let ctx = self.ctx.clone();
+            move || ctx.request_repaint()
+        });
+        self.rt
+            .spawn(ssh::run_session(params, cmd_rx, ev_tx, notify));
+
+        let tab_id = Uuid::new_v4();
+        self.tabs.push(Tab {
+            id: tab_id,
+            profile,
+            term: Terminal::new(24, 80),
+            cmd_tx,
+            events_rx: ev_rx,
+            status: TabStatus::Connecting,
+            host_key_warning: None,
+            handle: None,
+            view: TerminalView::default(),
+        });
+        self.active = Some(self.tabs.len() - 1);
+        self.view = View::Terminal;
+        tab_id
+    }
+
+    /// 在 SFTP 视图中手动选择主机并建立独立 SFTP 会话。
+    fn connect_sftp_profile(&mut self, profile: Profile) -> Uuid {
+        self.password_prompt = None;
+        if matches!(profile.auth, AuthMethod::Password)
+            && profile
+                .password
+                .as_deref()
+                .map(|p| p.is_empty())
+                .unwrap_or(true)
+        {
+            self.password_prompt = Some(PasswordPrompt {
+                profile,
+                target: PasswordPromptTarget::Sftp,
+                input: String::new(),
+                error: None,
+                focus_requested: false,
+            });
+            return Uuid::nil();
+        }
+
+        self.disconnect_sftp();
+
+        let (ssh_cmd_tx, ssh_cmd_rx) = mpsc::unbounded_channel();
+        let (ssh_ev_tx, ssh_ev_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+
+        let params = build_session_params(&profile);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let ctx = self.ctx.clone();
+            move || ctx.request_repaint()
+        });
+        self.rt
+            .spawn(ssh::run_sftp_session(params, ssh_cmd_rx, ssh_ev_tx, notify));
+
+        let sftp_id = Uuid::new_v4();
+        self.sftp_session = Some(SftpSession {
+            id: sftp_id,
+            profile,
+            status: TabStatus::Connecting,
+            host_key_warning: None,
+            ssh_cmd_tx,
+            ssh_ev_rx,
+            panel: SftpPanel::default(),
+            cmd_tx,
+            cmd_rx: Some(cmd_rx),
+            ev_tx: Some(ev_tx),
+            ev_rx,
+        });
+        self.sftp_selecting_host = false;
+        self.sftp_new_folder = false;
+        self.sftp_confirm_delete = None;
+        sftp_id
+    }
+
+    fn disconnect_sftp(&mut self) {
+        if let Some(old) = self.sftp_session.take() {
+            self.cancel_host_key_prompts(old.id);
+            let _ = old.ssh_cmd_tx.send(SessionCommand::Disconnect);
+        }
+        self.sftp_selecting_host = true;
+        self.sftp_new_folder = false;
+        self.sftp_confirm_delete = None;
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(idx);
+        self.cancel_host_key_prompts(tab.id);
+        let _ = tab.cmd_tx.send(SessionCommand::Disconnect);
+        // tab 被 drop 后，命令通道关闭，会话与 SFTP 任务会自行退出。
+        match self.active {
+            Some(a) if a == idx => {
+                self.active = if self.tabs.is_empty() {
+                    None
+                } else {
+                    Some(a.min(self.tabs.len() - 1))
+                };
+            }
+            Some(a) if a > idx => self.active = Some(a - 1),
+            _ => {}
+        }
+        if self.tabs.is_empty() {
+            self.active = None;
+            if self.view == View::Terminal {
+                self.view = View::Hosts;
+            }
+        }
+    }
+
+    /// 关闭标签页时取消该会话尚未处理的主机密钥询问。
+    fn cancel_host_key_prompts(&mut self, tab_id: Uuid) {
+        if self
+            .host_key_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.tab_id == tab_id)
+        {
+            if let Some(mut prompt) = self.host_key_prompt.take() {
+                if let Some(reply) = prompt.reply.take() {
+                    let _ = reply.send(false);
+                }
+            }
+        }
+
+        let mut retained = VecDeque::with_capacity(self.host_key_queue.len());
+        while let Some(mut prompt) = self.host_key_queue.pop_front() {
+            if prompt.tab_id == tab_id {
+                if let Some(reply) = prompt.reply.take() {
+                    let _ = reply.send(false);
+                }
+            } else {
+                retained.push_back(prompt);
+            }
+        }
+        self.host_key_queue = retained;
+    }
+
+    /// 保存配置并同步到已打开的标签页。
+    fn save_profile(&mut self, profile: Profile) -> Profile {
+        self.store.upsert(profile.clone());
+        if let Err(e) = self.store.save() {
+            self.toast(format!("保存配置失败：{e}"), true);
+        } else {
+            self.toast("连接配置已保存", false);
+        }
+        for tab in &mut self.tabs {
+            if tab.profile.id == profile.id {
+                tab.profile = profile.clone();
+            }
+        }
+        profile
+    }
+
+    // ------------------------------------------------------------------
+    // 事件泵
+    // ------------------------------------------------------------------
+
+    fn pump_events(&mut self) {
+        let ctx = self.ctx.clone();
+        let rt = self.rt.handle().clone();
+        let mut prompts: Vec<HostKeyPrompt> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        for tab in &mut self.tabs {
+            while let Ok(ev) = tab.events_rx.try_recv() {
+                match ev {
+                    SessionEvent::HostKeyUnknown {
+                        host,
+                        port,
+                        fingerprint,
+                        reply,
+                    } => {
+                        // 测试钩子：设置 SUN_SHELL_AUTO_ACCEPT_HOSTKEY=1 时自动接受未知主机密钥。
+                        if std::env::var_os("SUN_SHELL_AUTO_ACCEPT_HOSTKEY").is_some() {
+                            let _ = reply.send(true);
+                            continue;
+                        }
+                        prompts.push(HostKeyPrompt {
+                            tab_id: tab.id,
+                            host,
+                            port,
+                            fingerprint,
+                            reply: Some(reply),
+                            mismatch: false,
+                        });
+                    }
+                    SessionEvent::HostKeyMismatch {
+                        host,
+                        port,
+                        fingerprint,
+                    } => {
+                        prompts.push(HostKeyPrompt {
+                            tab_id: tab.id,
+                            host,
+                            port,
+                            fingerprint,
+                            reply: None,
+                            mismatch: true,
+                        });
+                    }
+                    SessionEvent::HostKeyPersistError { message } => {
+                        tab.host_key_warning = Some(message.clone());
+                        warnings.push(message);
+                    }
+                    SessionEvent::Connected { handle } => {
+                        tab.status = TabStatus::Connected;
+                        tab.handle = Some(handle);
+                    }
+                    SessionEvent::Data(bytes) => {
+                        tab.term.process(&bytes);
+                    }
+                    SessionEvent::Closed { reason } => {
+                        tab.status = TabStatus::Closed(reason);
+                        tab.handle = None;
+                    }
+                    SessionEvent::Error(msg) => {
+                        tab.status = TabStatus::Failed(msg);
+                        tab.handle = None;
+                    }
+                }
+            }
+        }
+
+        if let Some(sess) = &mut self.sftp_session {
+            while let Ok(ev) = sess.ssh_ev_rx.try_recv() {
+                match ev {
+                    SessionEvent::HostKeyUnknown {
+                        host,
+                        port,
+                        fingerprint,
+                        reply,
+                    } => {
+                        if std::env::var_os("SUN_SHELL_AUTO_ACCEPT_HOSTKEY").is_some() {
+                            let _ = reply.send(true);
+                            continue;
+                        }
+                        prompts.push(HostKeyPrompt {
+                            tab_id: sess.id,
+                            host,
+                            port,
+                            fingerprint,
+                            reply: Some(reply),
+                            mismatch: false,
+                        });
+                    }
+                    SessionEvent::HostKeyMismatch {
+                        host,
+                        port,
+                        fingerprint,
+                    } => {
+                        prompts.push(HostKeyPrompt {
+                            tab_id: sess.id,
+                            host,
+                            port,
+                            fingerprint,
+                            reply: None,
+                            mismatch: true,
+                        });
+                    }
+                    SessionEvent::HostKeyPersistError { message } => {
+                        sess.host_key_warning = Some(message.clone());
+                        warnings.push(message);
+                    }
+                    SessionEvent::Connected { handle } => {
+                        sess.status = TabStatus::Connected;
+                        if let (Some(cmd_rx), Some(ev_tx)) = (sess.cmd_rx.take(), sess.ev_tx.take())
+                        {
+                            sess.panel.begin_init();
+                            let notify: Arc<dyn Fn() + Send + Sync> = Arc::new({
+                                let ctx = ctx.clone();
+                                move || ctx.request_repaint()
+                            });
+                            rt.spawn(sftp::run_sftp(handle, cmd_rx, ev_tx, notify));
+                        }
+                    }
+                    SessionEvent::Data(_) => {}
+                    SessionEvent::Closed { reason } => {
+                        sess.status = TabStatus::Closed(reason.clone());
+                        sess.panel.loading = false;
+                        sess.panel.operation_pending = false;
+                        sess.panel.progress = None;
+                        if sess.panel.error.is_none() {
+                            sess.panel.error = Some(reason);
+                        }
+                    }
+                    SessionEvent::Error(msg) => {
+                        sess.status = TabStatus::Failed(msg.clone());
+                        sess.panel.loading = false;
+                        sess.panel.operation_pending = false;
+                        sess.panel.progress = None;
+                        sess.panel.error = Some(format!("连接失败：{msg}"));
+                    }
+                }
+            }
+            while let Ok(resp) = sess.ev_rx.try_recv() {
+                if let Some(follow) = sess.panel.handle_response(resp) {
+                    let _ = dispatch_sftp_session(sess, follow);
+                }
+            }
+        }
+
+        for p in prompts {
+            self.host_key_queue.push_back(p);
+        }
+        for w in warnings {
+            self.toast(w, true);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 顶栏（应用 pill + 终端标签页）
+    // ------------------------------------------------------------------
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let mut goto_view: Option<View> = None;
+        let mut activate: Option<usize> = None;
+        let mut close: Option<usize> = None;
+        let mut new_clicked = false;
+        let mut top_action = TabAction::None;
+        let mut disconnect = false;
+        let mut toggle_dock = false;
+
+        // 空白区域可拖动窗口、双击切换最大化（macOS 全尺寸内容视图下的自绘顶栏）。
+        let bar_rect = ui.max_rect();
+        let drag_resp = ui.interact(
+            bar_rect,
+            ui.scope_id().with("topbar_drag"),
+            Sense::click_and_drag(),
+        );
+        if drag_resp.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag_resp.double_clicked() {
+            let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+
+        let view = self.view;
+        let active = self.active;
+        let active_tab = active.and_then(|i| self.tabs.get(i));
+        let active_profile = active_tab.map(|t| t.profile.clone());
+        let active_status = active_tab.map(|t| t.status.clone());
+        let tabs = &self.tabs;
+        let dock_open = self.terminal_settings_open;
+
+        ui.horizontal_centered(|ui| {
+            // macOS：给原生红绿灯留出空间（位置由 set_traffic_lights_position 决定）。
+            #[cfg(target_os = "macos")]
+            ui.add_space(MAC_TRAFFIC_LIGHTS_W);
+
+            // 应用级 pill：主机 / SFTP / 工作区
+            if pill_button(ui, icons::hosts, "主机", view == View::Hosts).clicked() {
+                goto_view = Some(View::Hosts);
+            }
+            if pill_button(ui, icons::folder, "SFTP", view == View::Sftp).clicked() {
+                goto_view = Some(View::Sftp);
+            }
+            if pill_button(ui, icons::grid, "工作区", view == View::Workspace).clicked() {
+                goto_view = Some(View::Workspace);
+            }
+
+            // 分隔线
+            ui.add_space(4.0);
+            let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+            ui.painter()
+                .rect_filled(sep, 0.0, Color32::from_white_alpha(24));
+            ui.add_space(4.0);
+
+            // 终端标签页
+            for (i, tab) in tabs.iter().enumerate() {
+                let is_active = view == View::Terminal && active == Some(i);
+                match tab_pill(ui, tab, is_active) {
+                    TabClick::Activate => activate = Some(i),
+                    TabClick::Close => close = Some(i),
+                    TabClick::None => {}
+                }
+            }
+
+            // 新建按钮
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+            let t = theme::anim(ui, "top_new_btn", resp.hovered());
+            if t > 0.0 {
+                ui.painter()
+                    .rect_filled(rect, 6.0, Color32::from_white_alpha((t * 18.0) as u8));
+            }
+            icons::plus(
+                ui.painter(),
+                rect.shrink(8.0),
+                theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t),
+            );
+            if resp.on_hover_text("新建连接").clicked() {
+                new_clicked = true;
+            }
+
+            // 右侧：会话操作 + 外观面板折叠按钮
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if view == View::Terminal {
+                    // 最右上角：折叠 / 展开右侧外观面板
+                    if top_icon_button(
+                        ui,
+                        icons::panel_right,
+                        if dock_open {
+                            "收起右侧面板"
+                        } else {
+                            "展开终端外观面板"
+                        },
+                        dock_open,
+                    )
+                    .clicked()
+                    {
+                        toggle_dock = true;
+                    }
+
+                    if let (Some(profile), Some(status)) = (&active_profile, &active_status) {
+                        let can_disconnect =
+                            matches!(status, TabStatus::Connecting | TabStatus::Connected);
+                        ui.add_space(4.0);
+                        // 断开
+                        if can_disconnect {
+                            if top_icon_button(ui, icons::power, "断开连接", false).clicked() {
+                                disconnect = true;
+                            }
+                        } else {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            icons::power(
+                                ui.painter(),
+                                rect.shrink(6.0),
+                                Palette::TEXT_FAINT.gamma_multiply(0.45),
+                            );
+                            resp.on_hover_text("连接已断开");
+                        }
+                        // 重新连接
+                        if top_icon_button(ui, icons::refresh, "重新连接", false).clicked() {
+                            top_action = TabAction::Reconnect;
+                        }
+                        // 编辑主机
+                        if top_icon_button(ui, icons::pencil, "编辑主机", false).clicked() {
+                            top_action = TabAction::EditProfile;
+                        }
+
+                        ui.add_space(6.0);
+                        let (dot, text) = match status {
+                            TabStatus::Connecting => (Palette::AMBER, "连接中…"),
+                            TabStatus::Connected => (Palette::GREEN, "已连接"),
+                            TabStatus::Closed(_) => (Palette::TEXT_FAINT, "已结束"),
+                            TabStatus::Failed(_) => (Palette::RED, "连接失败"),
+                        };
+                        ui.label(RichText::new(text).size(11.0).color(Palette::TEXT_FAINT));
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 2.8, dot);
+                        ui.label(
+                            RichText::new(profile.display_target())
+                                .size(11.5)
+                                .color(Palette::TEXT_DIM),
+                        );
+                    }
+                }
+            });
+        });
+
+        if let Some(v) = goto_view {
+            self.view = v;
+        }
+        if toggle_dock {
+            self.terminal_settings_open = !self.terminal_settings_open;
+        }
+        if disconnect {
+            if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
+                let _ = self.tabs[i].cmd_tx.send(SessionCommand::Disconnect);
+            }
+        }
+        if let Some(i) = activate {
+            self.active = Some(i);
+            self.view = View::Terminal;
+        }
+        if let Some(i) = close {
+            self.close_tab(i);
+        }
+        if new_clicked {
+            self.open_editor(ProfileEditor::new());
+        }
+        match top_action {
+            TabAction::Reconnect => {
+                if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
+                    let profile = self.tabs[i].profile.clone();
+                    self.close_tab(i);
+                    self.connect_profile(profile);
+                }
+            }
+            TabAction::EditProfile => {
+                if let Some(profile) = active_profile {
+                    self.open_editor(ProfileEditor::from_profile(&profile));
+                }
+            }
+            TabAction::None => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 左侧导航栏
+    // ------------------------------------------------------------------
+
+    fn nav_sidebar(&mut self, ui: &mut Ui) {
+        // 与主机页头部搜索框（inner_margin top 12）齐平：面板 top 10 + 2 = 12，
+        // 导航项高 36px（与搜索框同高），不做垂直收缩。
+        ui.add_space(2.0);
+        for (view, label, icon) in NAV_ITEMS {
+            let active = self.view == view;
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+            let t = theme::anim(ui, ("nav", label), resp.hovered());
+            let painter = ui.painter_at(rect);
+            let bg = if active {
+                Palette::BG_SEARCH
+            } else {
+                Color32::from_white_alpha((t * 14.0) as u8)
+            };
+            if bg.a() > 0 {
+                painter.rect_filled(rect, 8.0, bg);
+            }
+            let k = if active { 1.0 } else { t };
+            let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, k);
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(rect.min.x + 17.0, rect.center().y),
+                Vec2::splat(16.0),
+            );
+            icon(&painter, icon_rect, color);
+            painter.text(
+                Pos2::new(rect.min.x + 34.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                theme::font_medium(13.0),
+                color,
+            );
+            if resp.on_hover_text(label).clicked() {
+                self.view = view;
+                match view {
+                    View::KnownHosts => self.known_hosts_cache = None,
+                    View::Keychain => self.keychain_cache = None,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 中央区域分发
+    // ------------------------------------------------------------------
+
+    fn central(&mut self, ui: &mut Ui) {
+        match self.view {
+            View::Terminal => self.terminal_page(ui),
+            View::Hosts => self.hosts_page(ui),
+            View::Sftp => self.sftp_page(ui),
+            View::Keychain => self.keychain_page(ui),
+            View::KnownHosts => self.known_hosts_page(ui),
+            View::PortForwarding => placeholder_page(
+                ui,
+                "端口转发",
+                "本地 / 远程 / 动态端口转发与隧道管理",
+                icons::port_forward,
+            ),
+            View::Snippets => placeholder_page(
+                ui,
+                "代码片段",
+                "保存常用命令，一键发送到终端",
+                icons::snippets,
+            ),
+            View::Logs => placeholder_page(ui, "日志", "连接与传输事件记录", icons::logs),
+            View::Workspace => placeholder_page(
+                ui,
+                "工作区",
+                "把一组主机组织成可一键启动的布局",
+                icons::grid,
+            ),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 主机视图（工具栏 + 分组网格 + 主机网格）
+    // ------------------------------------------------------------------
+
+    fn hosts_page(&mut self, ui: &mut Ui) {
+        let mut new_clicked = false;
+        let mut quick_connect: Option<String> = None;
+
+        // ---------- 头部色带：搜索框 + 工具栏（与侧栏同色） ----------
+        Frame::new()
+            .fill(Palette::BG_SIDEBAR)
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                // 搜索 / 快速连接（36px 高、左右内边距 10、占位符 13px #8E91A5）
+                let search_w = ui.available_width();
+                let can_connect = !self.sidebar_search.trim().is_empty();
+                let btn_w = 68.0;
+                Frame::new()
+                    .fill(Palette::BG_SEARCH)
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::symmetric(10, 0))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(search_w - 20.0, 36.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                // 搜索框占位符比抽屉输入框更亮（浅色底上 #8E91A5）
+                                ui.visuals_mut().weak_text_color = Some(Palette::PLACEHOLDER_LIGHT);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.sidebar_search)
+                                        .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
+                                        .hint_text(
+                                            RichText::new("查找主机或输入 ssh user@hostname...")
+                                                .font(FontId::proportional(13.0)),
+                                        )
+                                        .font(FontId::proportional(13.0))
+                                        .text_color(Palette::TEXT)
+                                        .desired_width(search_w - 20.0 - btn_w - 8.0),
+                                );
+                                let kind = if can_connect {
+                                    ActionKind::Primary
+                                } else {
+                                    ActionKind::Disabled
+                                };
+                                let btn = action_button_radius(ui, "连接", btn_w, 24.0, kind, 6.0);
+                                if btn.clicked() && can_connect {
+                                    quick_connect = Some(self.sidebar_search.trim().to_string());
+                                }
+                            },
+                        );
+                    });
+                ui.add_space(10.0);
+
+                // 工具栏
+                ui.horizontal(|ui| {
+                    if new_host_button(ui).clicked() {
+                        new_clicked = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 黄色「＋」新建按钮
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                        let t = theme::anim(ui, "new_host_yellow", resp.hovered());
+                        let fill = theme::lerp_color(
+                            Palette::YELLOW,
+                            Color32::from_rgb(0xFF, 0xDC, 0x4D),
+                            t,
+                        );
+                        ui.painter().rect_filled(rect, 8.0, fill);
+                        icons::plus(
+                            ui.painter(),
+                            rect.shrink(8.0),
+                            Color32::from_rgb(0x1E, 0x1A, 0x05),
+                        );
+                        if resp.on_hover_text("新建主机").clicked() {
+                            new_clicked = true;
+                        }
+                        ui.add_space(6.0);
+                        // 分组数按顶层分组统计（嵌套子分组不重复计数）。
+                        let groups = self
+                            .store
+                            .all_groups()
+                            .iter()
+                            .filter(|g| !g.contains('/'))
+                            .count();
+                        ui.label(
+                            RichText::new(format!(
+                                "{} 台主机 · {} 个分组",
+                                self.store.profiles().len(),
+                                groups
+                            ))
+                            .size(11.5)
+                            .color(Palette::TEXT_SUB),
+                        );
+                    });
+                });
+            });
+
+        // ---------- 数据准备 ----------
+        let filter = self.sidebar_search.trim().to_lowercase();
+        let mut matched: Vec<Profile> = Vec::new();
+        for p in self.store.profiles() {
+            if !filter.is_empty() {
+                let hay = format!(
+                    "{} {} {}",
+                    p.name.to_lowercase(),
+                    p.host.to_lowercase(),
+                    p.username.to_lowercase()
+                );
+                if !hay.contains(&filter) {
+                    continue;
+                }
+            }
+            matched.push(p.clone());
+        }
+        // 分组路径树：把 `生产/Web` 拆出所有祖先路径（`生产`、`生产/Web`），用于嵌套展示。
+        let mut group_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for p in &matched {
+            let Some(raw) = p.group.as_deref() else {
+                continue;
+            };
+            let norm = normalize_group(raw);
+            if norm.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = norm.split('/').collect();
+            let mut acc = String::new();
+            for part in parts {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                group_paths.insert(acc.clone());
+            }
+        }
+        // 某个分组（含其所有子分组）下的主机数。
+        let count_in = |path: &str| -> usize {
+            matched
+                .iter()
+                .filter(|p| {
+                    p.group
+                        .as_deref()
+                        .map(|g| group_within(g, path))
+                        .unwrap_or(false)
+                })
+                .count()
+        };
+        // 某个分组的直接子分组数。
+        let sub_count = |path: &str| -> usize {
+            group_paths
+                .iter()
+                .filter(|g| group_parent(g).as_deref() == Some(path))
+                .count()
+        };
+        let group_filter = self.host_group_filter.clone();
+        let visible: Vec<Profile> = match &group_filter {
+            // 嵌套分组：筛选包含其所有子分组下的主机。
+            Some(g) => matched
+                .iter()
+                .filter(|p| {
+                    p.group
+                        .as_deref()
+                        .map(|hg| group_within(hg, g))
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect(),
+            None => matched.clone(),
+        };
+        // 当前展示的分组卡片：未筛选时为顶层分组；筛选某个分组时为它的直接子分组。
+        let shown_groups: Vec<(String, usize, usize)> = match &group_filter {
+            None => group_paths
+                .iter()
+                .filter(|g| group_depth(g) == 1)
+                .map(|g| (g.clone(), count_in(g), sub_count(g)))
+                .collect(),
+            Some(g) => group_paths
+                .iter()
+                .filter(|p| group_parent(p).as_deref() == Some(g.as_str()))
+                .map(|p| (p.clone(), count_in(p), sub_count(p)))
+                .collect(),
+        };
+        let has_profiles = !self.store.profiles().is_empty();
+
+        let mut connect: Option<Profile> = None;
+        let mut edit: Option<Profile> = None;
+        let mut delete: Option<String> = None;
+        let mut new_group_filter: Option<Option<String>> = None;
+
+        // ---------- 内容区 ----------
+        Frame::new()
+            .inner_margin(Margin::symmetric(16, 0))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("hosts_grid")
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        if !has_profiles {
+                            ui.add_space(72.0);
+                            ui.vertical_centered(|ui| {
+                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+                                icons::sun(
+                                    ui.painter(),
+                                    rect.center(),
+                                    17.0,
+                                    Palette::AMBER,
+                                    Palette::AMBER.gamma_multiply(0.85),
+                                );
+                                ui.add_space(12.0);
+                                ui.label(theme::semibold("还没有保存的主机", 16.0, Palette::TEXT));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "点击「新建主机」添加第一台服务器，或在搜索框输入 ssh user@hostname 快速连接",
+                                    )
+                                    .size(12.5)
+                                    .color(Palette::TEXT_SUB),
+                                );
+                                ui.add_space(16.0);
+                                if action_button(ui, "新建连接", 112.0, 34.0, ActionKind::Primary).clicked() {
+                                    new_clicked = true;
+                                }
+                            });
+                            return;
+                        }
+
+                        let gap = 12.0;
+                        let avail = ui.available_width();
+                        let cols = (((avail + gap) / (340.0 + gap)).floor() as usize).clamp(1, 4);
+                        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor().max(220.0);
+
+                        // 分组卡片（未筛选：顶层分组；已筛选：当前分组的直接子分组，可继续下钻）
+                        if !shown_groups.is_empty() {
+                            ui.horizontal(|ui| {
+                                let title = if group_filter.is_some() { "子分组" } else { "分组" };
+                                ui.label(theme::semibold(title, 13.0, Palette::TEXT));
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(format!("{}", shown_groups.len()))
+                                        .size(11.5)
+                                        .color(Palette::TEXT_FAINT),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            for chunk in shown_groups.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for (path, count, subs) in chunk {
+                                        let selected = group_filter.as_deref() == Some(path.as_str());
+                                        let label = group_leaf(path);
+                                        if group_card(
+                                            ui,
+                                            label,
+                                            path,
+                                            *count,
+                                            *subs,
+                                            selected,
+                                            Vec2::new(card_w, 60.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            new_group_filter =
+                                                Some(if selected { None } else { Some(path.clone()) });
+                                        }
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
+                            ui.add_space(8.0);
+                        }
+
+                        // 主机卡片
+                        ui.horizontal(|ui| {
+                            ui.label(theme::semibold("主机", 13.0, Palette::TEXT));
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("{}", visible.len()))
+                                    .size(11.5)
+                                    .color(Palette::TEXT_FAINT),
+                            );
+                            if let Some(g) = &group_filter {
+                                ui.add_space(6.0);
+                                let label = format!("分组: {}", g.replace('/', " › "));
+                                let w = text_width_est(&label, 11.0) + 30.0;
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                                let painter = ui.painter();
+                                painter.rect_filled(rect, 6.0, Palette::ACCENT_SOFT);
+                                painter.text(
+                                    Pos2::new(rect.min.x + 8.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    theme::font_medium(11.0),
+                                    Palette::ACCENT_HOVER,
+                                );
+                                icons::close(
+                                    painter,
+                                    Rect::from_center_size(
+                                        Pos2::new(rect.max.x - 10.0, rect.center().y),
+                                        Vec2::splat(9.0),
+                                    ),
+                                    Palette::ACCENT_HOVER,
+                                );
+                                if resp.on_hover_text("清除筛选").clicked() {
+                                    new_group_filter = Some(None);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        if visible.is_empty() {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("没有匹配的主机").size(12.5).color(Palette::TEXT_FAINT));
+                            });
+                            return;
+                        }
+                        for chunk in visible.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for profile in chunk {
+                                    match host_grid_card(ui, profile, Vec2::new(card_w, 60.0)) {
+                                        CardAction::Connect => connect = Some(profile.clone()),
+                                        CardAction::Edit => edit = Some(profile.clone()),
+                                        CardAction::Delete => delete = Some(profile.id.clone()),
+                                        CardAction::None => {}
+                                    }
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+                        ui.add_space(10.0);
+                    });
+            });
+
+        if new_clicked {
+            self.open_editor(ProfileEditor::new());
+        }
+        if let Some(q) = quick_connect {
+            self.handle_quick_connect(&q);
+        }
+        if let Some(g) = new_group_filter {
+            self.host_group_filter = g;
+        }
+        if let Some(p) = connect {
+            self.connect_profile(p);
+        }
+        if let Some(p) = edit {
+            self.open_editor(ProfileEditor::from_profile(&p));
+        }
+        if let Some(id) = delete {
+            self.store.remove(&id);
+            if let Err(e) = self.store.save() {
+                self.toast(format!("保存配置失败：{e}"), true);
+            } else {
+                self.toast("主机已删除", false);
+            }
+        }
+    }
+
+    /// 快速连接：匹配已保存主机则直接连接；否则解析 `[user@]host[:port]` 并打开新建面板预填。
+    fn handle_quick_connect(&mut self, input: &str) {
+        let q = input.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let host_only = q.rsplit('@').next().unwrap_or(&q).to_string();
+        if let Some(p) = self
+            .store
+            .profiles()
+            .iter()
+            .find(|p| {
+                p.name.eq_ignore_ascii_case(&q)
+                    || p.display_target().eq_ignore_ascii_case(&q)
+                    || p.host.eq_ignore_ascii_case(&q)
+                    || p.host.eq_ignore_ascii_case(&host_only)
+            })
+            .cloned()
+        {
+            self.sidebar_search.clear();
+            self.connect_profile(p);
+            return;
+        }
+        // 解析 [user@]host[:port]
+        let (user, hostport) = match q.rsplit_once('@') {
+            Some((u, h)) if !u.is_empty() => (u.to_string(), h.to_string()),
+            _ => ("root".to_string(), q.clone()),
+        };
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(port) if port > 0 => (h.to_string(), port),
+                _ => (hostport.clone(), 22),
+            },
+            None => (hostport.clone(), 22),
+        };
+        if host.trim().is_empty() {
+            self.toast("请输入主机地址或 user@hostname", true);
+            return;
+        }
+        let mut profile = Profile::new(host.clone(), host, user);
+        profile.port = port;
+        let mut editor = ProfileEditor::from_profile(&profile).with_groups(self.store.all_groups());
+        editor.is_new = true;
+        self.editor = Some(editor);
+        self.sidebar_search.clear();
+    }
+
+    // ------------------------------------------------------------------
+    // 终端视图（全宽终端 + 外观抽屉 + SFTP 面板）
+    // ------------------------------------------------------------------
+
+    fn terminal_page(&mut self, ui: &mut Ui) {
+        let Some(active) = self.active.filter(|i| *i < self.tabs.len()) else {
+            self.view = View::Hosts;
+            return;
+        };
+
+        // 右侧：外观设置抽屉（由顶栏最右上角的面板按钮折叠/展开）
+        if self.terminal_settings_open {
+            egui::Panel::right("term_settings")
+                .resizable(false)
+                .exact_size(240.0)
+                .show_separator_line(true)
+                .frame(
+                    Frame::new()
+                        .fill(Palette::BG_PANEL)
+                        .inner_margin(Margin::symmetric(12, 12)),
+                )
+                .show(ui, |ui| self.terminal_settings_ui(ui));
+        }
+
+        // 终端占满剩余区域
+        {
+            let theme_idx = self.terminal_theme.min(TERM_THEMES.len() - 1);
+            let theme = &TERM_THEMES[theme_idx];
+            let font_size = &mut self.terminal_font_size;
+            let tab = &mut self.tabs[active];
+            let connected = tab.status == TabStatus::Connected;
+            ui.push_id(tab.id, |ui| {
+                Frame::new().fill(theme.bg).show(ui, |ui| {
+                    tab.view
+                        .show(ui, &mut tab.term, &tab.cmd_tx, connected, font_size, theme);
+                });
+            });
+        }
+    }
+
+    /// 终端外观抽屉：字号 + 主题列表（带缩略预览）。
+    fn terminal_settings_ui(&mut self, ui: &mut Ui) {
+        // 标题
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            icons::palette(ui.painter(), rect, Palette::TEXT_DIM);
+            ui.add_space(2.0);
+            ui.label(theme::semibold("终端外观", 13.5, Palette::TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                let t = theme::anim(ui, "dock_close", resp.hovered());
+                if t > 0.0 {
+                    ui.painter().rect_filled(
+                        rect,
+                        6.0,
+                        Color32::from_white_alpha((t * 18.0) as u8),
+                    );
+                }
+                icons::close(
+                    ui.painter(),
+                    rect.shrink(6.0),
+                    theme::lerp_color(Palette::TEXT_FAINT, Palette::TEXT, t),
+                );
+                if resp.on_hover_text("关闭").clicked() {
+                    self.terminal_settings_open = false;
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        // 字号（− 14 + 步进器）
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("字号").size(12.5).color(Palette::TEXT_SUB));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let w = 96.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 7.0, Color32::from_rgb(0x23, 0x27, 0x3A));
+                let seg = w / 3.0;
+                let minus_rect = Rect::from_min_size(rect.min, Vec2::new(seg, rect.height()));
+                let plus_rect = Rect::from_min_size(
+                    Pos2::new(rect.max.x - seg, rect.min.y),
+                    Vec2::new(seg, rect.height()),
+                );
+                let minus = ui.interact(minus_rect, ui.scope_id().with("fs_minus"), Sense::click());
+                let plus = ui.interact(plus_rect, ui.scope_id().with("fs_plus"), Sense::click());
+                if minus.hovered() {
+                    ui.painter().rect_filled(
+                        minus_rect.shrink(2.0),
+                        5.0,
+                        Color32::from_white_alpha(14),
+                    );
+                }
+                if plus.hovered() {
+                    ui.painter().rect_filled(
+                        plus_rect.shrink(2.0),
+                        5.0,
+                        Color32::from_white_alpha(14),
+                    );
+                }
+                let painter = ui.painter();
+                let c = minus_rect.center();
+                painter.line_segment(
+                    [Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)],
+                    Stroke::new(1.6, Palette::TEXT_DIM),
+                );
+                let c = plus_rect.center();
+                painter.line_segment(
+                    [Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)],
+                    Stroke::new(1.6, Palette::TEXT_DIM),
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x, c.y - 4.5), Pos2::new(c.x, c.y + 4.5)],
+                    Stroke::new(1.6, Palette::TEXT_DIM),
+                );
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{:.0}", self.terminal_font_size),
+                    theme::font_medium(12.5),
+                    Palette::TEXT,
+                );
+                if minus.clicked() {
+                    self.terminal_font_size = (self.terminal_font_size - 1.0).max(9.0);
+                }
+                if plus.clicked() {
+                    self.terminal_font_size = (self.terminal_font_size + 1.0).min(28.0);
+                }
+            });
+        });
+        ui.add_space(12.0);
+        let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter()
+            .rect_filled(sep, 0.0, Color32::from_rgb(0x25, 0x29, 0x3C));
+        ui.add_space(10.0);
+        ui.label(RichText::new("主题").size(12.5).color(Palette::TEXT_SUB));
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("theme_list")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                for (i, t) in TERM_THEMES.iter().enumerate() {
+                    let selected = self.terminal_theme == i;
+                    let (rect, resp) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
+                    let hover = theme::anim(ui, ("theme_row", i), resp.hovered());
+                    let painter = ui.painter_at(rect);
+                    if selected {
+                        painter.rect_filled(rect, 8.0, Color32::from_rgb(0x23, 0x27, 0x3B));
+                    } else if hover > 0.0 {
+                        painter.rect_filled(
+                            rect,
+                            8.0,
+                            Color32::from_white_alpha((hover * 10.0) as u8),
+                        );
+                    }
+                    // 缩略预览：主题底色 + 几条模拟文本
+                    let thumb = Rect::from_min_size(
+                        Pos2::new(rect.min.x + 8.0, rect.center().y - 16.0),
+                        Vec2::new(52.0, 32.0),
+                    );
+                    painter.rect_filled(thumb, 4.0, t.bg);
+                    painter.rect_stroke(
+                        thumb,
+                        4.0,
+                        Stroke::new(1.0, Color32::from_white_alpha(24)),
+                        StrokeKind::Inside,
+                    );
+                    let line_colors = [t.ansi[2], t.ansi[4], t.ansi[3], t.fg];
+                    let line_widths = [30.0_f32, 20.0, 34.0, 14.0];
+                    for k in 0..4 {
+                        let y = thumb.min.y + 6.0 + k as f32 * 5.4;
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(thumb.min.x + 6.0, y),
+                                Vec2::new(line_widths[k], 2.6),
+                            ),
+                            1.3,
+                            line_colors[k],
+                        );
+                    }
+                    painter.text(
+                        Pos2::new(thumb.max.x + 10.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        t.name,
+                        theme::font_medium(12.5),
+                        if selected {
+                            Palette::GREEN
+                        } else {
+                            theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, hover)
+                        },
+                    );
+                    if resp.clicked() {
+                        self.terminal_theme = i;
+                    }
+                }
+            });
+    }
+
+    // ------------------------------------------------------------------
+    // SFTP 视图（双栏：本地 | 远端）
+    // ------------------------------------------------------------------
+
+    fn sftp_page(&mut self, ui: &mut Ui) {
+        if !self.sftp_local_loaded {
+            self.refresh_local();
+        }
+
+        let connected = self
+            .sftp_session
+            .as_ref()
+            .is_some_and(|s| s.status == TabStatus::Connected);
+        let selecting_host = self.sftp_session.is_none() || self.sftp_selecting_host;
+
+        // 远端快照（避免长时间借用 sftp_session）
+        let remote = self.sftp_session.as_ref().map(|s| RemoteSnapshot {
+            name: if s.profile.name.trim().is_empty() {
+                s.profile.host.clone()
+            } else {
+                s.profile.name.clone()
+            },
+            target: s.profile.display_target(),
+            session_status: s.status.clone(),
+            cwd: s.panel.cwd.clone(),
+            entries: s.panel.entries.clone(),
+            selected: s.panel.selected,
+            loading: s.panel.loading,
+            error: s.panel.error.clone(),
+            status: s.panel.status.clone(),
+            progress: s
+                .panel
+                .progress
+                .as_ref()
+                .map(|p| (p.label.clone(), p.done, p.total)),
+        });
+        // 本地快照
+        let local_dir = self.sftp_local_dir.clone();
+        let local_entries = self.sftp_local_entries.clone();
+        let local_selected = self.sftp_local_selected;
+
+        let mut local_select: Option<usize> = None;
+        let mut local_enter: Option<String> = None;
+        let mut local_goto: Option<std::path::PathBuf> = None;
+        let mut local_up = false;
+        let mut local_refresh = false;
+        let mut remote_cmds: Vec<SftpCommand> = Vec::new();
+        let mut remote_select: Option<usize> = None;
+        let mut remote_goto: Option<String> = None;
+        let mut toggle_new_folder = false;
+        let mut confirm_delete: Option<String> = None;
+        let mut upload_local: Option<(std::path::PathBuf, String)> = None;
+        let mut local_sort_click: Option<SortKey> = None;
+        let mut remote_sort_click: Option<SortKey> = None;
+        let mut sftp_connect_profile: Option<Profile> = None;
+        let mut sftp_disconnect_clicked = false;
+        let mut sftp_switch_host: Option<bool> = None;
+        let mut sftp_open_new_host = false;
+
+        let total_w = ui.available_width();
+        let total_h = ui.available_height();
+        let pane_w = ((total_w - 1.0) / 2.0).floor();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            // ---------- 本地窗格 ----------
+            ui.allocate_ui_with_layout(
+                Vec2::new(pane_w, total_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_size(Vec2::new(pane_w, total_h));
+                    ui.set_max_width(pane_w);
+                    // 头部色带：工具栏 + 面包屑 + 表头
+                    Frame::new()
+                        .fill(Palette::BG_SIDEBAR)
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(pane_w - 28.0);
+                            ui.horizontal(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                icons::monitor(ui.painter(), r, Palette::TEXT_SUB);
+                                ui.add_space(2.0);
+                                ui.label(theme::semibold("本地", 13.0, Palette::TEXT));
+                                let can_upload = connected
+                                    && !selecting_host
+                                    && local_selected
+                                        .and_then(|i| local_entries.get(i))
+                                        .map(|e| !e.is_dir)
+                                        .unwrap_or(false);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if pane_icon_button(ui, icons::refresh, "刷新").clicked() {
+                                        local_refresh = true;
+                                    }
+                                    if pane_icon_button(ui, icons::arrow_up, "上一级").clicked()
+                                    {
+                                        local_up = true;
+                                    }
+                                    if small_button(ui, "上传", can_upload).clicked() {
+                                        if let (Some(sel), Some(r)) = (local_selected, &remote) {
+                                            if let Some(e) = local_entries.get(sel) {
+                                                if !e.is_dir {
+                                                    upload_local = Some((
+                                                        local_dir.join(&e.name),
+                                                        r.cwd.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            if let Some(target) =
+                                breadcrumb(ui, &local_dir.to_string_lossy(), icons::folder)
+                            {
+                                local_goto = Some(std::path::PathBuf::from(target));
+                            }
+                        });
+
+                    // 表头（内容区底色 + 列分隔线 + 排序，点击切换排序）
+                    if let Some(key) = table_header(ui, "local", self.sftp_local_sort) {
+                        local_sort_click = Some(key);
+                    }
+
+                    // 本地文件列表
+                    let list_h = (ui.available_height() - 4.0).max(60.0);
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(14, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(pane_w - 28.0, list_h - 8.0));
+                            ui.set_max_height(list_h - 8.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("sftp_local_list")
+                                .auto_shrink([false; 2])
+                                .show(ui, |ui| {
+                                    // 按当前排序列排序（目录始终在前），索引仍对应原始列表
+                                    let mut order: Vec<usize> = (0..local_entries.len()).collect();
+                                    order.sort_by(|&a, &b| {
+                                        compare_rows(
+                                            &local_row_key(&local_entries[a]),
+                                            &local_row_key(&local_entries[b]),
+                                            self.sftp_local_sort,
+                                        )
+                                    });
+                                    for i in order {
+                                        let e = &local_entries[i];
+                                        let size_text = if e.is_dir {
+                                            "--".to_string()
+                                        } else {
+                                            crate::sftp_panel::format_size(e.size)
+                                        };
+                                        let time_text =
+                                            e.modified.map(format_system_time).unwrap_or_default();
+                                        let kind_text =
+                                            if e.is_dir { "文件夹" } else { "文件" };
+                                        let resp = file_table_row(
+                                            ui,
+                                            &e.name,
+                                            e.is_dir,
+                                            &size_text,
+                                            &time_text,
+                                            kind_text,
+                                            local_selected == Some(i),
+                                        );
+                                        if resp.clicked() {
+                                            local_select = Some(i);
+                                        }
+                                        if resp.double_clicked() {
+                                            local_select = Some(i);
+                                            if e.is_dir {
+                                                local_enter = Some(e.name.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                },
+            );
+
+            // 分隔线
+            let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, total_h), Sense::hover());
+            ui.painter()
+                .rect_filled(sep, 0.0, Color32::from_rgb(0x12, 0x14, 0x24));
+
+            // ---------- 远端窗格 ----------
+            ui.allocate_ui_with_layout(
+                Vec2::new(pane_w, total_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_size(Vec2::new(pane_w, total_h));
+                    ui.set_max_width(pane_w);
+                    if selecting_host {
+                        // 选择主机视图（右侧独立选择器，默认不自动连接 SFTP）
+                        Frame::new()
+                            .fill(Palette::BG_SIDEBAR)
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(pane_w - 28.0);
+                                ui.horizontal(|ui| {
+                                    if remote.is_some()
+                                        && pane_icon_button(ui, icons::arrow_left, "返回远端目录")
+                                            .clicked()
+                                    {
+                                        sftp_switch_host = Some(false);
+                                    }
+                                    ui.label(theme::semibold("选择主机", 13.5, Palette::TEXT));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if remote.is_some()
+                                            && small_button(ui, "断开", true).clicked()
+                                        {
+                                            sftp_disconnect_clicked = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(8.0);
+                                Frame::new()
+                                    .fill(Palette::BG_INPUT)
+                                    .stroke(Stroke::new(1.0, Palette::BORDER_INPUT))
+                                    .corner_radius(8.0)
+                                    .inner_margin(Margin::symmetric(10, 0))
+                                    .show(ui, |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new((pane_w - 50.0).max(80.0), 32.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                let (sr, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(14.0),
+                                                    Sense::hover(),
+                                                );
+                                                icons::search(ui.painter(), sr, Palette::TEXT_SUB);
+                                                ui.visuals_mut().weak_text_color =
+                                                    Some(Palette::PLACEHOLDER_LIGHT);
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.sftp_host_search,
+                                                    )
+                                                    .frame(
+                                                        Frame::new()
+                                                            .inner_margin(Margin::symmetric(0, 2)),
+                                                    )
+                                                    .hint_text(
+                                                        RichText::new("搜索主机")
+                                                            .font(FontId::proportional(13.0)),
+                                                    )
+                                                    .font(FontId::proportional(13.0))
+                                                    .text_color(Palette::TEXT)
+                                                    .desired_width(f32::INFINITY),
+                                                );
+                                            },
+                                        );
+                                    });
+                            });
+
+                        let q = self.sftp_host_search.trim().to_lowercase();
+                        let matched: Vec<Profile> = self
+                            .store
+                            .profiles()
+                            .iter()
+                            .filter(|p| {
+                                q.is_empty()
+                                    || p.name.to_lowercase().contains(&q)
+                                    || p.host.to_lowercase().contains(&q)
+                                    || p.username.to_lowercase().contains(&q)
+                            })
+                            .cloned()
+                            .collect();
+
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.set_width(pane_w - 32.0);
+                                ui.label(RichText::new("主机").size(12.5).color(Palette::TEXT_SUB));
+                                ui.add_space(10.0);
+                                if matched.is_empty() {
+                                    ui.add_space(36.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new(if self.store.profiles().is_empty() {
+                                                "还没有保存的主机配置"
+                                            } else {
+                                                "没有匹配的主机"
+                                            })
+                                            .size(13.0)
+                                            .color(Palette::TEXT_SUB),
+                                        );
+                                        if self.store.profiles().is_empty() {
+                                            ui.add_space(12.0);
+                                            if action_button(
+                                                ui,
+                                                "新建主机",
+                                                96.0,
+                                                32.0,
+                                                ActionKind::Primary,
+                                            )
+                                            .clicked()
+                                            {
+                                                sftp_open_new_host = true;
+                                            }
+                                        }
+                                    });
+                                    return;
+                                }
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sftp_host_picker")
+                                    .auto_shrink([false; 2])
+                                    .show(ui, |ui| {
+                                        for p in matched {
+                                            let is_current = remote
+                                                .as_ref()
+                                                .is_some_and(|r| r.target == p.display_target());
+                                            if sftp_host_row(ui, &p, is_current).clicked() {
+                                                sftp_connect_profile = Some(p);
+                                            }
+                                            ui.add_space(6.0);
+                                        }
+                                    });
+                            });
+                        return;
+                    }
+                    let Some(r) = &remote else { return };
+
+                    // 头部色带：工具栏 + 面包屑 + 表头
+                    Frame::new()
+                        .fill(Palette::BG_SIDEBAR)
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(pane_w - 28.0);
+                            ui.horizontal(|ui| {
+                                let host_btn = sftp_host_selector_pill(ui, &r.name, &r.target);
+                                if host_btn.clicked() {
+                                    sftp_switch_host = Some(true);
+                                }
+                                match &r.session_status {
+                                    TabStatus::Connecting => {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("连接中…")
+                                                .size(11.0)
+                                                .color(Palette::AMBER),
+                                        );
+                                    }
+                                    TabStatus::Failed(_) => {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("连接失败")
+                                                .size(11.0)
+                                                .color(Palette::RED),
+                                        );
+                                    }
+                                    TabStatus::Closed(_) => {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("已断开")
+                                                .size(11.0)
+                                                .color(Palette::TEXT_FAINT),
+                                        );
+                                    }
+                                    TabStatus::Connected => {}
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if pane_icon_button(ui, icons::power, "断开 SFTP").clicked() {
+                                        sftp_disconnect_clicked = true;
+                                    }
+                                    if pane_icon_button(ui, icons::refresh, "刷新").clicked()
+                                        && connected
+                                    {
+                                        remote_cmds.push(SftpCommand::List {
+                                            path: r.cwd.clone(),
+                                        });
+                                    }
+                                    if pane_icon_button(ui, icons::arrow_up, "上一级").clicked()
+                                        && connected
+                                    {
+                                        let parent = parent_remote(&r.cwd);
+                                        if parent != r.cwd {
+                                            remote_cmds.push(SftpCommand::List { path: parent });
+                                        }
+                                    }
+                                    if small_button(ui, "删除", connected && r.selected.is_some())
+                                        .clicked()
+                                    {
+                                        if let Some(sel) = r.selected {
+                                            if let Some(e) = r.entries.get(sel) {
+                                                confirm_delete = Some(join_remote(&r.cwd, &e.name));
+                                            }
+                                        }
+                                    }
+                                    if small_button(ui, "新建文件夹", connected).clicked() {
+                                        toggle_new_folder = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            if connected {
+                                if let Some(target) = breadcrumb(ui, &r.cwd, icons::folder) {
+                                    remote_goto = Some(target);
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(&r.target).size(11.5).color(Palette::TEXT_SUB),
+                                );
+                            }
+
+                            // 新建文件夹
+                            if self.sftp_new_folder {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    Frame::new()
+                                        .fill(Palette::BG_INPUT)
+                                        .stroke(Stroke::new(1.0, Palette::BORDER_INPUT))
+                                        .corner_radius(8.0)
+                                        .inner_margin(Margin::symmetric(10, 0))
+                                        .show(ui, |ui| {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(170.0, 32.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.sftp_new_folder_name,
+                                                        )
+                                                        .frame(
+                                                            Frame::new().inner_margin(
+                                                                Margin::symmetric(0, 2),
+                                                            ),
+                                                        )
+                                                        .hint_text(
+                                                            RichText::new("目录名")
+                                                                .font(FontId::proportional(13.0)),
+                                                        )
+                                                        .font(FontId::proportional(13.0))
+                                                        .text_color(Palette::TEXT)
+                                                        .desired_width(f32::INFINITY),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    if action_button(ui, "创建", 54.0, 28.0, ActionKind::Primary)
+                                        .clicked()
+                                    {
+                                        let name = self.sftp_new_folder_name.trim().to_string();
+                                        if !name.is_empty() {
+                                            remote_cmds.push(SftpCommand::Mkdir {
+                                                parent: r.cwd.clone(),
+                                                name,
+                                            });
+                                        }
+                                        self.sftp_new_folder = false;
+                                        self.sftp_new_folder_name.clear();
+                                    }
+                                    if small_button(ui, "取消", true).clicked() {
+                                        self.sftp_new_folder = false;
+                                    }
+                                });
+                            }
+                            // 删除确认
+                            if let Some(path) = self.sftp_confirm_delete.clone() {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("删除 {} ？", basename(&path)))
+                                            .size(12.0)
+                                            .color(Palette::RED),
+                                    );
+                                    if action_button(
+                                        ui,
+                                        "确认删除",
+                                        72.0,
+                                        28.0,
+                                        ActionKind::Primary,
+                                    )
+                                    .clicked()
+                                    {
+                                        let is_dir = r
+                                            .entries
+                                            .iter()
+                                            .find(|e| join_remote(&r.cwd, &e.name) == path)
+                                            .map(|e| e.is_dir)
+                                            .unwrap_or(false);
+                                        remote_cmds.push(SftpCommand::Delete {
+                                            path: path.clone(),
+                                            is_dir,
+                                        });
+                                        self.sftp_confirm_delete = None;
+                                    }
+                                    if small_button(ui, "取消", true).clicked() {
+                                        self.sftp_confirm_delete = None;
+                                    }
+                                });
+                            }
+                        });
+
+                    if r.session_status == TabStatus::Connecting {
+                        let h = ui.available_height();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(pane_w, h),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                ui.add_space((h * 0.28).max(60.0));
+                                ui.spinner();
+                                ui.add_space(12.0);
+                                ui.label(theme::medium(
+                                    format!("正在连接 {}…", r.target),
+                                    13.5,
+                                    Palette::TEXT_DIM,
+                                ));
+                            },
+                        );
+                        return;
+                    }
+                    if !connected {
+                        let h = ui.available_height();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(pane_w, h),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                ui.add_space((h * 0.28).max(60.0));
+                                ui.label(theme::semibold("SFTP 未连接", 15.0, Palette::TEXT));
+                                if let Some(err) = &r.error {
+                                    ui.add_space(6.0);
+                                    ui.label(RichText::new(err).size(12.0).color(Palette::RED));
+                                }
+                                ui.add_space(14.0);
+                                if action_button(ui, "选择主机", 96.0, 32.0, ActionKind::Muted)
+                                    .clicked()
+                                {
+                                    sftp_switch_host = Some(true);
+                                }
+                            },
+                        );
+                        return;
+                    }
+
+                    // 表头（点击切换排序）
+                    if let Some(key) = table_header(ui, "remote", self.sftp_remote_sort) {
+                        remote_sort_click = Some(key);
+                    }
+
+                    // 底部状态 / 进度
+                    let has_footer =
+                        r.progress.is_some() || r.error.is_some() || r.status.is_some();
+                    let footer_h = if has_footer { 38.0 } else { 0.0 };
+                    let list_h = (ui.available_height() - footer_h - 4.0).max(60.0);
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(14, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(pane_w - 28.0, list_h - 8.0));
+                            ui.set_max_height(list_h - 8.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("sftp_remote_list")
+                                .auto_shrink([false; 2])
+                                .show(ui, |ui| {
+                                    if r.loading && r.entries.is_empty() {
+                                        ui.add_space(18.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.spinner();
+                                        });
+                                    } else if r.entries.is_empty() {
+                                        ui.add_space(18.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new("空目录")
+                                                    .size(12.0)
+                                                    .color(Palette::TEXT_FAINT),
+                                            );
+                                        });
+                                    }
+                                    // 按当前排序列排序（目录始终在前），索引仍对应原始列表
+                                    let mut order: Vec<usize> = (0..r.entries.len()).collect();
+                                    order.sort_by(|&a, &b| {
+                                        compare_rows(
+                                            &remote_row_key(&r.entries[a]),
+                                            &remote_row_key(&r.entries[b]),
+                                            self.sftp_remote_sort,
+                                        )
+                                    });
+                                    for i in order {
+                                        let e = &r.entries[i];
+                                        let size_text = if e.is_dir {
+                                            "--".to_string()
+                                        } else {
+                                            crate::sftp_panel::format_size(e.size)
+                                        };
+                                        let time_text = e
+                                            .modified
+                                            .map(crate::sftp_panel::format_time)
+                                            .unwrap_or_default();
+                                        let kind_text =
+                                            if e.is_dir { "文件夹" } else { "文件" };
+                                        let resp = file_table_row(
+                                            ui,
+                                            &e.name,
+                                            e.is_dir,
+                                            &size_text,
+                                            &time_text,
+                                            kind_text,
+                                            r.selected == Some(i),
+                                        );
+                                        if resp.clicked() {
+                                            remote_select = Some(i);
+                                        }
+                                        if resp.double_clicked() {
+                                            remote_select = Some(i);
+                                            if e.is_dir {
+                                                remote_cmds.push(SftpCommand::List {
+                                                    path: join_remote(&r.cwd, &e.name),
+                                                });
+                                            } else {
+                                                remote_cmds.push(SftpCommand::Download {
+                                                    remote: join_remote(&r.cwd, &e.name),
+                                                    local: local_dir.join(&e.name),
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+
+                    // 进度条 / 状态文本
+                    if let Some((label, done, total)) = &r.progress {
+                        let frac = if *total > 0 {
+                            (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        Frame::new()
+                            .fill(Palette::BG_PANEL)
+                            .inner_margin(Margin::symmetric(14, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(pane_w - 28.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {} / {}",
+                                            label,
+                                            crate::sftp_panel::format_size(*done),
+                                            crate::sftp_panel::format_size((*total).max(*done))
+                                        ))
+                                        .size(11.0)
+                                        .color(Palette::TEXT_DIM),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 4.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    2.0,
+                                    Color32::from_rgb(0x2A, 0x2E, 0x44),
+                                );
+                                let w = (rect.width() * frac).max(2.0);
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(rect.min, Vec2::new(w, rect.height())),
+                                    2.0,
+                                    Palette::ACCENT,
+                                );
+                            });
+                    } else if let Some(err) = &r.error {
+                        Frame::new()
+                            .fill(Color32::from_rgb(0x3A, 0x1E, 0x26))
+                            .inner_margin(Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(pane_w - 28.0);
+                                ui.label(RichText::new(err).size(11.5).color(Palette::RED));
+                            });
+                    } else if let Some(status) = &r.status {
+                        Frame::new()
+                            .fill(Palette::BG_PANEL)
+                            .inner_margin(Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(pane_w - 28.0);
+                                ui.label(RichText::new(status).size(11.5).color(Palette::TEXT_DIM));
+                            });
+                    }
+                },
+            );
+        });
+
+        // ---------- 应用动作 ----------
+        if let Some(k) = local_sort_click {
+            self.sftp_local_sort.toggle(k);
+        }
+        if let Some(k) = remote_sort_click {
+            self.sftp_remote_sort.toggle(k);
+        }
+        if local_refresh {
+            self.refresh_local();
+        }
+        if local_up {
+            if let Some(parent) = self.sftp_local_dir.parent() {
+                self.sftp_local_dir = parent.to_path_buf();
+                self.refresh_local();
+            }
+        }
+        if let Some(path) = local_goto {
+            if path.is_dir() {
+                self.sftp_local_dir = path;
+                self.refresh_local();
+            }
+        }
+        if let Some(name) = local_enter {
+            let next = self.sftp_local_dir.join(name);
+            if next.is_dir() {
+                self.sftp_local_dir = next;
+                self.refresh_local();
+            }
+        }
+        if let Some(sel) = local_select {
+            self.sftp_local_selected = Some(sel);
+        }
+        if toggle_new_folder {
+            self.sftp_new_folder = !self.sftp_new_folder;
+            self.sftp_new_folder_name.clear();
+        }
+        if let Some(p) = confirm_delete {
+            self.sftp_confirm_delete = Some(p);
+        }
+        if let Some(selecting) = sftp_switch_host {
+            self.sftp_selecting_host = selecting;
+        }
+        if sftp_disconnect_clicked {
+            self.disconnect_sftp();
+        }
+        if sftp_open_new_host {
+            self.view = View::Hosts;
+            self.open_editor(ProfileEditor::new());
+        }
+        if let Some(profile) = sftp_connect_profile {
+            self.connect_sftp_profile(profile);
+        }
+        if let Some(target) = remote_goto {
+            remote_cmds.push(SftpCommand::List { path: target });
+        }
+        if let Some((local, remote_dir)) = upload_local {
+            remote_cmds.push(SftpCommand::Upload { local, remote_dir });
+        }
+        if let Some(sess) = &mut self.sftp_session {
+            if let Some(sel) = remote_select {
+                sess.panel.selected = Some(sel);
+            }
+            for cmd in remote_cmds {
+                if !cmd.is_listing() && sess.panel.is_busy() {
+                    continue;
+                }
+                let _ = dispatch_sftp_session(sess, cmd);
+            }
+        }
+    }
+
+    /// 重新读取本地目录列表。
+    fn refresh_local(&mut self) {
+        let dir = self.sftp_local_dir.clone();
+        self.sftp_local_entries = read_local_dir(&dir);
+        self.sftp_local_selected = None;
+        self.sftp_local_loaded = true;
+    }
+
+    // ------------------------------------------------------------------
+    // 已知主机 / 密钥 页面
+    // ------------------------------------------------------------------
+
+    fn known_hosts_page(&mut self, ui: &mut Ui) {
+        if self.known_hosts_cache.is_none() {
+            self.known_hosts_cache = Some(load_known_hosts_entries());
+        }
+        let entries = self.known_hosts_cache.clone().unwrap_or_default();
+        let path = known_hosts_file_path();
+        let mut refresh = false;
+
+        // 工具栏色带
+        Frame::new()
+            .fill(Palette::BG_SIDEBAR)
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if small_button(ui, "刷新", true).clicked() {
+                        refresh = true;
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("{} 条记录", entries.len()))
+                            .size(12.0)
+                            .color(Palette::TEXT_SUB),
+                    );
+                });
+            });
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(16, 0))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("known_hosts_list")
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        ui.label(theme::semibold("已知主机", 13.0, Palette::TEXT));
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "来自 {} · 主机密钥校验通过后自动写入",
+                                path.display()
+                            ))
+                            .size(11.5)
+                            .color(Palette::TEXT_SUB),
+                        );
+                        ui.add_space(10.0);
+                        if entries.is_empty() {
+                            ui.add_space(60.0);
+                            ui.vertical_centered(|ui| {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                                ui.painter().rect_filled(rect, 14.0, Palette::BG_CARD);
+                                icons::shield(ui.painter(), rect.shrink(17.0), Palette::TEXT_SUB);
+                                ui.add_space(14.0);
+                                ui.label(theme::semibold(
+                                    "还没有已知主机记录",
+                                    15.0,
+                                    Palette::TEXT,
+                                ));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("首次连接并确认指纹后，会记录在这里")
+                                        .size(12.0)
+                                        .color(Palette::TEXT_SUB),
+                                );
+                            });
+                            return;
+                        }
+                        let gap = 12.0;
+                        let avail = ui.available_width();
+                        let cols = (((avail + gap) / (340.0 + gap)).floor() as usize).clamp(1, 4);
+                        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
+                            .floor()
+                            .max(220.0);
+                        for chunk in entries.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (host, key_type, key) in chunk {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(card_w, 60.0),
+                                        Sense::click(),
+                                    );
+                                    let t =
+                                        theme::anim(ui, ("kh_card", host.as_str()), resp.hovered());
+                                    let painter = ui.painter_at(rect);
+                                    painter.rect_filled(
+                                        rect,
+                                        8.0,
+                                        theme::lerp_color(
+                                            Palette::BG_CARD,
+                                            Palette::BG_CARD_HOVER,
+                                            t,
+                                        ),
+                                    );
+                                    let tile = Rect::from_min_size(
+                                        Pos2::new(rect.min.x + 14.0, rect.center().y - 16.0),
+                                        Vec2::splat(32.0),
+                                    );
+                                    painter.rect_filled(
+                                        tile,
+                                        8.0,
+                                        Color32::from_rgb(0x3B, 0x55, 0x9E),
+                                    );
+                                    icons::shield(&painter, tile.shrink(8.0), Color32::WHITE);
+                                    let text_x = tile.max.x + 12.0;
+                                    let max_chars = (((rect.max.x - text_x - 12.0) / 13.0).floor()
+                                        as usize)
+                                        .max(5);
+                                    painter.text(
+                                        Pos2::new(text_x, rect.center().y - 9.0),
+                                        Align2::LEFT_CENTER,
+                                        elide(host, max_chars),
+                                        theme::font_semibold(13.0),
+                                        Palette::TEXT,
+                                    );
+                                    painter.text(
+                                        Pos2::new(text_x, rect.center().y + 9.0),
+                                        Align2::LEFT_CENTER,
+                                        elide(&format!("{key_type} · {key}"), max_chars + 6),
+                                        theme::font_medium(11.5),
+                                        Palette::TEXT_SUB,
+                                    );
+                                    let resp =
+                                        resp.on_hover_text(format!("{host}\n{key_type} {key}"));
+                                    let _ = resp;
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+                        ui.add_space(8.0);
+                    });
+            });
+        if refresh {
+            self.known_hosts_cache = None;
+        }
+    }
+
+    fn keychain_page(&mut self, ui: &mut Ui) {
+        if self.keychain_cache.is_none() {
+            self.keychain_cache = Some(load_ssh_keys());
+        }
+        let entries = self.keychain_cache.clone().unwrap_or_default();
+        let ssh_dir = dirs::home_dir()
+            .map(|h| h.join(".ssh").display().to_string())
+            .unwrap_or_else(|| "~/.ssh".into());
+        let mut refresh = false;
+
+        Frame::new()
+            .fill(Palette::BG_SIDEBAR)
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if small_button(ui, "刷新", true).clicked() {
+                        refresh = true;
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("{} 个文件", entries.len()))
+                            .size(12.0)
+                            .color(Palette::TEXT_SUB),
+                    );
+                });
+            });
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(16, 0))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("keychain_list")
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        ui.label(theme::semibold("密钥", 13.0, Palette::TEXT));
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{ssh_dir} 下的密钥文件 · 新建主机时可直接填写路径"
+                            ))
+                            .size(11.5)
+                            .color(Palette::TEXT_SUB),
+                        );
+                        ui.add_space(10.0);
+                        if entries.is_empty() {
+                            ui.add_space(60.0);
+                            ui.vertical_centered(|ui| {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                                ui.painter().rect_filled(rect, 14.0, Palette::BG_CARD);
+                                icons::key(ui.painter(), rect.shrink(16.0), Palette::TEXT_SUB);
+                                ui.add_space(14.0);
+                                ui.label(theme::semibold(
+                                    "~/.ssh 下还没有密钥文件",
+                                    15.0,
+                                    Palette::TEXT,
+                                ));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "可以用 ssh-keygen 生成，或在新建主机时选择私钥认证",
+                                    )
+                                    .size(12.0)
+                                    .color(Palette::TEXT_SUB),
+                                );
+                            });
+                            return;
+                        }
+                        let gap = 12.0;
+                        let avail = ui.available_width();
+                        let cols = (((avail + gap) / (340.0 + gap)).floor() as usize).clamp(1, 4);
+                        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
+                            .floor()
+                            .max(220.0);
+                        for chunk in entries.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (name, size) in chunk {
+                                    let is_pub = name.ends_with(".pub");
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(card_w, 60.0),
+                                        Sense::click(),
+                                    );
+                                    let t = theme::anim(
+                                        ui,
+                                        ("key_card", name.as_str()),
+                                        resp.hovered(),
+                                    );
+                                    let painter = ui.painter_at(rect);
+                                    painter.rect_filled(
+                                        rect,
+                                        8.0,
+                                        theme::lerp_color(
+                                            Palette::BG_CARD,
+                                            Palette::BG_CARD_HOVER,
+                                            t,
+                                        ),
+                                    );
+                                    let tile = Rect::from_min_size(
+                                        Pos2::new(rect.min.x + 14.0, rect.center().y - 16.0),
+                                        Vec2::splat(32.0),
+                                    );
+                                    painter.rect_filled(
+                                        tile,
+                                        8.0,
+                                        if is_pub {
+                                            Color32::from_rgb(0x3B, 0x41, 0x58)
+                                        } else {
+                                            Palette::ACCENT
+                                        },
+                                    );
+                                    icons::key(
+                                        &painter,
+                                        tile.shrink(8.0),
+                                        if is_pub {
+                                            Palette::TEXT_DIM
+                                        } else {
+                                            Color32::WHITE
+                                        },
+                                    );
+                                    let text_x = tile.max.x + 12.0;
+                                    let max_chars = (((rect.max.x - text_x - 12.0) / 13.0).floor()
+                                        as usize)
+                                        .max(5);
+                                    painter.text(
+                                        Pos2::new(text_x, rect.center().y - 9.0),
+                                        Align2::LEFT_CENTER,
+                                        elide(name, max_chars),
+                                        theme::font_semibold(13.0),
+                                        Palette::TEXT,
+                                    );
+                                    painter.text(
+                                        Pos2::new(text_x, rect.center().y + 9.0),
+                                        Align2::LEFT_CENTER,
+                                        format!(
+                                            "{} · {}",
+                                            if is_pub { "公钥" } else { "私钥" },
+                                            crate::sftp_panel::format_size(*size)
+                                        ),
+                                        theme::font_medium(11.5),
+                                        Palette::TEXT_SUB,
+                                    );
+                                    let _ = resp;
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+                        ui.add_space(8.0);
+                    });
+            });
+        if refresh {
+            self.keychain_cache = None;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 弹窗
+    // ------------------------------------------------------------------
+
+    fn modals(&mut self, ctx: &egui::Context) {
+        // 主机密钥确认
+        if self.host_key_prompt.is_none() {
+            self.host_key_prompt = self.host_key_queue.pop_front();
+        }
+        let decision = self
+            .host_key_prompt
+            .as_ref()
+            .and_then(|prompt| host_key_modal(ctx, prompt));
+        if let Some(accept) = decision {
+            self.resolve_host_key(accept);
+        }
+
+        // 密码输入（凭据仅存于内存）
+        if let Some(mut prompt) = self.password_prompt.take() {
+            match password_modal(ctx, &mut prompt) {
+                PasswordDecision::None => self.password_prompt = Some(prompt),
+                PasswordDecision::Cancel => {}
+                PasswordDecision::Submit(password) => {
+                    let mut profile = prompt.profile;
+                    profile.password = Some(password);
+                    self.store.upsert(profile.clone());
+                    // 无论是否保存凭据都同步配置文件。未勾选时会清理磁盘上可能残留的旧密文。
+                    if let Err(e) = self.store.save() {
+                        self.toast(format!("保存凭据失败：{e}"), true);
+                    }
+                    match prompt.target {
+                        PasswordPromptTarget::Terminal => {
+                            self.connect_profile(profile);
+                        }
+                        PasswordPromptTarget::Sftp => {
+                            self.connect_sftp_profile(profile);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 回答当前待确认的主机密钥（接受 / 拒绝）。
+    fn resolve_host_key(&mut self, accept: bool) {
+        // 控制命令可能在 `pump_events` 将提示放入队列后、`modals` 把它提升为
+        // 当前提示前到达。此时也要直接消费队首，否则调用方会收到成功响应，
+        // 但 SSH 任务仍然永远等不到 oneshot 回复。
+        if self.host_key_prompt.is_none() {
+            self.host_key_prompt = self.host_key_queue.pop_front();
+        }
+        let Some(mut prompt) = self.host_key_prompt.take() else {
+            return;
+        };
+        if let Some(reply) = prompt.reply.take() {
+            let _ = reply.send(accept);
+        }
+        if accept {
+            self.known_hosts_cache = None;
+        }
+        if !accept && !prompt.mismatch {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == prompt.tab_id) {
+                if tab.status == TabStatus::Connecting {
+                    tab.status = TabStatus::Failed("已拒绝主机密钥，连接已取消".into());
+                }
+            }
+            if let Some(sess) = &mut self.sftp_session {
+                if sess.id == prompt.tab_id && sess.status == TabStatus::Connecting {
+                    sess.status = TabStatus::Failed("已拒绝主机密钥，连接已取消".into());
+                    sess.panel.error = Some("已拒绝主机密钥，连接已取消".into());
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 本地控制接口（MCP / 自动化）
+    // ------------------------------------------------------------------
+
+    fn pending_host_key(&self) -> Option<&HostKeyPrompt> {
+        self.host_key_prompt
+            .as_ref()
+            .or_else(|| self.host_key_queue.front())
+    }
+
+    fn tab_index(&self, args: &Value) -> Result<usize, String> {
+        if let Some(id) = args.get("tab_id").and_then(|v| v.as_str()) {
+            self.tabs
+                .iter()
+                .position(|t| t.id.to_string() == id)
+                .ok_or_else(|| format!("找不到标签页 {id}"))
+        } else {
+            self.active
+                .filter(|i| *i < self.tabs.len())
+                .ok_or_else(|| "当前没有打开的标签页".to_string())
+        }
+    }
+
+    fn state_json(&self) -> Value {
+        let profiles: Vec<Value> = self
+            .store
+            .profiles()
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "host": p.host,
+                    "port": p.port,
+                    "username": p.username,
+                    "auth": match p.auth {
+                        AuthMethod::Password => "password",
+                        AuthMethod::PrivateKey { .. } => "private_key",
+                    },
+                    "group": p.group,
+                    "color": p.color,
+                    "save_secret": p.save_secret,
+                    "has_password": p.password.is_some(),
+                })
+            })
+            .collect();
+
+        let sftp_visible = self.view == View::Sftp;
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let (status, detail) = match &t.status {
+                    TabStatus::Connecting => ("connecting", None),
+                    TabStatus::Connected => ("connected", None),
+                    TabStatus::Closed(r) => ("closed", Some(r.clone())),
+                    TabStatus::Failed(e) => ("failed", Some(e.clone())),
+                };
+                json!({
+                    "id": t.id.to_string(),
+                    "profile_id": t.profile.id,
+                    "name": tab_title(t),
+                    "target": t.profile.display_target(),
+                    "status": status,
+                    "status_detail": detail,
+                    "host_key_warning": t.host_key_warning,
+                    "sftp_open": sftp_visible,
+                    "rows": t.term.rows(),
+                    "cols": t.term.cols(),
+                })
+            })
+            .collect();
+
+        let sftp_json = match &self.sftp_session {
+            Some(sess) => {
+                let (status, detail) = match &sess.status {
+                    TabStatus::Connecting => ("connecting", None),
+                    TabStatus::Connected => ("connected", None),
+                    TabStatus::Closed(r) => ("closed", Some(r.clone())),
+                    TabStatus::Failed(e) => ("failed", Some(e.clone())),
+                };
+                json!({
+                    "id": sess.id.to_string(),
+                    "open": sftp_visible,
+                    "selecting_host": self.sftp_selecting_host,
+                    "connected": sess.status == TabStatus::Connected,
+                    "status_state": status,
+                    "status_detail": detail,
+                    "profile_id": sess.profile.id,
+                    "target": sess.profile.display_target(),
+                    "host_key_warning": sess.host_key_warning,
+                    "seq": sess.panel.op_seq,
+                    "operation_pending": sess.panel.operation_pending,
+                    "list_seq": sess.panel.list_seq,
+                    "cwd": sess.panel.cwd,
+                    "loading": sess.panel.loading,
+                    "error": sess.panel.error,
+                    "op_error": sess.panel.op_error,
+                    "status": sess.panel.status,
+                    "entries": sess.panel.entries.iter().map(|e| json!({
+                        "name": e.name,
+                        "is_dir": e.is_dir,
+                        "is_symlink": e.is_symlink,
+                        "size": e.size,
+                        "modified": e.modified,
+                    })).collect::<Vec<_>>(),
+                    "progress": sess.panel.progress.as_ref().map(|p| json!({
+                        "label": p.label,
+                        "done": p.done,
+                        "total": p.total,
+                    })),
+                })
+            }
+            None => json!({
+                "id": Value::Null,
+                "open": sftp_visible,
+                "selecting_host": self.sftp_selecting_host,
+                "connected": false,
+                "status_state": "disconnected",
+                "seq": 0,
+                "operation_pending": false,
+                "list_seq": 0,
+                "cwd": "/",
+                "loading": false,
+                "error": Value::Null,
+                "op_error": Value::Null,
+                "status": Value::Null,
+                "entries": [],
+                "progress": Value::Null,
+            }),
+        };
+
+        json!({
+            "active_tab": self.active.and_then(|i| self.tabs.get(i)).map(|t| t.id.to_string()),
+            "profiles": profiles,
+            "tabs": tabs,
+            "sftp": sftp_json,
+            "host_key_prompt": self.pending_host_key().map(|p| json!({
+                "tab_id": p.tab_id.to_string(),
+                "host": p.host,
+                "port": p.port,
+                "fingerprint": p.fingerprint,
+                "mismatch": p.mismatch,
+            })),
+            "password_prompt": self.password_prompt.as_ref().map(|p| json!({
+                "profile_id": p.profile.id,
+                "name": p.profile.name,
+                "target": p.profile.display_target(),
+            })),
+        })
+    }
+
+    fn handle_control(&mut self, cmd: &str, args: &Value) -> Result<Value, String> {
+        match cmd {
+            "state" => Ok(self.state_json()),
+
+            "connect" => {
+                let target = args
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 profile 参数（主机 id / 名称 / 地址）".to_string())?;
+                let profile = self
+                    .store
+                    .profiles()
+                    .iter()
+                    .find(|p| p.id == target || p.name == target || p.host == target)
+                    .cloned()
+                    .ok_or_else(|| format!("找不到主机配置: {target}"))?;
+                let tab_id = self.connect_profile(profile);
+                let needs_password = tab_id.is_nil() && self.password_prompt.is_some();
+                Ok(json!({
+                    "tab_id": if needs_password { Value::Null } else { json!(tab_id.to_string()) },
+                    "needs_password": needs_password,
+                }))
+            }
+
+            "supply_password" => {
+                // 仅把密码写入进程内存（不落盘），供自动化或用户输入后连接使用。
+                let target = args
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 profile 参数".to_string())?;
+                let password = args
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 password 参数".to_string())?;
+                let mut profile = self
+                    .store
+                    .profiles()
+                    .iter()
+                    .find(|p| p.id == target || p.name == target || p.host == target)
+                    .cloned()
+                    .ok_or_else(|| format!("找不到主机配置: {target}"))?;
+                profile.password = Some(password.to_string());
+                let saved = profile.save_secret;
+                self.store.upsert(profile.clone());
+                // 无论保存开关状态都写回配置，确保关闭保存后不会留下旧密文。
+                self.store
+                    .save()
+                    .map_err(|e| format!("保存凭据失败: {e}"))?;
+                Ok(json!({ "profile_id": profile.id, "has_password": true, "saved": saved }))
+            }
+
+            "add_profile" => {
+                let existing = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| self.store.get(id).cloned());
+                let profile = build_profile_from_args(existing, args)?;
+                let profile = self.save_profile(profile);
+                Ok(json!({
+                    "id": profile.id,
+                    "name": profile.name,
+                    "host": profile.host,
+                    "port": profile.port,
+                    "username": profile.username,
+                    "auth": match profile.auth {
+                        AuthMethod::Password => "password",
+                        AuthMethod::PrivateKey { .. } => "private_key",
+                    },
+                }))
+            }
+
+            "remove_profile" => {
+                let target = args
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 profile 参数（主机 id / 名称 / 地址）".to_string())?;
+                let id = self
+                    .store
+                    .profiles()
+                    .iter()
+                    .find(|p| p.id == target || p.name == target || p.host == target)
+                    .map(|p| p.id.clone())
+                    .ok_or_else(|| format!("找不到主机配置: {target}"))?;
+                self.store.remove(&id);
+                self.store
+                    .save()
+                    .map_err(|e| format!("保存配置失败: {e}"))?;
+                Ok(json!({ "removed": id }))
+            }
+
+            "set_ui" => {
+                if let Some(v) = args.get("view").and_then(|v| v.as_str()) {
+                    self.view = match v {
+                        "hosts" => View::Hosts,
+                        "sftp" => View::Sftp,
+                        "keychain" => View::Keychain,
+                        "port_forwarding" => View::PortForwarding,
+                        "snippets" => View::Snippets,
+                        "known_hosts" => {
+                            self.known_hosts_cache = None;
+                            View::KnownHosts
+                        }
+                        "logs" => View::Logs,
+                        "workspace" => View::Workspace,
+                        "terminal" => View::Terminal,
+                        other => return Err(format!("未知视图: {other}")),
+                    };
+                }
+                if let Some(open) = args.get("settings_open").and_then(|v| v.as_bool()) {
+                    self.terminal_settings_open = open;
+                }
+                if let Some(theme) = args.get("theme") {
+                    if let Some(name) = theme.as_str() {
+                        match TERM_THEMES
+                            .iter()
+                            .position(|t| t.name.eq_ignore_ascii_case(name))
+                        {
+                            Some(idx) => self.terminal_theme = idx,
+                            None => return Err(format!("未知主题: {name}")),
+                        }
+                    } else if let Some(idx) = theme.as_u64() {
+                        self.terminal_theme = (idx as usize).min(TERM_THEMES.len() - 1);
+                    }
+                }
+                if let Some(size) = args.get("font_size").and_then(|v| v.as_f64()) {
+                    self.terminal_font_size = (size as f32).clamp(9.0, 28.0);
+                }
+                if let Some(g) = args.get("group_filter") {
+                    self.host_group_filter =
+                        g.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
+                }
+                if let Some(e) = args.get("editor") {
+                    match e.as_str() {
+                        Some("new") => self.open_editor(ProfileEditor::new()),
+                        Some(name) => {
+                            if let Some(p) = self
+                                .store
+                                .profiles()
+                                .iter()
+                                .find(|p| p.id == name || p.name == name || p.host == name)
+                                .cloned()
+                            {
+                                self.open_editor(ProfileEditor::from_profile(&p));
+                            } else {
+                                return Err(format!("找不到主机配置: {name}"));
+                            }
+                        }
+                        None => self.editor = None,
+                    }
+                }
+                if let Some(open) = args.get("group_open").and_then(|v| v.as_bool()) {
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.group_open = open;
+                    }
+                }
+                Ok(json!({
+                    "view": format!("{:?}", self.view).to_lowercase(),
+                    "settings_open": self.terminal_settings_open,
+                    "theme": TERM_THEMES[self.terminal_theme.min(TERM_THEMES.len() - 1)].name,
+                    "font_size": self.terminal_font_size,
+                    "group_filter": self.host_group_filter,
+                }))
+            }
+
+            "close_tab" => {
+                let idx = self.tab_index(args)?;
+                self.close_tab(idx);
+                Ok(json!({ "closed": true }))
+            }
+
+            "disconnect" => {
+                let idx = self.tab_index(args)?;
+                let _ = self.tabs[idx].cmd_tx.send(SessionCommand::Disconnect);
+                Ok(json!({ "disconnected": true }))
+            }
+
+            "focus_tab" => {
+                let idx = self.tab_index(args)?;
+                self.active = Some(idx);
+                self.view = View::Terminal;
+                Ok(json!({ "active_tab": self.tabs[idx].id.to_string() }))
+            }
+
+            "input" => {
+                let idx = self.tab_index(args)?;
+                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let enter = args.get("enter").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut bytes = text.as_bytes().to_vec();
+                if enter {
+                    bytes.push(b'\r');
+                }
+                let tab = &mut self.tabs[idx];
+                if tab.status != TabStatus::Connected {
+                    return Err("标签页尚未连接，无法输入".into());
+                }
+                tab.term.scroll_to_bottom();
+                tab.cmd_tx
+                    .send(SessionCommand::Input(bytes.clone()))
+                    .map_err(|_| "会话已关闭，发送输入失败".to_string())?;
+                Ok(json!({ "sent_bytes": bytes.len() }))
+            }
+
+            "screen" => {
+                let idx = self.tab_index(args)?;
+                let tab = &self.tabs[idx];
+                let screen = tab.term.screen();
+                let raw = screen.contents();
+                let text = raw.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join(
+                    "
+",
+                );
+                let (crow, ccol) = screen.cursor_position();
+                let (status, detail) = match &tab.status {
+                    TabStatus::Connecting => ("connecting", None),
+                    TabStatus::Connected => ("connected", None),
+                    TabStatus::Closed(r) => ("closed", Some(r.clone())),
+                    TabStatus::Failed(e) => ("failed", Some(e.clone())),
+                };
+                Ok(json!({
+                    "tab_id": tab.id.to_string(),
+                    "rows": tab.term.rows(),
+                    "cols": tab.term.cols(),
+                    "cursor": [crow, ccol],
+                    "alternate_screen": screen.alternate_screen(),
+                    "status": status,
+                    "status_detail": detail,
+                    "text": text.trim_end(),
+                }))
+            }
+
+            "host_key_reply" => {
+                let Some(prompt) = self.pending_host_key() else {
+                    return Err("当前没有待确认的主机密钥".into());
+                };
+                let accept = args
+                    .get("accept")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| "缺少 accept 参数（必须为布尔值）".to_string())?;
+                if let Some(tab_id) = args.get("tab_id").and_then(|v| v.as_str()) {
+                    if prompt.tab_id.to_string() != tab_id {
+                        return Err("待确认的主机密钥不属于指定标签页".into());
+                    }
+                }
+                if prompt.mismatch && accept {
+                    return Err("主机密钥已变更，不能直接接受，请先处理 known_hosts".into());
+                }
+                self.resolve_host_key(accept);
+                Ok(json!({ "accepted": accept }))
+            }
+
+            "sftp_connect" => {
+                let profile = if let Some(target) = args.get("profile").and_then(|v| v.as_str()) {
+                    self.store
+                        .profiles()
+                        .iter()
+                        .find(|p| p.id == target || p.name == target || p.host == target)
+                        .cloned()
+                        .ok_or_else(|| format!("找不到主机配置: {target}"))?
+                } else if args.get("tab_id").is_some() {
+                    let idx = self.tab_index(args)?;
+                    self.tabs[idx].profile.clone()
+                } else {
+                    return Err("缺少 profile 或 tab_id 参数".to_string());
+                };
+                self.view = View::Sftp;
+                let sftp_id = self.connect_sftp_profile(profile);
+                let needs_password = sftp_id.is_nil() && self.password_prompt.is_some();
+                Ok(json!({
+                    "sftp_id": if needs_password { Value::Null } else { json!(sftp_id.to_string()) },
+                    "needs_password": needs_password,
+                }))
+            }
+
+            "sftp_disconnect" => {
+                self.disconnect_sftp();
+                Ok(json!({ "disconnected": true }))
+            }
+
+            "sftp_toggle" => {
+                let open = args.get("open").and_then(|v| v.as_bool()).unwrap_or(true);
+                if open {
+                    if let Some(target) = args.get("profile").and_then(|v| v.as_str()) {
+                        let profile = self
+                            .store
+                            .profiles()
+                            .iter()
+                            .find(|p| p.id == target || p.name == target || p.host == target)
+                            .cloned()
+                            .ok_or_else(|| format!("找不到主机配置: {target}"))?;
+                        self.connect_sftp_profile(profile);
+                    } else if args.get("tab_id").is_some() {
+                        let idx = self.tab_index(args)?;
+                        let profile = self.tabs[idx].profile.clone();
+                        let already_connected = self.sftp_session.as_ref().is_some_and(|s| {
+                            s.profile.id == profile.id
+                                && matches!(s.status, TabStatus::Connecting | TabStatus::Connected)
+                        });
+                        if !already_connected {
+                            self.connect_sftp_profile(profile);
+                        } else {
+                            self.sftp_selecting_host = false;
+                        }
+                    }
+                    self.view = View::Sftp;
+                } else if self.view == View::Sftp {
+                    self.view = View::Hosts;
+                }
+                Ok(json!({
+                    "sftp_open": self.view == View::Sftp,
+                    "selecting_host": self.sftp_session.is_none() || self.sftp_selecting_host,
+                }))
+            }
+
+            "sftp_list" => {
+                let sess = self
+                    .sftp_session
+                    .as_mut()
+                    .ok_or_else(|| "SFTP 尚未连接，请先选择并连接主机".to_string())?;
+                if sess.panel.is_busy() {
+                    return Err("已有 SFTP 操作或目录请求正在进行".into());
+                }
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| sess.panel.cwd.clone());
+                dispatch_sftp_session(sess, SftpCommand::List { path: path.clone() })?;
+                Ok(json!({ "requested": path }))
+            }
+
+            "sftp_home" => {
+                let sess = self
+                    .sftp_session
+                    .as_mut()
+                    .ok_or_else(|| "SFTP 尚未连接，请先选择并连接主机".to_string())?;
+                if sess.panel.is_busy() {
+                    return Err("已有 SFTP 操作或目录请求正在进行".into());
+                }
+                dispatch_sftp_session(sess, SftpCommand::Home)?;
+                Ok(json!({ "requested": true }))
+            }
+
+            "sftp_upload" => {
+                let local = args
+                    .get("local")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 local 参数".to_string())?
+                    .to_string();
+                let remote_dir = {
+                    let sess = self
+                        .sftp_session
+                        .as_ref()
+                        .ok_or_else(|| "SFTP 尚未连接，请先选择并连接主机".to_string())?;
+                    args.get("remote_dir")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| sess.panel.cwd.clone())
+                };
+                self.dispatch_sftp_op(
+                    "开始上传…",
+                    SftpCommand::Upload {
+                        local: local.into(),
+                        remote_dir,
+                    },
+                )?;
+                Ok(json!({ "started": true }))
+            }
+
+            "sftp_download" => {
+                let remote = args
+                    .get("remote")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 remote 参数".to_string())?
+                    .to_string();
+                let local = args
+                    .get("local")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 local 参数".to_string())?
+                    .to_string();
+                self.dispatch_sftp_op(
+                    "开始下载…",
+                    SftpCommand::Download {
+                        remote,
+                        local: local.into(),
+                    },
+                )?;
+                Ok(json!({ "started": true }))
+            }
+
+            "sftp_mkdir" => {
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 name 参数".to_string())?
+                    .to_string();
+                let parent = {
+                    let sess = self
+                        .sftp_session
+                        .as_ref()
+                        .ok_or_else(|| "SFTP 尚未连接，请先选择并连接主机".to_string())?;
+                    args.get("parent")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| sess.panel.cwd.clone())
+                };
+                self.dispatch_sftp_op("正在创建目录…", SftpCommand::Mkdir { parent, name })?;
+                Ok(json!({ "started": true }))
+            }
+
+            "sftp_delete" => {
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 path 参数".to_string())?
+                    .to_string();
+                let is_dir = args
+                    .get("is_dir")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.dispatch_sftp_op("正在删除…", SftpCommand::Delete { path, is_dir })?;
+                Ok(json!({ "started": true }))
+            }
+
+            "sftp_rename" => {
+                let from = args
+                    .get("from")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 from 参数".to_string())?
+                    .to_string();
+                let to = args
+                    .get("to")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "缺少 to 参数".to_string())?
+                    .to_string();
+                self.dispatch_sftp_op("正在重命名…", SftpCommand::Rename { from, to })?;
+                Ok(json!({ "started": true }))
+            }
+
+            other => Err(format!("未知控制命令: {other}")),
+        }
+    }
+
+    /// 控制接口发起 SFTP 文件操作：保证严格串行并同步界面状态。
+    fn dispatch_sftp_op(&mut self, status: &str, cmd: SftpCommand) -> Result<(), String> {
+        let sess = self
+            .sftp_session
+            .as_mut()
+            .ok_or_else(|| "SFTP 尚未连接，请先选择并连接主机".to_string())?;
+        if sess.status != TabStatus::Connected {
+            return Err("SFTP 尚未连接，请等待连接完成或重选主机".into());
+        }
+        if sess.panel.operation_pending {
+            return Err("已有 SFTP 文件操作正在进行".into());
+        }
+        if sess.panel.loading {
+            return Err("SFTP 目录正在加载，请稍后重试".into());
+        }
+        dispatch_sftp_session(sess, cmd)?;
+        sess.panel.status = Some(status.to_string());
+        Ok(())
+    }
+
+    /// 处理控制端口收到的命令（每帧调用）。
+    fn pump_control(&mut self, ctx: &egui::Context) {
+        let Some(server) = &self.control else { return };
+        let mut calls = Vec::new();
+        while let Ok(call) = server.calls.try_recv() {
+            calls.push(call);
+        }
+        for call in calls {
+            if call.cmd == "screenshot" {
+                let path = call
+                    .args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if path.is_empty() {
+                    let _ = call.reply.send(Err("缺少 path 参数".into()));
+                    continue;
+                }
+                let reply = call.reply.clone();
+                let screen_w = ctx.viewport_rect().width().max(1.0);
+                let callback = egui::ScreenshotCallback::new(move |image| {
+                    let _ = reply.send(save_screenshot(&image, &path, screen_w));
+                });
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+                ctx.request_repaint();
+                continue;
+            }
+            let res = self.handle_control(call.cmd.as_str(), &call.args);
+            let _ = call.reply.send(res);
+        }
+    }
+
+    fn render_toast(&mut self, ctx: &egui::Context) {
+        let Some(toast) = self.toast.take() else {
+            return;
+        };
+        if toast.at.elapsed() >= TOAST_DURATION {
+            return;
+        }
+        let (fill, stroke, text_color) = if toast.error {
+            (
+                Color32::from_rgb(0x3A, 0x1E, 0x26),
+                Color32::from_rgb(0x6E, 0x3A, 0x44),
+                Color32::from_rgb(0xFF, 0xD7, 0xD7),
+            )
+        } else {
+            (Palette::BG_CARD, Palette::BORDER_STRONG, Palette::TEXT)
+        };
+        egui::Area::new(Id::unique("toast"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, stroke))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::symmetric(16, 9))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&toast.text)
+                                .font(theme::font_medium(12.5))
+                                .color(text_color),
+                        );
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(150));
+        self.toast = Some(toast);
+    }
+}
+
+impl eframe::App for SunApp {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.pump_events();
+        let ctx = ui.ctx().clone();
+        self.pump_control(&ctx);
+
+        // macOS：把原生红绿灯垂直居中到自绘顶栏里（内容延伸到标题栏下方）。
+        #[cfg(target_os = "macos")]
+        frame.set_traffic_lights_position(&ctx, egui::Rangef::new(0.0, TOP_BAR_H), 16.0);
+
+        // 终端视图下顶栏与终端同色，融为一体。
+        let top_fill = if self.view == View::Terminal {
+            let idx = self.terminal_theme.min(TERM_THEMES.len() - 1);
+            TERM_THEMES[idx].bg
+        } else {
+            Palette::BG_TOP
+        };
+        let top_resp = egui::Panel::top("topbar")
+            .exact_size(TOP_BAR_H)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(top_fill)
+                    .inner_margin(Margin::symmetric(10, 0)),
+            )
+            .show(ui, |ui| self.top_bar(ui));
+        // 非终端视图：顶栏底部 1px 分隔线（终端视图下顶栏与终端融为一体）
+        if self.view != View::Terminal {
+            let r = top_resp.response.rect;
+            ui.painter().line_segment(
+                [
+                    Pos2::new(r.min.x, r.max.y - 0.5),
+                    Pos2::new(r.max.x, r.max.y - 0.5),
+                ],
+                Stroke::new(1.0, Palette::BORDER),
+            );
+        }
+
+        // 新建 / 编辑主机：右侧抽屉面板（只属于主机视图；连接进入终端视图后自动收起）
+        if self.view == View::Hosts {
+            if let Some(mut editor) = self.editor.take() {
+                let mut action = EditorAction::None;
+                egui::Panel::right("host_editor")
+                    .resizable(false)
+                    .exact_size(348.0)
+                    .show_separator_line(true)
+                    .frame(Frame::new().fill(Palette::BG_WINDOW))
+                    .show(ui, |ui| {
+                        action = editor.show_panel(ui);
+                    });
+                match action {
+                    EditorAction::None => self.editor = Some(editor),
+                    EditorAction::Cancel => {}
+                    EditorAction::Save(profile) => {
+                        self.save_profile(profile);
+                    }
+                    EditorAction::SaveAndConnect(profile) => {
+                        let profile = self.save_profile(profile);
+                        self.connect_profile(profile);
+                    }
+                }
+            }
+        } else {
+            self.editor = None;
+        }
+
+        if self.view != View::Terminal && self.view != View::Sftp {
+            egui::Panel::left("nav")
+                .resizable(false)
+                .exact_size(SIDEBAR_W)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(Palette::BG_SIDEBAR)
+                        .inner_margin(Margin::symmetric(8, 10)),
+                )
+                .show(ui, |ui| self.nav_sidebar(ui));
+        }
+
+        egui::CentralPanel::no_frame()
+            .frame(Frame::new().fill(Palette::BG_WINDOW))
+            .show(ui, |ui| self.central(ui));
+
+        self.modals(&ctx);
+        self.render_toast(&ctx);
+    }
+}
+
+// ----------------------------------------------------------------------
+// 组件
+// ----------------------------------------------------------------------
+
+/// 估算文本宽度（用于自绘 pill / 卡片时的布局）。
+fn text_width_est(s: &str, size: f32) -> f32 {
+    s.chars()
+        .map(|c| if c.is_ascii() { size * 0.58 } else { size })
+        .sum()
+}
+
+/// 顶栏 pill 按钮（图标 + 文字）。
+fn pill_button(
+    ui: &mut Ui,
+    icon: fn(&Painter, Rect, Color32),
+    label: &str,
+    active: bool,
+) -> Response {
+    let text_w = text_width_est(label, 12.5);
+    let w = 10.0 + 15.0 + 6.0 + text_w + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    let t = theme::anim(ui, ("pill", label), resp.hovered() || active);
+    let painter = ui.painter_at(rect);
+    let bg = if active {
+        Color32::from_white_alpha(26)
+    } else {
+        Color32::from_white_alpha((t * 14.0) as u8)
+    };
+    if bg.a() > 0 {
+        painter.rect_filled(rect, 6.0, bg);
+    }
+    let color = if active {
+        Palette::TEXT
+    } else {
+        theme::lerp_color(Color32::from_rgb(0xB9, 0xBD, 0xD0), Palette::TEXT, t)
+    };
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + 10.0 + 7.5, rect.center().y),
+        Vec2::splat(15.0),
+    );
+    icon(&painter, icon_rect, color);
+    painter.text(
+        Pos2::new(rect.min.x + 10.0 + 15.0 + 6.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font_medium(12.5),
+        color,
+    );
+    resp
+}
+
+/// 顶栏右侧图标按钮（悬停时出现柔和圆角底）。
+fn top_icon_button(
+    ui: &mut Ui,
+    icon: fn(&Painter, Rect, Color32),
+    tooltip: &str,
+    active: bool,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let t = theme::anim(ui, ("top_icon", tooltip), resp.hovered() || active);
+    let bg = Color32::from_white_alpha((t * 22.0) as u8);
+    if bg.a() > 0 {
+        ui.painter().rect_filled(rect, 6.0, bg);
+    }
+    let color = theme::lerp_color(Palette::TEXT_FAINT, Palette::TEXT, t);
+    icon(ui.painter(), rect.shrink(6.0), color);
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
+/// 主机视图工具栏的「新建主机」分体按钮（主按钮 + 2px 间隔的独立下拉箭头）。
+fn new_host_button(ui: &mut Ui) -> Response {
+    let label = "新建主机";
+    let text_w = text_width_est(label, 13.5);
+    let main_w = 12.0 + 13.0 + 6.0 + text_w + 12.0;
+    let chev_w = 30.0;
+    let gap = 2.0;
+    let total_w = main_w + gap + chev_w;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 30.0), Sense::click());
+    let t = theme::anim(ui, "new_host_btn", resp.hovered());
+    let painter = ui.painter_at(rect);
+    let bg = theme::lerp_color(
+        Color32::from_rgb(0x3C, 0x3F, 0x53),
+        Color32::from_rgb(0x46, 0x4A, 0x61),
+        t,
+    );
+    let main_rect = Rect::from_min_size(rect.min, Vec2::new(main_w, rect.height()));
+    let chev_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x + main_w + gap, rect.min.y),
+        Vec2::new(chev_w, rect.height()),
+    );
+    painter.rect_filled(main_rect, 6.0, bg);
+    painter.rect_filled(chev_rect, 6.0, bg);
+
+    // 主按钮：+ 新建主机
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(main_rect.min.x + 12.0 + 6.5, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    icons::plus(&painter, icon_rect, Palette::TEXT);
+    let text_x = main_rect.min.x + 12.0 + 13.0 + 6.0;
+    painter.text(
+        Pos2::new(text_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font_medium(13.5),
+        Palette::TEXT,
+    );
+    // 下拉箭头
+    let chev = Rect::from_center_size(chev_rect.center(), Vec2::splat(11.0));
+    icons::chevron_down(&painter, chev, Color32::from_rgb(0xB9, 0xBD, 0xCB));
+    resp.on_hover_text("新建连接")
+}
+
+/// 顶栏终端标签页（× + 标题 + 终端图标；激活时按状态着色）。
+fn tab_pill(ui: &mut Ui, tab: &Tab, active: bool) -> TabClick {
+    let title = tab_title(tab);
+    let shown = elide(&title, 15);
+    let text_w = text_width_est(&shown, 12.5);
+    let w = 6.0 + 16.0 + 4.0 + text_w + 8.0 + 13.0 + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.max(98.0), 30.0), Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter_at(rect);
+
+    let (bg, border, fg) = match (&tab.status, active) {
+        (TabStatus::Connected, true) => (
+            Color32::from_rgb(0x1E, 0x36, 0x37),
+            Color32::from_rgb(0x2E, 0x5A, 0x4C),
+            Color32::from_rgb(0x6F, 0xD7, 0x9B),
+        ),
+        (TabStatus::Connecting, true) => (
+            Color32::from_rgb(0x2D, 0x2B, 0x2B),
+            Color32::from_rgb(0x6B, 0x57, 0x2A),
+            Palette::AMBER,
+        ),
+        (TabStatus::Failed(_), true) => (
+            Color32::from_rgb(0x32, 0x25, 0x30),
+            Color32::from_rgb(0x6E, 0x3A, 0x44),
+            Color32::from_rgb(0xFF, 0x9B, 0x9B),
+        ),
+        (TabStatus::Closed(_), true) => (
+            Color32::from_rgb(0x23, 0x26, 0x3A),
+            Palette::BORDER_STRONG,
+            Palette::TEXT_DIM,
+        ),
+        (_, false) => (
+            if hovered {
+                Color32::from_white_alpha(14)
+            } else {
+                Color32::TRANSPARENT
+            },
+            Color32::TRANSPARENT,
+            if hovered {
+                Palette::TEXT
+            } else {
+                Color32::from_rgb(0xA4, 0xA9, 0xBE)
+            },
+        ),
+    };
+    if bg.a() > 0 {
+        painter.rect_filled(rect, 6.0, bg);
+    }
+    if active {
+        painter.rect_stroke(rect, 6.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    }
+
+    // 关闭按钮（左）
+    let close_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + 6.0 + 8.0, rect.center().y),
+        Vec2::splat(18.0),
+    );
+    let close_resp = ui.interact(
+        close_rect,
+        ui.scope_id().with(("tab_close", tab.id)),
+        Sense::click(),
+    );
+    if close_resp.hovered() {
+        painter.rect_filled(close_rect, 4.0, Color32::from_white_alpha(28));
+    }
+    icons::close(
+        &painter,
+        close_rect.shrink(3.5),
+        if close_resp.hovered() {
+            Palette::TEXT
+        } else if active {
+            fg
+        } else {
+            Palette::TEXT_FAINT
+        },
+    );
+
+    // 标题
+    painter.text(
+        Pos2::new(rect.min.x + 6.0 + 16.0 + 4.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        shown,
+        theme::font_medium(12.5),
+        fg,
+    );
+
+    // 右侧终端图标
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.max.x - 8.0 - 6.5, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    icons::monitor(
+        &painter,
+        icon_rect,
+        fg.gamma_multiply(if active { 0.95 } else { 0.75 }),
+    );
+
+    let resp = resp.on_hover_text(format!("{}\n{}", title, tab.profile.display_target()));
+    if close_resp.clicked() {
+        TabClick::Close
+    } else if resp.clicked() {
+        TabClick::Activate
+    } else {
+        TabClick::None
+    }
+}
+
+/// 分组卡片（主机视图网格）。
+/// 分组卡片：显示分组名、主机数（含子分组）与子分组数。
+fn group_card(
+    ui: &mut Ui,
+    name: &str,
+    full_path: &str,
+    count: usize,
+    sub_count: usize,
+    selected: bool,
+    size: Vec2,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let t = theme::anim(ui, ("group_card", full_path), resp.hovered());
+    let painter = ui.painter_at(rect);
+    let bg = if selected {
+        Color32::from_rgb(0x2C, 0x3A, 0x5A)
+    } else {
+        theme::lerp_color(Palette::BG_CARD, Palette::BG_CARD_HOVER, t)
+    };
+    painter.rect_filled(rect, 8.0, bg);
+    if selected {
+        painter.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, Palette::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+
+    let tile = Rect::from_min_size(
+        Pos2::new(rect.min.x + 14.0, rect.center().y - 16.0),
+        Vec2::splat(32.0),
+    );
+    painter.rect_filled(tile, 8.0, Palette::ACCENT);
+    icons::folder(&painter, tile.shrink(8.0), Color32::WHITE);
+    let text_x = tile.max.x + 12.0;
+    let max_chars = (((rect.max.x - text_x - 10.0) / 13.0).floor() as usize).max(4);
+    painter.text(
+        Pos2::new(text_x, rect.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        elide(name, max_chars),
+        theme::font_semibold(13.0),
+        Palette::TEXT,
+    );
+    let subtitle = if sub_count > 0 {
+        format!("{count} 台主机 · {sub_count} 个子分组")
+    } else {
+        format!("{count} 台主机")
+    };
+    painter.text(
+        Pos2::new(text_x, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        elide(&subtitle, max_chars + 4),
+        theme::font_medium(11.5),
+        Palette::TEXT_SUB,
+    );
+    resp.on_hover_text(full_path)
+}
+
+/// SFTP 远端顶部可点击的主机切换按钮。
+fn sftp_host_selector_pill(ui: &mut Ui, name: &str, target: &str) -> Response {
+    let shown = elide(name, 22);
+    let w = (8.0 + 15.0 + 6.0 + text_width_est(&shown, 13.0) + 6.0 + 11.0 + 8.0).min(240.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    let t = theme::anim(ui, ("sftp_host_pill", target), resp.hovered());
+    let painter = ui.painter_at(rect);
+    if t > 0.0 {
+        painter.rect_filled(rect, 6.0, Color32::from_white_alpha((t * 16.0) as u8));
+    }
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + 8.0 + 7.5, rect.center().y),
+        Vec2::splat(15.0),
+    );
+    icons::hosts(&painter, icon_rect, Palette::TEXT_SUB);
+    painter.text(
+        Pos2::new(rect.min.x + 8.0 + 15.0 + 6.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        shown,
+        theme::font_semibold(13.0),
+        Palette::TEXT,
+    );
+    let chev_rect = Rect::from_center_size(
+        Pos2::new(rect.max.x - 8.0 - 5.5, rect.center().y),
+        Vec2::splat(10.0),
+    );
+    icons::chevron_down(&painter, chev_rect, Palette::TEXT_SUB);
+    resp.on_hover_text(format!("{target}\n点击切换主机"))
+}
+
+/// SFTP「选择主机」列表中的主机行。
+fn sftp_host_row(ui: &mut Ui, profile: &Profile, is_current: bool) -> Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
+    let t = theme::anim(ui, ("sftp_pick_host", &profile.id), resp.hovered());
+    let painter = ui.painter_at(rect);
+    let bg = if t > 0.0 {
+        theme::lerp_color(Palette::BG_CARD, Palette::BG_CARD_HOVER, t)
+    } else if is_current {
+        Palette::BG_CARD
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg.a() > 0 {
+        painter.rect_filled(rect, 8.0, bg);
+    }
+    if is_current {
+        painter.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, Palette::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+
+    let color = profile
+        .color
+        .as_deref()
+        .and_then(theme::parse_hex)
+        .unwrap_or_else(|| theme::avatar_color(&profile.host));
+    let tile = Rect::from_min_size(
+        Pos2::new(rect.min.x + 12.0, rect.center().y - 16.0),
+        Vec2::splat(32.0),
+    );
+    painter.rect_filled(tile, 8.0, color);
+    let initial = profile
+        .name
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
+        .unwrap_or('?');
+    painter.text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        initial.to_string(),
+        theme::font_semibold(14.0),
+        Color32::WHITE,
+    );
+
+    let text_x = tile.max.x + 12.0;
+    let max_chars = (((rect.max.x - text_x - 24.0) / 13.0).floor() as usize).max(6);
+    let title = if profile.name.trim().is_empty() {
+        profile.host.as_str()
+    } else {
+        profile.name.as_str()
+    };
+    painter.text(
+        Pos2::new(text_x, rect.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        elide(title, max_chars),
+        theme::font_semibold(13.0),
+        Palette::TEXT,
+    );
+    painter.text(
+        Pos2::new(text_x, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        elide(&format!("ssh, {}", profile.username), max_chars + 4),
+        theme::font_medium(11.5),
+        Palette::TEXT_SUB,
+    );
+
+    resp.on_hover_text(profile.display_target())
+}
+
+/// 主机卡片（主机视图网格）。
+fn host_grid_card(ui: &mut Ui, profile: &Profile, size: Vec2) -> CardAction {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let del_rect = Rect::from_center_size(
+        Pos2::new(rect.max.x - 16.0 - 12.0, rect.center().y),
+        Vec2::splat(24.0),
+    );
+    let edit_rect = Rect::from_center_size(
+        Pos2::new(rect.max.x - 16.0 - 38.0, rect.center().y),
+        Vec2::splat(24.0),
+    );
+    // 必须每帧无条件注册子按钮的交互区域，否则指针移入按钮后会离开卡片主体，
+    // 导致 `resp.hovered()` 变为 false 并让按钮在下一帧消失、无法点击。
+    let del_resp = ui.interact(
+        del_rect,
+        ui.scope_id().with(("host_del", &profile.id)),
+        Sense::click(),
+    );
+    let edit_resp = ui.interact(
+        edit_rect,
+        ui.scope_id().with(("host_edit", &profile.id)),
+        Sense::click(),
+    );
+
+    let hovered = resp.hovered() || del_resp.hovered() || edit_resp.hovered();
+    let t = theme::anim(ui, ("host_card", &profile.id), hovered);
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(
+        rect,
+        8.0,
+        theme::lerp_color(Palette::BG_CARD, Palette::BG_CARD_HOVER, t),
+    );
+
+    // 图标块
+    let color = profile
+        .color
+        .as_deref()
+        .and_then(theme::parse_hex)
+        .unwrap_or_else(|| theme::avatar_color(&profile.host));
+    let tile = Rect::from_min_size(
+        Pos2::new(rect.min.x + 14.0, rect.center().y - 16.0),
+        Vec2::splat(32.0),
+    );
+    painter.rect_filled(tile, 8.0, color);
+    let initial = profile
+        .name
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
+        .unwrap_or('?');
+    painter.text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        initial.to_string(),
+        theme::font_semibold(14.0),
+        Color32::WHITE,
+    );
+
+    // 名称与协议/用户
+    let text_x = tile.max.x + 12.0;
+    let max_chars = (((rect.max.x - text_x - 64.0) / 13.0).floor() as usize).max(5);
+    painter.text(
+        Pos2::new(text_x, rect.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        elide(&profile.name, max_chars),
+        theme::font_semibold(13.0),
+        Palette::TEXT,
+    );
+    painter.text(
+        Pos2::new(text_x, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        elide(&format!("ssh, {}", profile.username), max_chars + 4),
+        theme::font_medium(11.5),
+        Palette::TEXT_SUB,
+    );
+
+    // 悬停时显示编辑/删除（带淡入淡出）
+    if hovered || t > 0.01 {
+        if del_resp.hovered() {
+            painter.rect_filled(
+                del_rect,
+                6.0,
+                Color32::from_rgba_premultiplied(0x4E, 0x24, 0x2A, 0x50),
+            );
+        }
+        icons::trash(
+            &painter,
+            del_rect.shrink(5.0),
+            if del_resp.hovered() {
+                Palette::RED
+            } else {
+                theme::lerp_color(Palette::BG_CARD, Palette::TEXT_SUB, t)
+            },
+        );
+        if edit_resp.hovered() {
+            painter.rect_filled(edit_rect, 6.0, Color32::from_white_alpha(18));
+        }
+        icons::pencil(
+            &painter,
+            edit_rect.shrink(5.0),
+            if edit_resp.hovered() {
+                Palette::TEXT
+            } else {
+                theme::lerp_color(Palette::BG_CARD, Palette::TEXT_SUB, t)
+            },
+        );
+    }
+
+    let del = del_resp.on_hover_text("删除主机").clicked();
+    let edit = edit_resp.on_hover_text("编辑").clicked();
+    if del {
+        return CardAction::Delete;
+    }
+    if edit {
+        return CardAction::Edit;
+    }
+
+    let resp = resp.on_hover_text(profile.display_target());
+    if resp.clicked() {
+        CardAction::Connect
+    } else {
+        CardAction::None
+    }
+}
+
+/// 尚未实现的模块页面。
+fn placeholder_page(ui: &mut Ui, title: &str, desc: &str, icon: fn(&Painter, Rect, Color32)) {
+    Frame::new()
+        .inner_margin(Margin::symmetric(24, 18))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.26).max(40.0));
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                ui.painter().rect_filled(rect, 14.0, Palette::BG_CARD);
+                icon(ui.painter(), rect.shrink(16.0), Palette::TEXT_SUB);
+                ui.add_space(14.0);
+                ui.label(theme::semibold(title, 16.0, Palette::TEXT));
+                ui.add_space(4.0);
+                ui.label(RichText::new(desc).size(12.5).color(Palette::TEXT_SUB));
+                ui.add_space(12.0);
+                let label = "即将推出";
+                let w = text_width_est(label, 11.0) + 24.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(r, 12.0, Color32::from_white_alpha(14));
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    theme::font_medium(11.0),
+                    Palette::TEXT_SUB,
+                );
+            });
+        });
+}
+
+/// 解析 known_hosts 路径（支持环境变量覆盖）。
+fn known_hosts_file_path() -> std::path::PathBuf {
+    std::env::var_os("SUN_SHELL_KNOWN_HOSTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(known_hosts_path)
+}
+
+/// 读取 known_hosts 条目：(主机, 密钥类型, 公钥)。
+fn load_known_hosts_entries() -> Vec<(String, String, String)> {
+    let Ok(text) = std::fs::read_to_string(known_hosts_file_path()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let host = it.next().unwrap_or("");
+        let key_type = it.next().unwrap_or("");
+        let key = it.next().unwrap_or("");
+        if host.is_empty() || key_type.is_empty() || key.is_empty() {
+            continue;
+        }
+        out.push((host.to_string(), key_type.to_string(), key.to_string()));
+    }
+    out
+}
+
+/// 列出 ~/.ssh 下的密钥文件：(文件名, 大小)。
+fn load_ssh_keys() -> Vec<(String, u64)> {
+    let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if matches!(
+            name.as_str(),
+            "known_hosts" | "known_hosts.old" | "config" | "authorized_keys" | "authorized_keys2"
+        ) || name.ends_with(".old")
+        {
+            continue;
+        }
+        out.push((name, meta.len()));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 窗格标题栏的小图标按钮。
+fn pane_icon_button(ui: &mut Ui, icon: fn(&Painter, Rect, Color32), tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let t = theme::anim(ui, ("pane_icon", tooltip), resp.hovered());
+    if t > 0.0 {
+        ui.painter()
+            .rect_filled(rect, 5.0, Color32::from_white_alpha((t * 18.0) as u8));
+    }
+    icon(
+        ui.painter(),
+        rect.shrink(5.0),
+        theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t),
+    );
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
+/// 路径面包屑（文件夹图标 + 分段，点击跳转）。返回被点击的路径。
+fn breadcrumb(ui: &mut Ui, path: &str, icon: fn(&Painter, Rect, Color32)) -> Option<String> {
+    let mut clicked = None;
+    let max_w = ui.available_width().max(40.0);
+    ui.allocate_ui_with_layout(Vec2::new(max_w, 24.0), Layout::top_down(Align::Min), |ui| {
+        egui::ScrollArea::horizontal()
+            .id_salt(("crumb", ui.next_auto_id()))
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .stick_to_right(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mut segments: Vec<(String, String)> = Vec::new();
+                    if path.starts_with('/') {
+                        segments.push(("/".to_string(), "/".to_string()));
+                        let mut acc = String::new();
+                        for part in path.split('/').filter(|p| !p.is_empty()) {
+                            acc.push('/');
+                            acc.push_str(part);
+                            segments.push((part.to_string(), acc.clone()));
+                        }
+                    } else if !path.is_empty() {
+                        segments.push((path.to_string(), path.to_string()));
+                    }
+                    for (i, (name, full)) in segments.iter().enumerate() {
+                        if i > 0 {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
+                            icons::chevron_right(ui.painter(), r, Palette::TEXT_FAINT);
+                        }
+                        let is_root = name == "/";
+                        let shown = elide(name, 18);
+                        let label_w = if is_root {
+                            0.0
+                        } else {
+                            text_width_est(&shown, 12.5)
+                        };
+                        let w = 4.0 + 13.0 + if is_root { 0.0 } else { 4.0 + label_w } + 6.0;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+                        let t = theme::anim(ui, ("crumb", full.as_str()), resp.hovered());
+                        if t > 0.0 {
+                            ui.painter().rect_filled(
+                                rect,
+                                5.0,
+                                Color32::from_white_alpha((t * 16.0) as u8),
+                            );
+                        }
+                        let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t);
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.min.x + 4.0 + 6.5, rect.center().y),
+                            Vec2::splat(13.0),
+                        );
+                        icon(ui.painter(), icon_rect, color);
+                        if !is_root {
+                            ui.painter().text(
+                                Pos2::new(rect.min.x + 4.0 + 13.0 + 4.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                shown,
+                                theme::font_medium(12.5),
+                                color,
+                            );
+                        }
+                        if resp.clicked() {
+                            clicked = Some(full.clone());
+                        }
+                    }
+                });
+            });
+    });
+    clicked
+}
+
+/// 列宽：修改时间 / 大小 / 类型（名称列占剩余宽度）。
+const COL_TIME_W: f32 = 132.0;
+const COL_SIZE_W: f32 = 76.0;
+const COL_KIND_W: f32 = 84.0;
+
+/// 表格列位置（`inner` 为去掉左右 14px 边距后的内容区矩形）。
+struct TableCols {
+    name_x: f32,
+    time_x: f32,
+    size_x: f32,
+    kind_x: f32,
+    sep_time: f32,
+    sep_size: f32,
+    sep_kind: f32,
+}
+
+fn table_cols(inner: Rect) -> TableCols {
+    let sep_kind = inner.max.x - COL_KIND_W;
+    let sep_size = sep_kind - COL_SIZE_W;
+    let sep_time = sep_size - COL_TIME_W;
+    TableCols {
+        name_x: inner.min.x + 8.0,
+        time_x: sep_time + 12.0,
+        size_x: sep_size + 12.0,
+        kind_x: sep_kind + 12.0,
+        sep_time,
+        sep_size,
+        sep_kind,
+    }
+}
+
+/// 文件表格表头（名称 / 修改时间 / 大小 / 类型）：内容区底色、列分隔线、白色文字、排序箭头。
+/// 返回被点击的列（用于切换排序）。
+fn table_header(ui: &mut Ui, side: &str, sort: SortState) -> Option<SortKey> {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    // 表头底色与内容区一致（#1D2033），靠列分隔线与底线区分
+    painter.rect_filled(rect, 0.0, Palette::BG_WINDOW);
+    let inner = rect.shrink2(Vec2::new(14.0, 0.0));
+    let cols = table_cols(inner);
+    let font = theme::font_medium(13.0);
+
+    // 列分隔线 + 底线（#32364A）
+    for x in [cols.sep_time, cols.sep_size, cols.sep_kind] {
+        painter.line_segment(
+            [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
+            Stroke::new(1.0, Palette::BORDER),
+        );
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.min.x, rect.max.y - 0.5),
+            Pos2::new(rect.max.x, rect.max.y - 0.5),
+        ],
+        Stroke::new(1.0, Palette::BORDER),
+    );
+
+    let mut clicked: Option<SortKey> = None;
+    let items: [(SortKey, &str, f32, f32, f32); 4] = [
+        (
+            SortKey::Name,
+            "名称",
+            inner.min.x,
+            cols.sep_time,
+            cols.name_x,
+        ),
+        (
+            SortKey::Modified,
+            "修改时间",
+            cols.sep_time,
+            cols.sep_size,
+            cols.time_x,
+        ),
+        (
+            SortKey::Size,
+            "大小",
+            cols.sep_size,
+            cols.sep_kind,
+            cols.size_x,
+        ),
+        (
+            SortKey::Kind,
+            "类型",
+            cols.sep_kind,
+            inner.max.x,
+            cols.kind_x,
+        ),
+    ];
+    for (key, label, x0, x1, text_x) in items {
+        let hit = Rect::from_min_max(Pos2::new(x0, rect.min.y), Pos2::new(x1, rect.max.y));
+        // 用窗格标识（local / remote）区分，保证两个表头的控件 id 互不冲突
+        let resp = ui.interact(
+            hit,
+            ui.make_persistent_id(("sftp_th", side, label)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            painter.rect_filled(hit, 0.0, Color32::from_white_alpha(8));
+        }
+        painter.text(
+            Pos2::new(text_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font.clone(),
+            Palette::TEXT,
+        );
+        // 当前排序列显示升/降箭头
+        if sort.key == key {
+            let tw = text_width_est(label, 13.0);
+            let c = Pos2::new(text_x + tw + 8.0, rect.center().y);
+            let pts = if sort.asc {
+                vec![
+                    Pos2::new(c.x - 4.0, c.y + 2.5),
+                    Pos2::new(c.x + 4.0, c.y + 2.5),
+                    Pos2::new(c.x, c.y - 2.5),
+                ]
+            } else {
+                vec![
+                    Pos2::new(c.x - 4.0, c.y - 2.5),
+                    Pos2::new(c.x + 4.0, c.y - 2.5),
+                    Pos2::new(c.x, c.y + 2.5),
+                ]
+            };
+            painter.add(egui::Shape::convex_polygon(
+                pts,
+                Palette::TEXT_DIM,
+                Stroke::NONE,
+            ));
+        }
+        if resp.on_hover_text(format!("按{label}排序")).clicked() {
+            clicked = Some(key);
+        }
+    }
+    clicked
+}
+
+/// 文件表格的一行（图标 + 名称 + 修改时间 + 大小 + 类型），列位置与表头一致。
+fn file_table_row(
+    ui: &mut Ui,
+    name: &str,
+    is_dir: bool,
+    size_text: &str,
+    time_text: &str,
+    kind_text: &str,
+    selected: bool,
+) -> Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    let t = theme::anim(ui, ("file_row", name), resp.hovered());
+    let painter = ui.painter_at(rect);
+    let cols = table_cols(rect);
+    if selected {
+        painter.rect_filled(rect, 6.0, Palette::ACCENT_SOFT);
+    } else if t > 0.0 {
+        painter.rect_filled(rect, 6.0, Color32::from_white_alpha((t * 10.0) as u8));
+    }
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + 8.0 + 7.0, rect.center().y),
+        Vec2::splat(15.0),
+    );
+    if is_dir {
+        icons::folder(&painter, icon_rect, Palette::ACCENT);
+    } else {
+        icons::file(&painter, icon_rect, Palette::TEXT_SUB);
+    }
+    let name_w = (cols.sep_time - (rect.min.x + 30.0) - 8.0).max(40.0);
+    let name_max = ((name_w / 6.8).floor() as usize).max(8);
+    painter.text(
+        Pos2::new(rect.min.x + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        elide(name, name_max),
+        theme::font_medium(12.5),
+        Palette::TEXT,
+    );
+    painter.text(
+        Pos2::new(cols.time_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        time_text,
+        theme::font_medium(11.0),
+        Palette::TEXT_SUB,
+    );
+    painter.text(
+        Pos2::new(cols.size_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        size_text,
+        theme::font_medium(11.0),
+        Palette::TEXT_SUB,
+    );
+    painter.text(
+        Pos2::new(cols.kind_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        kind_text,
+        theme::font_medium(11.0),
+        Palette::TEXT_SUB,
+    );
+    resp
+}
+
+/// 本地文件修改时间格式化。
+fn format_system_time(t: std::time::SystemTime) -> String {
+    let dt: chrono::DateTime<chrono::Local> = t.into();
+    dt.format("%Y/%m/%d %H:%M").to_string()
+}
+
+/// 读取本地目录（目录在前，按名称排序）。
+fn read_local_dir(dir: &std::path::Path) -> Vec<LocalEntry> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(meta) = entry.metadata() else { continue };
+            let is_dir = meta.is_dir();
+            out.push(LocalEntry {
+                name,
+                is_dir,
+                size: if is_dir { 0 } else { meta.len() },
+                modified: meta.modified().ok(),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+fn tab_title(tab: &Tab) -> String {
+    if tab.profile.name.trim().is_empty() {
+        tab.profile.host.clone()
+    } else {
+        tab.profile.name.clone()
+    }
+}
+
+/// 密码弹窗的用户决定。
+enum PasswordDecision {
+    None,
+    Cancel,
+    Submit(String),
+}
+
+/// 密码输入弹窗：凭据不落盘，连接前若内存中没有密码则在此输入（仅保留在内存中）。
+fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordDecision {
+    let mut decision = PasswordDecision::None;
+    let modal = egui::Modal::new(Id::unique("password_modal")).show(ctx, |ui| {
+        ui.set_width(400.0);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            icons::lock(ui.painter(), rect.shrink(5.0), Palette::ACCENT_HOVER);
+            ui.add_space(4.0);
+            ui.label(theme::semibold("输入密码", 16.5, Palette::TEXT));
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "{}（{}）需要密码认证。",
+                prompt.profile.name,
+                prompt.profile.display_target()
+            ))
+            .size(13.0)
+            .color(Palette::TEXT_DIM),
+        );
+        ui.add_space(10.0);
+
+        // 密码输入框（与抽屉输入框同款：36px 高、10px 圆角、1px 描边、聚焦变强调蓝）
+        let frame = Frame::new()
+            .fill(Palette::BG_PANEL)
+            .corner_radius(10.0)
+            .inner_margin(Margin::symmetric(10, 0))
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w, 36.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let pw_id = ui.make_persistent_id("sun_password_input");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut prompt.input)
+                                .id(pw_id)
+                                .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
+                                .align(Align2::LEFT_CENTER)
+                                .password(true)
+                                .hint_text(RichText::new("密码").font(FontId::proportional(13.0)))
+                                .font(FontId::proportional(13.0))
+                                .text_color(Palette::TEXT)
+                                .desired_width(f32::INFINITY),
+                        );
+                        // 弹窗首帧是 sizing pass（不可见），聚焦请求会丢失：
+                        // 跳过 sizing pass，持续请求焦点直到真正获得。
+                        if !prompt.focus_requested && !ui.is_sizing_pass() {
+                            if resp.has_focus() {
+                                prompt.focus_requested = true;
+                            } else {
+                                ui.memory_mut(|m| m.request_focus(pw_id));
+                            }
+                        }
+                        if resp.changed() {
+                            prompt.error = None;
+                        }
+                        resp
+                    },
+                )
+                .inner
+            });
+        let rect = frame.response.rect;
+        let edit_resp = frame.inner;
+        let border = if edit_resp.has_focus() {
+            Palette::FOCUS
+        } else {
+            Palette::BORDER_INPUT
+        };
+        ui.painter()
+            .rect_stroke(rect, 10.0, Stroke::new(1.0, border), StrokeKind::Inside);
+
+        if let Some(err) = &prompt.error {
+            ui.add_space(8.0);
+            ui.label(RichText::new(err).size(12.0).color(Palette::RED));
+        }
+
+        ui.add_space(10.0);
+        let note = if prompt.profile.save_secret {
+            "密码将使用本机密钥加密后保存，不会以明文写入配置文件。"
+        } else {
+            "未勾选保存凭据：密码仅保留在本次运行的内存中。"
+        };
+        ui.label(RichText::new(note).size(11.5).color(Palette::TEXT_SUB));
+
+        ui.add_space(14.0);
+        let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(sep, 0.0, Palette::BORDER);
+        ui.add_space(10.0);
+
+        // 回车提交
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let submit =
+                action_button(ui, "连接", 88.0, 34.0, ActionKind::Primary).clicked() || enter;
+            if submit {
+                if prompt.input.is_empty() {
+                    prompt.error = Some("请输入密码".into());
+                } else {
+                    decision = PasswordDecision::Submit(prompt.input.clone());
+                }
+            }
+            if action_button(ui, "取消", 72.0, 34.0, ActionKind::Muted).clicked() {
+                decision = PasswordDecision::Cancel;
+            }
+        });
+    });
+    if matches!(decision, PasswordDecision::None) && modal.should_close() {
+        decision = PasswordDecision::Cancel;
+    }
+    decision
+}
+
+/// 主机密钥确认弹窗。返回 None 表示保持打开，Some(bool) 表示用户决定。
+fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
+    let mut decision: Option<bool> = None;
+    let modal = egui::Modal::new(Id::unique("host_key_modal")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        let accent = if prompt.mismatch { Palette::RED } else { Palette::AMBER };
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            icons::sun(ui.painter(), rect.center(), 8.0, accent, accent.gamma_multiply(0.8));
+            ui.add_space(4.0);
+            let title = if prompt.mismatch {
+                "主机密钥已变更"
+            } else {
+                "未知主机密钥"
+            };
+            ui.label(theme::semibold(title, 16.5, Palette::TEXT));
+        });
+        ui.add_space(10.0);
+
+        if prompt.mismatch {
+            ui.label(
+                RichText::new(format!(
+                    "{}:{} 的主机密钥与 known_hosts 中的记录不一致。可能存在中间人攻击，连接已被拒绝。",
+                    prompt.host, prompt.port
+                ))
+                .size(13.0)
+                .color(Palette::TEXT_DIM),
+            );
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "首次连接 {}:{}，请确认服务器指纹与管理员提供的一致：",
+                    prompt.host, prompt.port
+                ))
+                .size(13.0)
+                .color(Palette::TEXT_DIM),
+            );
+        }
+        ui.add_space(10.0);
+
+        // 指纹
+        Frame::new()
+            .fill(Palette::BG_PANEL)
+            .stroke(Stroke::new(1.0, Palette::BORDER_STRONG))
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&prompt.fingerprint)
+                            .font(FontId::new(12.5, FontFamily::Monospace))
+                            .color(Palette::TEXT),
+                    )
+                    .wrap(),
+                );
+            });
+        ui.add_space(10.0);
+
+        if prompt.mismatch {
+            ui.label(
+                RichText::new(
+                    "如果确认服务器重装或更换了密钥，请先手动删除 ~/.ssh/known_hosts 中对应条目，再重新连接。",
+                )
+                .size(12.0)
+                .color(Palette::TEXT_SUB),
+            );
+        } else {
+            ui.label(
+                RichText::new("接受后会把该指纹写入 ~/.ssh/known_hosts，用于后续连接校验。")
+                    .size(12.0)
+                    .color(Palette::TEXT_SUB),
+            );
+        }
+
+        ui.add_space(14.0);
+        let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(sep, 0.0, Palette::BORDER);
+        ui.add_space(10.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if prompt.mismatch {
+                if action_button(ui, "知道了", 92.0, 34.0, ActionKind::Primary).clicked() {
+                    decision = Some(false);
+                }
+            } else {
+                if action_button(ui, "接受并保存", 104.0, 34.0, ActionKind::Primary).clicked() {
+                    decision = Some(true);
+                }
+                if action_button(ui, "拒绝", 72.0, 34.0, ActionKind::Muted).clicked() {
+                    decision = Some(false);
+                }
+            }
+        });
+    });
+
+    if decision.is_none() && modal.should_close() {
+        decision = Some(false);
+    }
+    decision
+}
+
+// ----------------------------------------------------------------------
+// 小工具
+// ----------------------------------------------------------------------
+
+fn elide(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else if max_chars <= 1 {
+        "…".to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 按钮类型。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    /// 主按钮（强调蓝）。
+    Primary,
+    /// 次级按钮（灰蓝）。
+    Muted,
+    /// 禁用态（灰蓝底 + 占位符灰文字，不响应悬停）。
+    Disabled,
+    /// 描边按钮（透明底 + 1px 描边，悬停出现浅底）。
+    Outline,
+}
+
+/// 自绘按钮：支持悬停过渡动画与自定义圆角（egui 内置 Button 的 hover 颜色不可控）。
+pub fn action_button_radius(
+    ui: &mut Ui,
+    text: &str,
+    width: f32,
+    height: f32,
+    kind: ActionKind,
+    radius: f32,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let enabled = ui.is_enabled() && kind != ActionKind::Disabled;
+    let _ = enabled;
+    let t = theme::anim(
+        ui,
+        ("action_btn", text, kind == ActionKind::Primary),
+        resp.hovered() && enabled,
+    );
+    let painter = ui.painter_at(rect);
+    match kind {
+        ActionKind::Disabled => {
+            painter.rect_filled(rect, radius, Palette::BG_BTN_MUTED);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                theme::font_medium(13.5),
+                Palette::PLACEHOLDER,
+            );
+        }
+        ActionKind::Outline => {
+            if t > 0.0 {
+                painter.rect_filled(rect, radius, Color32::from_white_alpha((t * 12.0) as u8));
+            }
+            let border = theme::lerp_color(
+                Palette::BORDER_INPUT,
+                Color32::from_rgb(0x5C, 0x61, 0x7C),
+                t,
+            );
+            painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+            let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                theme::font_medium(13.0),
+                color,
+            );
+        }
+        ActionKind::Primary | ActionKind::Muted => {
+            let (base, hover) = if kind == ActionKind::Primary {
+                (Palette::ACCENT, Palette::ACCENT_HOVER)
+            } else {
+                (Palette::BG_BTN_MUTED, Color32::from_rgb(0x3C, 0x41, 0x59))
+            };
+            let mut fill = theme::lerp_color(base, hover, t);
+            if resp.is_pointer_button_down_on() {
+                fill = theme::lerp_color(fill, Color32::BLACK, 0.12);
+            }
+            painter.rect_filled(rect, radius, fill);
+            let color = if enabled {
+                Color32::WHITE
+            } else {
+                Palette::TEXT_FAINT
+            };
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                theme::font_medium(13.5),
+                color,
+            );
+        }
+    }
+    resp
+}
+
+/// 默认 8px 圆角的按钮。
+pub fn action_button(
+    ui: &mut Ui,
+    text: &str,
+    width: f32,
+    height: f32,
+    kind: ActionKind,
+) -> Response {
+    action_button_radius(ui, text, width, height, kind, 8.0)
+}
+
+fn small_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+    let w = text_width_est(text, 12.0) + 20.0;
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), sense);
+    let t = theme::anim(ui, ("small_btn", text), resp.hovered() && enabled);
+    let painter = ui.painter_at(rect);
+    let bg = if enabled {
+        theme::lerp_color(
+            Color32::from_white_alpha(16),
+            Color32::from_white_alpha(30),
+            t,
+        )
+    } else {
+        Color32::from_white_alpha(8)
+    };
+    painter.rect_filled(rect, 6.0, bg);
+    let color = if enabled {
+        theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t)
+    } else {
+        Palette::TEXT_FAINT
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        theme::font_medium(12.0),
+        color,
+    );
+    resp
+}
+
+/// 把 egui 截图编码为 PNG 写入磁盘。
+///
+/// macOS 下应用采用全尺寸内容视图，原生红绿灯由 AppKit 绘制在 egui 画布之上，
+/// egui 截图取不到这部分像素；这里按相同几何位置把红绿灯合成进截图，使截图与真实窗口一致。
+fn save_screenshot(image: &egui::ColorImage, path: &str, screen_w: f32) -> Result<Value, String> {
+    let width = image.width() as u32;
+    let height = image.height() as u32;
+    let mut raw = image.as_raw().to_vec();
+    #[cfg(target_os = "macos")]
+    {
+        let scale = width as f32 / screen_w.max(1.0);
+        let cy = (TOP_BAR_H / 2.0) * scale;
+        let r = 6.0 * scale;
+        // 与 set_traffic_lights_position(left_margin = 16) 对应：关闭 / 最小化 / 缩放。
+        let lights = [
+            (22.0_f32, 0xFF_u8, 0x5F_u8, 0x57_u8),
+            (42.0, 0xFE, 0xBC, 0x2E),
+            (62.0, 0x28, 0xC8, 0x40),
+        ];
+        for (cx_pt, cr, cg, cb) in lights {
+            let cx = cx_pt * scale;
+            let x0 = (cx - r - 1.0).floor().max(0.0) as i32;
+            let x1 = (cx + r + 1.0).ceil().min(width as f32) as i32;
+            let y0 = (cy - r - 1.0).floor().max(0.0) as i32;
+            let y1 = (cy + r + 1.0).ceil().min(height as f32) as i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let dx = x as f32 + 0.5 - cx;
+                    let dy = y as f32 + 0.5 - cy;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let a = (r + 0.5 - d).clamp(0.0, 1.0);
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    // 轻微边缘压暗，模拟 macOS 按钮的描边质感
+                    let edge = (d / r).clamp(0.0, 1.0);
+                    let shade = 1.0 - 0.10 * edge.powi(4);
+                    let (sr, sg, sb) = (
+                        (cr as f32 * shade) as u8,
+                        (cg as f32 * shade) as u8,
+                        (cb as f32 * shade) as u8,
+                    );
+                    let idx = ((y as u32 * width + x as u32) * 4) as usize;
+                    let blend =
+                        |dst: u8, src: u8| (dst as f32 * (1.0 - a) + src as f32 * a).round() as u8;
+                    raw[idx] = blend(raw[idx], sr);
+                    raw[idx + 1] = blend(raw[idx + 1], sg);
+                    raw[idx + 2] = blend(raw[idx + 2], sb);
+                    raw[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    let _ = screen_w;
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    image::save_buffer(path, &raw, width, height, image::ColorType::Rgba8)
+        .map_err(|e| format!("保存截图失败: {e}"))?;
+    Ok(json!({ "path": path, "width": width, "height": height }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elides() {
+        assert_eq!(elide("hello", 10), "hello");
+        assert_eq!(elide("hello world", 5), "hell…");
+    }
+
+    #[test]
+    fn validates_mcp_ssh_ports() {
+        assert_eq!(validate_ssh_port(&json!(1)).unwrap(), 1);
+        assert_eq!(validate_ssh_port(&json!(65535)).unwrap(), 65535);
+        assert!(validate_ssh_port(&json!(0)).is_err());
+        assert!(validate_ssh_port(&json!(65536)).is_err());
+        assert!(validate_ssh_port(&json!("22")).is_err());
+    }
+
+    #[test]
+    fn add_profile_supports_switching_auth_methods() {
+        let created = build_profile_from_args(
+            None,
+            &json!({
+                "name": "box",
+                "host": "10.0.0.8",
+                "username": "ops",
+                "key_path": "~/.ssh/id_ed25519",
+                "passphrase": "kp"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            created.auth,
+            AuthMethod::PrivateKey {
+                key_path: "~/.ssh/id_ed25519".into(),
+                passphrase: Some("kp".into())
+            }
+        );
+
+        let switched_to_pw = build_profile_from_args(
+            Some(created.clone()),
+            &json!({
+                "id": created.id,
+                "host": "10.0.0.8",
+                "auth": "password",
+                "password": "secret"
+            }),
+        )
+        .unwrap();
+        assert_eq!(switched_to_pw.auth, AuthMethod::Password);
+        assert_eq!(switched_to_pw.password.as_deref(), Some("secret"));
+        assert_eq!(switched_to_pw.username, "ops");
+
+        let switched_back_to_key = build_profile_from_args(
+            Some(switched_to_pw),
+            &json!({
+                "host": "10.0.0.8",
+                "auth": "private_key",
+                "key_path": "/tmp/id_rsa"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            switched_back_to_key.auth,
+            AuthMethod::PrivateKey {
+                key_path: "/tmp/id_rsa".into(),
+                passphrase: None
+            }
+        );
+        assert_eq!(switched_back_to_key.password, None);
+
+        assert!(build_profile_from_args(
+            None,
+            &json!({ "host": "10.0.0.8", "auth": "password", "key_path": "~/.ssh/id_ed25519" })
+        )
+        .is_err());
+        assert!(build_profile_from_args(
+            None,
+            &json!({ "host": "10.0.0.8", "auth": "private_key" })
+        )
+        .is_err());
+        assert!(
+            build_profile_from_args(None, &json!({ "host": "10.0.0.8", "auth": "gssapi" }))
+                .is_err()
+        );
+    }
+}

@@ -1,0 +1,351 @@
+//! SFTP 状态模型：处理 SFTP 任务回传的事件，维护远端目录状态（供 SFTP 双栏页面使用）。
+
+use sun_core::sftp::{
+    basename, parent_remote, RemoteEntry, SftpCommand, SftpEvent, SftpRequest, SftpResponse,
+};
+
+/// 传输进度。
+#[derive(Clone, Debug)]
+pub struct Progress {
+    pub label: String,
+    pub done: u64,
+    pub total: u64,
+}
+
+/// 远端 SFTP 面板状态。
+pub struct SftpPanel {
+    pub cwd: String,
+    pub entries: Vec<RemoteEntry>,
+    pub selected: Option<usize>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub op_error: Option<String>,
+    pub progress: Option<Progress>,
+    pub status: Option<String>,
+    /// 成功或失败的文件操作序号，供控制接口判断操作是否完成。
+    pub op_seq: u64,
+    /// 是否有文件操作正在执行，避免控制接口并发提交多个操作。
+    pub operation_pending: bool,
+    /// 完成的目录列表序号，供控制接口等待刷新结果。
+    pub list_seq: u64,
+    /// 下一个分配给 SFTP 命令的请求序号（0 保留给启动初始化）。
+    next_req_id: u64,
+    /// 当前正在等待响应的目录列表请求序号。
+    pub pending_list_id: Option<u64>,
+    /// 当前正在等待响应的文件操作请求序号。
+    pub pending_op_id: Option<u64>,
+}
+
+impl Default for SftpPanel {
+    fn default() -> Self {
+        SftpPanel {
+            cwd: "/".into(),
+            entries: Vec::new(),
+            selected: None,
+            loading: false,
+            error: None,
+            op_error: None,
+            progress: None,
+            status: None,
+            op_seq: 0,
+            operation_pending: false,
+            list_seq: 0,
+            next_req_id: 1,
+            pending_list_id: None,
+            pending_op_id: None,
+        }
+    }
+}
+
+impl SftpPanel {
+    /// 是否有目录列表或文件操作正在执行。
+    pub fn is_busy(&self) -> bool {
+        self.loading || self.operation_pending
+    }
+
+    /// 标记 SFTP 会话启动时的自动初始化（请求序号 0）。
+    pub fn begin_init(&mut self) {
+        self.pending_list_id = Some(0);
+        self.loading = true;
+        self.error = None;
+    }
+
+    /// 为即将发送的 SFTP 命令分配请求序号并更新待处理状态。
+    pub fn prepare_command(&mut self, command: SftpCommand) -> SftpRequest {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        if command.is_listing() {
+            self.pending_list_id = Some(id);
+            self.loading = true;
+            self.error = None;
+        } else {
+            self.pending_op_id = Some(id);
+            self.operation_pending = true;
+            self.error = None;
+            self.op_error = None;
+            self.progress = None;
+        }
+        SftpRequest { id, command }
+    }
+
+    /// 命令发送失败时清理对应请求状态。
+    pub fn fail_command(&mut self, id: u64, is_listing: bool, error: String) {
+        if is_listing {
+            if self.pending_list_id == Some(id) {
+                self.pending_list_id = None;
+                self.loading = false;
+            }
+        } else {
+            if self.pending_op_id == Some(id) {
+                self.pending_op_id = None;
+                self.operation_pending = false;
+            }
+            self.progress = None;
+            self.status = None;
+            self.op_error = Some(error.clone());
+        }
+        self.error = Some(error);
+    }
+
+    /// 处理来自 SFTP 任务的响应；必要时返回一个后续命令（如刷新目录）。
+    pub fn handle_response(&mut self, resp: SftpResponse) -> Option<SftpCommand> {
+        let id = resp.id;
+        match resp.event {
+            SftpEvent::Ready { home } => {
+                if self.pending_list_id.is_none_or(|p| p == id) {
+                    self.cwd = home;
+                    self.loading = true;
+                    self.error = None;
+                }
+                None
+            }
+            SftpEvent::Listed { path, entries } => {
+                if self.pending_list_id.is_some_and(|p| p != id) {
+                    return None;
+                }
+                self.pending_list_id = None;
+                self.list_seq = self.list_seq.wrapping_add(1);
+                self.cwd = path;
+                self.entries = entries;
+                self.selected = None;
+                self.loading = false;
+                self.error = None;
+                None
+            }
+            SftpEvent::Downloaded { remote, .. } => {
+                if self.pending_op_id.is_some_and(|p| p != id) {
+                    return None;
+                }
+                self.pending_op_id = None;
+                self.op_seq = self.op_seq.wrapping_add(1);
+                self.operation_pending = false;
+                self.progress = None;
+                self.status = Some(format!("已下载 {}", basename(&remote)));
+                None
+            }
+            SftpEvent::Uploaded { name, .. } => {
+                if self.pending_op_id.is_some_and(|p| p != id) {
+                    return None;
+                }
+                self.pending_op_id = None;
+                self.op_seq = self.op_seq.wrapping_add(1);
+                self.operation_pending = false;
+                self.progress = None;
+                self.status = Some(format!("已上传 {name}"));
+                Some(SftpCommand::List {
+                    path: self.cwd.clone(),
+                })
+            }
+            SftpEvent::Deleted { path } => {
+                if self.pending_op_id.is_some_and(|p| p != id) {
+                    return None;
+                }
+                self.pending_op_id = None;
+                self.op_seq = self.op_seq.wrapping_add(1);
+                self.operation_pending = false;
+                self.status = Some(format!("已删除 {}", basename(&path)));
+                if path == self.cwd {
+                    // 当前目录被删除：回到父目录。
+                    let parent = parent_remote(&path);
+                    self.cwd = parent.clone();
+                    Some(SftpCommand::List { path: parent })
+                } else {
+                    Some(SftpCommand::List {
+                        path: self.cwd.clone(),
+                    })
+                }
+            }
+            SftpEvent::Mkdir { path } => {
+                if self.pending_op_id.is_some_and(|p| p != id) {
+                    return None;
+                }
+                self.pending_op_id = None;
+                self.op_seq = self.op_seq.wrapping_add(1);
+                self.operation_pending = false;
+                self.status = Some(format!("已创建 {}", basename(&path)));
+                Some(SftpCommand::List {
+                    path: self.cwd.clone(),
+                })
+            }
+            SftpEvent::Renamed { to, .. } => {
+                if self.pending_op_id.is_some_and(|p| p != id) {
+                    return None;
+                }
+                self.pending_op_id = None;
+                self.op_seq = self.op_seq.wrapping_add(1);
+                self.operation_pending = false;
+                self.status = Some(format!("已重命名为 {}", basename(&to)));
+                Some(SftpCommand::List {
+                    path: self.cwd.clone(),
+                })
+            }
+            SftpEvent::Progress { label, done, total } => {
+                if self.pending_op_id.is_none_or(|p| p == id) {
+                    self.progress = Some(Progress { label, done, total });
+                }
+                None
+            }
+            SftpEvent::Error { message, operation } => {
+                if operation {
+                    if self.pending_op_id.is_some_and(|p| p != id) {
+                        return None;
+                    }
+                    self.pending_op_id = None;
+                    self.op_seq = self.op_seq.wrapping_add(1);
+                    self.operation_pending = false;
+                    self.op_error = Some(message.clone());
+                    self.progress = None;
+                } else {
+                    if self.pending_list_id.is_some_and(|p| p != id) {
+                        return None;
+                    }
+                    self.pending_list_id = None;
+                    self.loading = false;
+                }
+                self.error = Some(message);
+                None
+            }
+        }
+    }
+}
+
+/// 人类可读的文件大小。
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Unix 时间戳 → 本地时间字符串。
+pub fn format_time(ts: u32) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(ts as i64, 0).single() {
+        Some(dt) => dt.format("%Y/%m/%d %H:%M").to_string(),
+        None => "-".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_sizes() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(1024 * 1024 * 3 / 2), "1.5 MB");
+    }
+
+    #[test]
+    fn listing_and_operation_sequences_are_independent() {
+        let mut panel = SftpPanel::default();
+        panel.handle_response(SftpResponse {
+            id: 0,
+            event: SftpEvent::Listed {
+                path: "/home/user".into(),
+                entries: Vec::new(),
+            },
+        });
+        assert_eq!(panel.list_seq, 1);
+        assert_eq!(panel.op_seq, 0);
+
+        panel.handle_response(SftpResponse {
+            id: 0,
+            event: SftpEvent::Error {
+                message: "目录读取失败".into(),
+                operation: false,
+            },
+        });
+        assert_eq!(panel.op_seq, 0);
+
+        panel.handle_response(SftpResponse {
+            id: 1,
+            event: SftpEvent::Error {
+                message: "上传失败".into(),
+                operation: true,
+            },
+        });
+        assert_eq!(panel.op_seq, 1);
+        assert_eq!(panel.op_error.as_deref(), Some("上传失败"));
+    }
+
+    #[test]
+    fn stale_responses_are_ignored_and_fail_command_resets_state() {
+        let mut panel = SftpPanel::default();
+        let req1 = panel.prepare_command(SftpCommand::List {
+            path: "/old".into(),
+        });
+        assert_eq!(req1.id, 1);
+        assert!(panel.is_busy());
+
+        let req2 = panel.prepare_command(SftpCommand::List {
+            path: "/new".into(),
+        });
+        assert_eq!(req2.id, 2);
+
+        // 旧请求响应到达不应提前结束 loading 或覆盖目录。
+        panel.handle_response(SftpResponse {
+            id: req1.id,
+            event: SftpEvent::Listed {
+                path: "/old".into(),
+                entries: Vec::new(),
+            },
+        });
+        assert!(panel.loading);
+        assert_eq!(panel.list_seq, 0);
+
+        panel.handle_response(SftpResponse {
+            id: req2.id,
+            event: SftpEvent::Listed {
+                path: "/new".into(),
+                entries: Vec::new(),
+            },
+        });
+        assert!(!panel.loading);
+        assert_eq!(panel.list_seq, 1);
+        assert_eq!(panel.cwd, "/new");
+
+        let op_req = panel.prepare_command(SftpCommand::Mkdir {
+            parent: "/new".into(),
+            name: "dir".into(),
+        });
+        assert!(panel.operation_pending);
+        assert!(panel.is_busy());
+        panel.fail_command(op_req.id, false, "通道关闭".into());
+        assert!(!panel.operation_pending);
+        assert!(!panel.is_busy());
+        assert_eq!(panel.op_error.as_deref(), Some("通道关闭"));
+    }
+}
