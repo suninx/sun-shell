@@ -1,6 +1,6 @@
 //! MCP 服务配置、工具目录与本地客户端自动配置。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -17,6 +17,48 @@ fn default_port() -> u16 {
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PolicyMode {
+    #[default]
+    Confirm,
+    Deny,
+    ReadOnly,
+    Until(i64),
+    Allow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HostPolicy {
+    pub mode: PolicyMode,
+    pub blocked: BTreeSet<String>,
+}
+
+impl HostPolicy {
+    /// true 表示必须由本机用户确认。超时后拒绝，不回退到全局免确认。
+    pub fn requires_confirmation(&self, tool: &str, now: i64) -> Result<bool, String> {
+        let capability = match tool {
+            "sftp_mkdir" => "sftp_upload",
+            "sftp_rename" => "sftp_delete",
+            other => other,
+        };
+        if self.blocked.contains(capability) {
+            return Err(format!("主机策略已禁用 {capability}"));
+        }
+        match self.mode {
+            PolicyMode::Deny => Err("主机策略禁止 MCP 操作".into()),
+            PolicyMode::Until(end) if now >= end => Err("主机限时授权已到期".into()),
+            PolicyMode::ReadOnly
+                if matches!(tool, "connect" | "open_sftp" | "sftp_connect" | "focus_tab") =>
+            {
+                Ok(true)
+            }
+            PolicyMode::ReadOnly if !is_tool_read_only(tool) => Err("主机仅允许只读操作".into()),
+            PolicyMode::Confirm => Ok(true),
+            _ => Ok(false),
+        }
+    }
 }
 
 /// 持久化在 `config_dir()/mcp.json` 中的 MCP 设置。
@@ -40,6 +82,10 @@ pub struct McpSettings {
     /// 被用户勾选停用的 MCP 工具名集合。
     #[serde(default)]
     pub disabled_tools: BTreeSet<String>,
+    #[serde(default)]
+    pub host_policies: BTreeMap<String, HostPolicy>,
+    #[serde(default)]
+    pub group_policies: BTreeMap<String, HostPolicy>,
 }
 
 impl Default for McpSettings {
@@ -51,6 +97,8 @@ impl Default for McpSettings {
             allow_terminal_input: true,
             allow_remote_write: true,
             disabled_tools: BTreeSet::new(),
+            host_policies: BTreeMap::new(),
+            group_policies: BTreeMap::new(),
         }
     }
 }
@@ -85,8 +133,21 @@ impl McpSettings {
                 .with_context(|| format!("创建目录失败: {}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self).context("序列化 MCP 设置失败")?;
-        std::fs::write(path, format!("{body}\n"))
+        write_atomic(path, format!("{body}\n").as_bytes())
             .with_context(|| format!("写入 MCP 设置失败: {}", path.display()))
+    }
+
+    pub fn policy(&self, p: &crate::config::Profile) -> Option<&HostPolicy> {
+        if let Some(policy) = self.host_policies.get(&p.id) {
+            return Some(policy);
+        }
+        let mut group = crate::config::normalize_group(p.group.as_deref()?);
+        loop {
+            if let Some(policy) = self.group_policies.get(&group) {
+                return Some(policy);
+            }
+            group = crate::config::group_parent(&group)?;
+        }
     }
 
     pub fn is_tool_enabled(&self, name: &str) -> bool {
@@ -122,6 +183,7 @@ impl McpSettings {
     /// 把 GUI 控制命令映射到对应的 MCP 工具名。
     pub fn map_control_cmd_to_tool(cmd: &str) -> Option<&'static str> {
         match cmd {
+            "sftp_home" => Some("sftp_list"),
             "screen" => Some("get_screen"),
             "input" => Some("send_input"),
             "sftp_toggle" => Some("open_sftp"),

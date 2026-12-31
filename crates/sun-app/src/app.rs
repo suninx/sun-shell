@@ -39,6 +39,8 @@ use crate::sftp_panel::SftpPanel;
 use crate::terminal_view::TerminalView;
 use crate::theme::{self, Palette, TERM_THEMES};
 
+mod policy;
+
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 /// 顶栏高度（含 macOS 红绿灯所在区域）。
 const TOP_BAR_H: f32 = 48.0;
@@ -160,17 +162,6 @@ struct HostKeyPrompt {
     mismatch: bool,
 }
 
-enum McpAuthAction {
-    AuthorizeOnly {
-        reply: std::sync::mpsc::Sender<Result<Value, String>>,
-    },
-    Execute {
-        cmd: String,
-        args: Value,
-        reply: std::sync::mpsc::Sender<Result<Value, String>>,
-    },
-}
-
 /// 关闭 Brave 模式时，对非只读 MCP 工具弹出的交互授权请求。
 struct McpAuthPrompt {
     tool: String,
@@ -180,7 +171,7 @@ struct McpAuthPrompt {
     target_tab_id: Option<Uuid>,
     target_tab_name: Option<String>,
     args_pretty: String,
-    action: Option<McpAuthAction>,
+    call: control::ControlCall,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,6 +328,7 @@ enum TabClick {
 enum McpSubTab {
     Server,
     Tools,
+    Policies,
     Audit,
 }
 
@@ -394,6 +386,7 @@ pub struct SunApp {
     host_key_prompt: Option<HostKeyPrompt>,
     host_key_queue: VecDeque<HostKeyPrompt>,
     mcp_auth_prompt: Option<McpAuthPrompt>,
+    listing_grants: std::collections::BTreeMap<u64, (Uuid, u64)>,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     mcp_pending_connect_brave: BTreeSet<u64>,
@@ -745,6 +738,7 @@ impl SunApp {
             host_key_prompt: None,
             host_key_queue: VecDeque::new(),
             mcp_auth_prompt: None,
+            listing_grants: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             mcp_pending_connect_brave: BTreeSet::new(),
@@ -3472,6 +3466,11 @@ impl SunApp {
                         {
                             self.mcp_sub_tab = McpSubTab::Tools;
                         }
+                        if mcp_pill_tab(ui, "主机权限", self.mcp_sub_tab == McpSubTab::Policies)
+                            .clicked()
+                        {
+                            self.mcp_sub_tab = McpSubTab::Policies;
+                        }
                         if mcp_pill_tab(ui, &audit_tab_label, self.mcp_sub_tab == McpSubTab::Audit)
                             .clicked()
                         {
@@ -3500,6 +3499,7 @@ impl SunApp {
         match self.mcp_sub_tab {
             McpSubTab::Server => self.mcp_server_tab(ui),
             McpSubTab::Tools => self.mcp_tools_tab(ui),
+            McpSubTab::Policies => self.policy_ui(ui),
             McpSubTab::Audit => self.mcp_audit_tab(ui),
         }
     }
@@ -5179,6 +5179,7 @@ impl SunApp {
         client_label: &str,
     ) -> Result<Value, String> {
         self.check_access(cmd, args)?;
+        self.host_decision(cmd, args)?;
         if cmd != "state" {
             let bypass = self.is_tab_brave(cmd, args);
             if !bypass {
@@ -5214,7 +5215,7 @@ impl SunApp {
             }
         }
         match cmd {
-            "state" => Ok(self.state_json()),
+            "state" => Ok(self.client_state(conn_id)),
 
             "connect" => {
                 let target = args
@@ -5573,6 +5574,8 @@ impl SunApp {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| sess.panel.cwd.clone());
                 dispatch_sftp_session(sess, SftpCommand::List { path: path.clone() })?;
+                self.listing_grants
+                    .insert(conn_id, (sess.id, sess.panel.list_seq.wrapping_add(1)));
                 Ok(json!({ "requested": path }))
             }
 
@@ -5869,121 +5872,81 @@ impl SunApp {
         while let Ok(call) = server.calls.try_recv() {
             calls.push(call);
         }
-        for mut call in calls {
-            if let Err(e) = self.check_access(&call.cmd, &call.args) {
+        for call in calls {
+            self.dispatch_call(ctx, call);
+        }
+    }
+
+    fn dispatch_call(&mut self, ctx: &egui::Context, mut call: control::ControlCall) {
+        // 桥接进程的预检仅检查开关。实际权限判断在绑定目标后进行，所有传输一致。
+        if call.cmd == "_mcp_authorize" {
+            let tool = call.args["tool"].as_str().unwrap_or_default();
+            let result = self
+                .check_access(tool, &call.args["args"])
+                .and_then(|_| self.mcp_settings.check_tool_allowed(tool));
+            let _ = call.reply.send(result.map(|_| json!({"preflight":true})));
+            return;
+        }
+        if call.args.is_null() {
+            call.args = json!({});
+        }
+        if !call.args.is_object() {
+            let _ = call.reply.send(Err("控制参数必须为对象".into()));
+            return;
+        }
+        let target = self.resolve_target_tab(&call.cmd, &call.args);
+        if let Some((id, _, _)) = &target {
+            call.args["tab_id"] = json!(id);
+        }
+        if call.cmd.starts_with("sftp_") && call.args.get("sftp_id").is_none() {
+            if let Some(sess) = &self.sftp_session {
+                call.args["sftp_id"] = json!(sess.id);
+            }
+        }
+        let tool = policy::tool_name(&call.cmd, &call.args).to_string();
+        let decision = self
+            .check_access(&call.cmd, &call.args)
+            .and_then(|_| self.mcp_settings.check_tool_allowed(&tool))
+            .and_then(|_| self.host_decision(&call.cmd, &call.args));
+        let requires = match decision {
+            Err(e) => {
                 let _ = call.reply.send(Err(e));
-                continue;
+                return;
             }
-            if let Some((id, _, _)) = self.resolve_target_tab(&call.cmd, &call.args) {
-                if call.args.is_null() {
-                    call.args = json!({});
-                }
-                if let Some(obj) = call.args.as_object_mut() {
-                    obj.insert("tab_id".into(), json!(id));
-                }
+            Ok(Some(ask)) => ask,
+            Ok(None) => {
+                !self.is_tab_brave(&call.cmd, &call.args)
+                    && self.mcp_settings.needs_authorization(&tool)
             }
-            if call.cmd == "_mcp_authorize" {
-                let tool = call
-                    .args
-                    .get("tool")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                let raw_args = call.args.get("args").cloned().unwrap_or(Value::Null);
-                if let Err(e) = self.check_access(&tool, &raw_args) {
-                    let _ = call.reply.send(Err(e));
-                    continue;
-                }
-                let win_brave = self.is_tab_brave(&tool, &raw_args);
-                if win_brave {
-                    if self.mcp_settings.disabled_tools.contains(&tool) {
-                        let _ = call
-                            .reply
-                            .send(Err(format!("工具 {tool} 已在 Sun Shell MCP 设置中停用")));
-                        continue;
-                    }
-                    let _ = call.reply.send(Ok(json!({ "approved": true })));
-                    continue;
-                }
-                if let Err(e) = self.mcp_settings.check_tool_allowed(&tool) {
-                    let _ = call.reply.send(Err(e));
-                    continue;
-                }
-                if !self.mcp_settings.needs_authorization(&tool) {
-                    let _ = call.reply.send(Ok(json!({ "approved": true })));
-                    continue;
-                }
-                let description = call
-                    .args
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let target_tab = self.resolve_target_tab(&tool, &raw_args);
-                let args_pretty = serde_json::to_string_pretty(&redact_audit_value(&raw_args))
-                    .unwrap_or_else(|_| raw_args.to_string());
-                self.mcp_auth_queue.push_back(McpAuthPrompt {
-                    tool,
-                    description,
-                    client_label: call.client_label,
-                    conn_id: call.conn_id,
-                    target_tab_id: target_tab.as_ref().map(|(id, _, _)| *id),
-                    target_tab_name: target_tab.map(|(_, name, _)| name),
-                    args_pretty,
-                    action: Some(McpAuthAction::AuthorizeOnly { reply: call.reply }),
-                });
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
-                ctx.request_repaint();
-                continue;
-            }
-
-            if call.cmd != "state" {
-                let win_brave = self.is_tab_brave(&call.cmd, &call.args);
-                if !win_brave {
-                    if let Err(e) = self.mcp_settings.check_control_cmd(&call.cmd) {
-                        let _ = call.reply.send(Err(e));
-                        continue;
-                    }
-                }
-                if !call.internal && !win_brave {
-                    if let Some(tool_name) = McpSettings::map_control_cmd_to_tool(&call.cmd) {
-                        if self.mcp_settings.needs_authorization(tool_name) {
-                            let description = MCP_TOOLS
-                                .iter()
-                                .find(|t| t.name == tool_name)
-                                .map(|t| t.description)
-                                .unwrap_or("")
-                                .to_string();
-                            let target_tab = self.resolve_target_tab(tool_name, &call.args);
-                            let args_pretty =
-                                serde_json::to_string_pretty(&redact_audit_value(&call.args))
-                                    .unwrap_or_else(|_| call.args.to_string());
-                            self.mcp_auth_queue.push_back(McpAuthPrompt {
-                                tool: tool_name.to_string(),
-                                description,
-                                client_label: call.client_label,
-                                conn_id: call.conn_id,
-                                target_tab_id: target_tab.as_ref().map(|(id, _, _)| *id),
-                                target_tab_name: target_tab.map(|(_, name, _)| name),
-                                args_pretty,
-                                action: Some(McpAuthAction::Execute {
-                                    cmd: call.cmd,
-                                    args: call.args,
-                                    reply: call.reply,
-                                }),
-                            });
-                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                                egui::UserAttentionType::Informational,
-                            ));
-                            ctx.request_repaint();
-                            continue;
-                        }
-                    }
-                }
-            }
-
+        };
+        if requires {
+            let profile = self.policy_profile(&call.cmd, &call.args);
+            let target_tab_name = profile
+                .map(|p| format!("{} · {}", p.name, p.display_target()))
+                .or_else(|| target.as_ref().map(|v| v.1.clone()));
+            let description = MCP_TOOLS
+                .iter()
+                .find(|t| t.name == tool)
+                .map(|t| t.description)
+                .unwrap_or("")
+                .to_string();
+            let args_pretty =
+                serde_json::to_string_pretty(&redact_audit_value(&call.args)).unwrap_or_default();
+            self.mcp_auth_queue.push_back(McpAuthPrompt {
+                tool,
+                description,
+                client_label: call.client_label.clone(),
+                conn_id: call.conn_id,
+                target_tab_id: target.map(|v| v.0),
+                target_tab_name,
+                args_pretty,
+                call,
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+            ctx.request_repaint();
+        } else {
             self.execute_control_call(
                 ctx,
                 call.cmd,
@@ -6005,6 +5968,14 @@ impl SunApp {
         reply: std::sync::mpsc::Sender<Result<Value, String>>,
     ) {
         if let Err(e) = self.check_access(&cmd, &args) {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        if let Err(e) = self
+            .mcp_settings
+            .check_tool_allowed(policy::tool_name(&cmd, &args))
+            .and_then(|_| self.host_decision(&cmd, &args))
+        {
             let _ = reply.send(Err(e));
             return;
         }
@@ -6030,37 +6001,22 @@ impl SunApp {
         let _ = reply.send(res);
     }
 
-    fn complete_mcp_auth(&mut self, ctx: &egui::Context, mut prompt: McpAuthPrompt, allow: bool) {
-        let Some(action) = prompt.action.take() else {
+    fn complete_mcp_auth(&mut self, ctx: &egui::Context, prompt: McpAuthPrompt, allow: bool) {
+        let call = prompt.call;
+        if !allow {
+            let _ = call
+                .reply
+                .send(Err(format!("用户拒绝执行 MCP 工具: {}", prompt.tool)));
             return;
-        };
-        if allow {
-            match action {
-                McpAuthAction::AuthorizeOnly { reply } => {
-                    let _ = reply.send(Ok(json!({ "approved": true })));
-                }
-                McpAuthAction::Execute { cmd, args, reply } => {
-                    self.execute_control_call(
-                        ctx,
-                        cmd,
-                        args,
-                        prompt.conn_id,
-                        prompt.client_label,
-                        reply,
-                    );
-                }
-            }
-        } else {
-            let err = Err(format!("用户拒绝执行 MCP 工具: {}", prompt.tool));
-            match action {
-                McpAuthAction::AuthorizeOnly { reply } => {
-                    let _ = reply.send(err);
-                }
-                McpAuthAction::Execute { reply, .. } => {
-                    let _ = reply.send(err);
-                }
-            }
         }
+        self.execute_control_call(
+            ctx,
+            call.cmd,
+            call.args,
+            call.conn_id,
+            call.client_label,
+            call.reply,
+        );
     }
 
     fn resolve_mcp_auth(&mut self, ctx: &egui::Context, decision: McpAuthDecision) {
@@ -6104,32 +6060,21 @@ impl SunApp {
     }
 
     fn approve_tab_pending_mcp_auth(&mut self, ctx: egui::Context, tab_id: Uuid) {
-        if self
-            .mcp_auth_prompt
-            .as_ref()
-            .is_some_and(|p| p.target_tab_id == Some(tab_id))
-        {
-            if let Some(prompt) = self.mcp_auth_prompt.take() {
-                self.complete_mcp_auth(&ctx, prompt, true);
-            }
-        }
-        let mut remaining = VecDeque::new();
-        while let Some(prompt) = self.mcp_auth_queue.pop_front() {
-            if prompt.target_tab_id == Some(tab_id) {
-                self.complete_mcp_auth(&ctx, prompt, true);
-            } else {
-                remaining.push_back(prompt);
-            }
-        }
-        self.mcp_auth_queue = remaining;
+        self.recheck_pending(&ctx, Some(tab_id));
     }
-
     fn approve_all_pending_mcp_auth(&mut self, ctx: egui::Context) {
-        if let Some(prompt) = self.mcp_auth_prompt.take() {
-            self.complete_mcp_auth(&ctx, prompt, true);
+        self.recheck_pending(&ctx, None);
+    }
+    fn recheck_pending(&mut self, ctx: &egui::Context, tab_id: Option<Uuid>) {
+        if let Some(p) = self.mcp_auth_prompt.take() {
+            self.mcp_auth_queue.push_front(p);
         }
-        while let Some(prompt) = self.mcp_auth_queue.pop_front() {
-            self.complete_mcp_auth(&ctx, prompt, true);
+        for p in std::mem::take(&mut self.mcp_auth_queue) {
+            if tab_id.is_none() || p.target_tab_id == tab_id {
+                self.dispatch_call(ctx, p.call);
+            } else {
+                self.mcp_auth_queue.push_back(p);
+            }
         }
     }
 
@@ -8191,7 +8136,7 @@ fn save_screenshot(image: &egui::ColorImage, path: &str, screen_w: f32) -> Resul
 mod tests {
     use super::*;
 
-    fn test_app() -> SunApp {
+    pub(super) fn test_app() -> SunApp {
         let path = std::env::temp_dir().join(format!("sun-shell-{}.json", Uuid::new_v4()));
         let store =
             ProfileStore::load_from_with_key(path, sun_core::secret::SecretBox::from_key([1; 32]));

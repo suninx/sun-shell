@@ -348,7 +348,6 @@ impl McpBackend for InProcessBackend {
             args,
             conn_id: self.conn_id,
             client_label: self.tel.client_label(self.conn_id),
-            internal: true,
             reply: reply_tx,
         };
         self.tx
@@ -377,7 +376,6 @@ pub struct ControlCall {
     pub args: Value,
     pub conn_id: u64,
     pub client_label: String,
-    pub internal: bool,
     pub reply: Sender<Result<Value, String>>,
 }
 
@@ -930,7 +928,6 @@ pub fn start_on_port(
                                     args: req.args.clone(),
                                     conn_id,
                                     client_label: tel_conn.client_label(conn_id),
-                                    internal: req.internal,
                                     reply: reply_tx,
                                 };
                                 if tx.send(call).is_err() {
