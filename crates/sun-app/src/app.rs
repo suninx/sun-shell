@@ -40,6 +40,7 @@ use crate::terminal_view::TerminalView;
 use crate::theme::{self, Palette, TERM_THEMES};
 
 mod approvals;
+mod diagnostics;
 mod jobs;
 mod pairing;
 mod policy;
@@ -336,6 +337,7 @@ enum TabClick {
 enum McpSubTab {
     Server,
     Tools,
+    Overview,
     Timeline,
     Clients,
     Policies,
@@ -401,6 +403,7 @@ pub struct SunApp {
     waits: Vec<jobs::Wait>,
     pairs: pairing::Pairings,
     launch: Option<timeline::Launch>,
+    diagnostics: diagnostics::Diagnostics,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     grants: std::collections::BTreeMap<(u64, Uuid, String), Instant>,
@@ -757,6 +760,7 @@ impl SunApp {
             waits: Vec::new(),
             pairs: Default::default(),
             launch: None,
+            diagnostics: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             grants: Default::default(),
@@ -3466,68 +3470,42 @@ impl SunApp {
             format!("连接与审计 ({})", active_conns.len())
         };
 
-        // 顶部色带：子选项卡（MCP 服务器 | 公开的工具 | 连接与审计）+ 监听状态
         Frame::new()
             .fill(Palette::BG_SIDEBAR)
-            .inner_margin(Margin::symmetric(16, 10))
+            .inner_margin(Margin::symmetric(16, 8))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 28.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if mcp_pill_tab(ui, "MCP 服务器", self.mcp_sub_tab == McpSubTab::Server)
-                            .clicked()
-                        {
-                            self.mcp_sub_tab = McpSubTab::Server;
+                ui.horizontal_wrapped(|ui| {
+                    for (page, label) in [
+                        (McpSubTab::Overview, "概览与诊断"),
+                        (McpSubTab::Server, "MCP 服务器"),
+                        (McpSubTab::Tools, "公开的工具"),
+                        (McpSubTab::Clients, "客户端"),
+                        (McpSubTab::Policies, "主机权限"),
+                        (McpSubTab::Timeline, "时间线"),
+                        (McpSubTab::Audit, &audit_tab_label),
+                    ] {
+                        if mcp_pill_tab(ui, label, self.mcp_sub_tab == page).clicked() {
+                            self.mcp_sub_tab = page;
                         }
-                        if mcp_pill_tab(ui, "公开的工具", self.mcp_sub_tab == McpSubTab::Tools)
-                            .clicked()
-                        {
-                            self.mcp_sub_tab = McpSubTab::Tools;
-                        }
-                        if mcp_pill_tab(ui, "客户端", self.mcp_sub_tab == McpSubTab::Clients)
-                            .clicked()
-                        {
-                            self.mcp_sub_tab = McpSubTab::Clients;
-                        }
-                        if mcp_pill_tab(ui, "主机权限", self.mcp_sub_tab == McpSubTab::Policies)
-                            .clicked()
-                        {
-                            self.mcp_sub_tab = McpSubTab::Policies;
-                        }
-                        if mcp_pill_tab(ui, "时间线", self.mcp_sub_tab == McpSubTab::Timeline)
-                            .clicked()
-                        {
-                            self.mcp_sub_tab = McpSubTab::Timeline;
-                        }
-                        if mcp_pill_tab(ui, &audit_tab_label, self.mcp_sub_tab == McpSubTab::Audit)
-                            .clicked()
-                        {
-                            self.mcp_sub_tab = McpSubTab::Audit;
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (dot_color, text) = if let Some(srv) = &self.control {
-                                (Palette::GREEN, format!("监听中 127.0.0.1:{}", srv.port))
-                            } else if let Some(err) = &self.mcp_error {
-                                (Palette::RED, format!("启动失败 · {err}"))
-                            } else {
-                                (Palette::TEXT_FAINT, "未启用".to_string())
-                            };
-                            ui.label(RichText::new(text).size(12.0).color(Palette::TEXT_SUB));
-                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.0, dot_color);
-                        });
-                    },
-                );
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(srv) = &self.control {
+                        ui.colored_label(Palette::GREEN, format!("监听中 127.0.0.1:{}", srv.port));
+                    } else if self.mcp_error.is_some() {
+                        ui.colored_label(Palette::RED, "启动失败");
+                    } else {
+                        ui.weak("未启用");
+                    }
+                    if !self.mcp_paused
+                        && ui.button("全局暂停 MCP  ·  Ctrl/⌘ + Shift + Esc").clicked()
+                    {
+                        self.pause_all();
+                    }
+                });
             });
-
-        if !self.mcp_paused && ui.button("全局暂停 MCP  ·  Ctrl/⌘ + Shift + Esc").clicked() {
-            self.pause_all();
-        }
         match self.mcp_sub_tab {
+            McpSubTab::Overview => self.overview_ui(ui),
             McpSubTab::Server => self.mcp_server_tab(ui),
             McpSubTab::Tools => self.mcp_tools_tab(ui),
             McpSubTab::Policies => self.policy_ui(ui),
@@ -3544,6 +3522,7 @@ impl SunApp {
     }
 
     fn sync_mcp_server(&mut self) {
+        self.diagnostics = Default::default();
         if let Some(mut old) = self.control.take() {
             old.stop();
         }
@@ -5376,6 +5355,7 @@ impl SunApp {
                         "server" => McpSubTab::Server,
                         "tools" => McpSubTab::Tools,
                         "audit" => McpSubTab::Audit,
+                        "overview" => McpSubTab::Overview,
                         "timeline" => McpSubTab::Timeline,
                         "clients" => McpSubTab::Clients,
                         "policies" => McpSubTab::Policies,

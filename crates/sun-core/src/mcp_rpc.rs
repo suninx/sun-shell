@@ -144,7 +144,7 @@ tool("cancel_command","请求终止 SSH 命令并关闭独立通道，远端进�
                 "type": "object",
                 "properties": {
                     "view": { "type": "string", "enum": ["hosts", "sftp", "keychain", "port_forwarding", "snippets", "known_hosts", "logs", "mcp", "workspace", "terminal"] },
-                    "mcp_tab": { "type": "string", "enum": ["server", "tools", "audit"] },
+                    "mcp_tab": { "type": "string", "enum": ["server","overview","tools","clients","policies","timeline","audit"] },
                     "settings_open": { "type": "boolean", "description": "是否打开终端外观抽屉" },
                     "theme": { "type": "string", "description": "终端主题名，如 Sun Dark / Tokyo Night / Catppuccin Mocha / Gruvbox Dark / Solarized Light / Dracula" },
                     "font_size": { "type": "number", "description": "终端字号 9-28" },

@@ -686,6 +686,69 @@ pub fn client_configured_transport(kind: McpClientKind) -> Option<McpTransport> 
     }
 }
 
+/// 仅返回固定诊断信息，不回显客户端文件内容或凭据。
+pub fn client_diagnostic(kind: McpClientKind, port: u16) -> String {
+    let Some(path) = kind.config_path() else {
+        return "无法定位配置目录".into();
+    };
+    let Ok(raw) = read_client_config(&path) else {
+        return "无法读取配置，请检查文件权限".into();
+    };
+    inspect_client(&raw, kind.is_toml(), port).into()
+}
+
+fn inspect_client(raw: &str, toml: bool, port: u16) -> &'static str {
+    if raw.trim().is_empty() {
+        return "未配置，可在服务器页添加";
+    }
+    let entry = if toml {
+        let Ok(doc) = raw.parse::<DocumentMut>() else {
+            return "TOML 无效，请检查格式";
+        };
+        let Some(e) = doc.get("mcp_servers").and_then(|s| s.get("sun-shell")) else {
+            return "未配置，可在服务器页添加";
+        };
+        json!({"url":e.get("url").and_then(Item::as_str),"command":e.get("command").and_then(Item::as_str),
+        "env":{"SUN_SHELL_CONTROL_PORT":e.get("env").and_then(|x|x.get("SUN_SHELL_CONTROL_PORT")).and_then(Item::as_str)}})
+    } else {
+        let Ok(val) = serde_json::from_str::<Value>(raw) else {
+            return "JSON 无效，请检查格式";
+        };
+        let Some(e) = val["mcpServers"].get("sun-shell") else {
+            return "未配置，可在服务器页添加";
+        };
+        e.clone()
+    };
+    if let Some(url) = entry["url"]
+        .as_str()
+        .or_else(|| entry["serverUrl"].as_str())
+    {
+        if url == http_url(port) {
+            "HTTP 地址匹配"
+        } else if url == sse_url(port) {
+            "SSE 地址匹配"
+        } else {
+            "地址或端口不一致，请重新配置"
+        }
+    } else if let Some(cmd) = entry["command"].as_str() {
+        if entry["env"]["SUN_SHELL_CONTROL_PORT"]
+            .as_str()
+            .is_some_and(|s| s.parse::<u16>() != Ok(port))
+        {
+            return "stdio 端口不一致，请重新配置";
+        }
+        if !Path::new(cmd).is_absolute() {
+            "stdio 使用相对命令，请检查客户端 PATH"
+        } else if !Path::new(cmd).is_file() {
+            "stdio 程序不存在，请构建并更新路径"
+        } else {
+            "stdio 路径有效"
+        }
+    } else {
+        "缺少连接地址或启动命令"
+    }
+}
+
 fn read_client_config(path: &Path) -> Result<String> {
     match std::fs::read_to_string(path) {
         Ok(raw) => Ok(raw),
@@ -1021,5 +1084,25 @@ command='other'
         assert_eq!(redacted["password"], "***");
         assert_eq!(redacted["nested"]["passphrase"], "***");
         assert_eq!(redacted["nested"]["host"], "10.0.0.1");
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn client_check_validates_transport_port_and_syntax() {
+        assert_eq!(
+            inspect_client(&http_json_snippet(7890), false, 7890),
+            "HTTP 地址匹配"
+        );
+        assert!(inspect_client(&sse_json_snippet(1234), false, 7890).contains("不一致"));
+        assert!(inspect_client("[bad", true, 7890).contains("无效"));
+        assert!(inspect_client(
+            &upsert_codex_toml("", "demo", 1234, McpTransport::Stdio),
+            true,
+            7890
+        )
+        .contains("不一致"));
     }
 }

@@ -623,7 +623,10 @@ fn handle_http_conn(
                  Access-Control-Allow-Origin: *\r\n\r\n\
                  event: endpoint\r\ndata: /messages?sessionId={session_id}\r\n\r\n"
             );
-            if stream.write_all(header.as_bytes()).is_ok() && stream.flush().is_ok() {
+            if stream.write_all(header.as_bytes()).is_ok()
+                && stream.flush().is_ok()
+                && !req.headers.contains_key("x-sun-shell-diagnostic")
+            {
                 loop {
                     match sse_rx.recv_timeout(Duration::from_secs(15)) {
                         Ok(SseMsg::Message(payload)) => {
@@ -838,6 +841,7 @@ pub fn start_on_port(
 ) -> Result<ControlServer, String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("无法监听 127.0.0.1:{port}: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let _ = listener.set_nonblocking(true);
     let (tx, rx) = mpsc::channel::<ControlCall>();
     let stop = Arc::new(AtomicBool::new(false));
