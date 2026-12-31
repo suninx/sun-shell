@@ -46,6 +46,7 @@ mod pairing;
 mod policy;
 mod privacy;
 mod timeline;
+mod workspace;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 /// 顶栏高度（含 macOS 红绿灯所在区域）。
@@ -406,6 +407,7 @@ pub struct SunApp {
     launch: Option<timeline::Launch>,
     diagnostics: diagnostics::Diagnostics,
     privacy: privacy::Privacy,
+    workspace: workspace::Workspace,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     grants: std::collections::BTreeMap<(u64, Uuid, String), Instant>,
@@ -764,6 +766,7 @@ impl SunApp {
             launch: None,
             diagnostics: Default::default(),
             privacy: Default::default(),
+            workspace: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             grants: Default::default(),
@@ -1512,12 +1515,7 @@ impl SunApp {
                 icons::snippets,
             ),
             View::Logs => placeholder_page(ui, "日志", "连接与传输事件记录", icons::logs),
-            View::Workspace => placeholder_page(
-                ui,
-                "工作区",
-                "把一组主机组织成可一键启动的布局",
-                icons::grid,
-            ),
+            View::Workspace => self.workspace_ui(ui),
         }
     }
 
@@ -8278,7 +8276,7 @@ mod tests {
         SunApp::with_store(egui::Context::default(), store, McpSettings::default())
     }
 
-    fn test_frame(app: &mut SunApp) {
+    pub(super) fn test_frame(app: &mut SunApp) {
         use eframe::App;
         let mut output = app.ctx.clone().run_ui(
             egui::RawInput {

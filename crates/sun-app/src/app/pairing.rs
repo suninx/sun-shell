@@ -28,7 +28,7 @@ fn scopes(ui: &mut Ui, scope: &mut ClientScope) {
     });
 }
 impl SunApp {
-    fn grant(&self, id: u64) -> Result<Option<&ClientGrant>, String> {
+    pub(super) fn grant(&self, id: u64) -> Result<Option<&ClientGrant>, String> {
         if self.pairs.denied.contains(&id) {
             return Err("客户端授权已撤销，请重新连接".into());
         }
