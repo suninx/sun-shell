@@ -44,6 +44,7 @@ mod diagnostics;
 mod jobs;
 mod pairing;
 mod policy;
+mod privacy;
 mod timeline;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -404,6 +405,7 @@ pub struct SunApp {
     pairs: pairing::Pairings,
     launch: Option<timeline::Launch>,
     diagnostics: diagnostics::Diagnostics,
+    privacy: privacy::Privacy,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     grants: std::collections::BTreeMap<(u64, Uuid, String), Instant>,
@@ -761,6 +763,7 @@ impl SunApp {
             pairs: Default::default(),
             launch: None,
             diagnostics: Default::default(),
+            privacy: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             grants: Default::default(),
@@ -1214,6 +1217,8 @@ impl SunApp {
         let mut disconnect = false;
         let mut toggle_dock = false;
         let mut toggle_window_brave = false;
+        let mut privacy = false;
+        let mut screenshot = false;
 
         // 空白区域可拖动窗口、双击切换最大化（macOS 全尺寸内容视图下的自绘顶栏）。
         let bar_rect = ui.max_rect();
@@ -1257,6 +1262,10 @@ impl SunApp {
                 goto_view = Some(View::Workspace);
             }
 
+            privacy = top_icon_button(ui, icons::shield, "隐私模式 · Ctrl/⌘ + Shift + P", false)
+                .clicked();
+            screenshot =
+                top_icon_button(ui, icons::grid, "截图预览 · Ctrl/⌘ + Shift + S", false).clicked();
             // 分隔线
             ui.add_space(4.0);
             let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
@@ -1362,6 +1371,12 @@ impl SunApp {
             });
         });
 
+        if privacy {
+            self.toggle_privacy();
+        }
+        if screenshot {
+            self.request_shot(None);
+        }
         if let Some(v) = goto_view {
             self.view = v;
         }
@@ -5823,6 +5838,9 @@ impl SunApp {
     }
 
     fn check_access(&self, cmd: &str, args: &Value) -> Result<(), String> {
+        if self.privacy.enabled {
+            return Err("隐私模式已暂停 MCP 请求".into());
+        }
         if self.mcp_paused {
             return Err("MCP 已全局暂停".into());
         }
@@ -6026,7 +6044,7 @@ impl SunApp {
 
     fn execute_control_call(
         &mut self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         cmd: String,
         args: Value,
         conn_id: u64,
@@ -6059,12 +6077,15 @@ impl SunApp {
                 let _ = reply.send(Err("缺少 path 参数".into()));
                 return;
             }
-            let screen_w = ctx.viewport_rect().width().max(1.0);
-            let callback = egui::ScreenshotCallback::new(move |image| {
-                let _ = reply.send(save_screenshot(&image, &path, screen_w));
-            });
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
-            ctx.request_repaint();
+            if !path.to_lowercase().ends_with(".png") {
+                let _ = reply.send(Err("截图路径应以 .png 结尾".into()));
+                return;
+            }
+            self.request_shot(Some(privacy::Remote {
+                path,
+                conn: conn_id,
+                reply,
+            }));
             return;
         }
         if cmd == "wait_output" {
@@ -6229,6 +6250,20 @@ impl eframe::App for SunApp {
         #[cfg(target_os = "macos")]
         _frame.set_traffic_lights_position(&ctx, egui::Rangef::new(0.0, TOP_BAR_H), 16.0);
 
+        let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        if ctx.input_mut(|i| i.consume_key(mods, egui::Key::P)) {
+            self.toggle_privacy();
+        }
+        if ctx.input_mut(|i| i.consume_key(mods, egui::Key::S)) {
+            self.request_shot(None);
+        }
+        if self.privacy.enabled {
+            self.private_page(ui);
+            self.pump_control(&ctx);
+            self.pump_waits();
+            self.screenshot_ui(&ctx);
+            return;
+        }
         // 终端视图下顶栏与终端同色，融为一体。
         let top_fill = if self.view == View::Terminal {
             let idx = self.terminal_theme.min(TERM_THEMES.len() - 1);
@@ -6312,6 +6347,7 @@ impl eframe::App for SunApp {
         self.pump_waits();
         self.modals(&ctx);
         self.render_toast(&ctx);
+        self.screenshot_ui(&ctx);
     }
 }
 
@@ -8219,8 +8255,15 @@ fn save_screenshot(image: &egui::ColorImage, path: &str, screen_w: f32) -> Resul
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    image::save_buffer(path, raw, width, height, image::ColorType::Rgba8)
-        .map_err(|e| format!("保存截图失败: {e}"))?;
+    image::save_buffer_with_format(
+        path,
+        raw,
+        width,
+        height,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| format!("保存截图失败: {e}"))?;
     Ok(json!({ "path": path, "width": width, "height": height }))
 }
 
