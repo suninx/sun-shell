@@ -42,6 +42,7 @@ impl PersistentClient {
             "client": self.client_name.as_deref().unwrap_or("sun-shell-mcp"),
             "version": self.client_version,
             "pid": std::process::id(),
+            "token": std::env::var("SUN_SHELL_PAIRING_TOKEN").ok(),
         })
     }
 

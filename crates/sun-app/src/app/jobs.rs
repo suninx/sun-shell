@@ -98,6 +98,10 @@ impl SunApp {
 
     pub(super) fn pump_waits(&mut self) {
         for w in std::mem::take(&mut self.waits) {
+            if let Err(e) = self.check_client(w.conn_id, "wait_output") {
+                let _ = w.reply.send(Err(e));
+                continue;
+            }
             let res = self
                 .mcp_settings
                 .check_tool_allowed("wait_output")

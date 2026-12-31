@@ -63,6 +63,57 @@ impl HostPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientScope {
+    #[default]
+    Read,
+    Terminal,
+    Full,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientGrant {
+    pub label: String,
+    pub scope: ClientScope,
+    pub expires: i64,
+    pub paused: bool,
+}
+impl ClientGrant {
+    pub fn check(&self, tool: &str, now: i64) -> Result<(), String> {
+        if self.paused {
+            return Err("此客户端已暂停".into());
+        }
+        if now >= self.expires {
+            return Err("客户端授权已到期，请重新配对".into());
+        }
+        let allowed = match self.scope {
+            ClientScope::Full => true,
+            ClientScope::Read => is_tool_read_only(tool) && tool != "mcp_audit_log",
+            ClientScope::Terminal => matches!(
+                tool,
+                "state"
+                    | "connect"
+                    | "list_tabs"
+                    | "list_profiles"
+                    | "get_screen"
+                    | "send_input"
+                    | "exec_command"
+                    | "get_command"
+                    | "cancel_command"
+                    | "wait_output"
+                    | "close_tab"
+                    | "focus_tab"
+                    | "disconnect"
+                    | "host_key_reply"
+            ),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(format!("客户端未获授权使用 {tool}"))
+        }
+    }
+}
+
 /// 持久化在 `config_dir()/mcp.json` 中的 MCP 设置。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpSettings {
@@ -88,6 +139,8 @@ pub struct McpSettings {
     pub host_policies: BTreeMap<String, HostPolicy>,
     #[serde(default)]
     pub group_policies: BTreeMap<String, HostPolicy>,
+    #[serde(default)]
+    pub trusted_clients: BTreeMap<String, ClientGrant>,
 }
 
 impl Default for McpSettings {
@@ -101,6 +154,7 @@ impl Default for McpSettings {
             disabled_tools: BTreeSet::new(),
             host_policies: BTreeMap::new(),
             group_policies: BTreeMap::new(),
+            trusted_clients: BTreeMap::new(),
         }
     }
 }

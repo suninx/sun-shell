@@ -3711,6 +3711,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "sun-core",
  "tokio",
  "uuid",

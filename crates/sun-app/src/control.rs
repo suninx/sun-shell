@@ -108,6 +108,7 @@ struct TelemetryState {
     next_conn_id: u64,
     next_audit_seq: u64,
     active_conns: HashMap<u64, ControlConnInfo>,
+    pairing: HashMap<u64, Option<String>>,
     active_streams: HashMap<u64, TcpStream>,
     disconnected_conns: VecDeque<ControlConnInfo>,
     audit_logs: VecDeque<McpAuditEntry>,
@@ -120,12 +121,42 @@ pub struct ControlTelemetry {
     inner: Mutex<TelemetryState>,
 }
 
+fn pairing_digest(token: Option<&str>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let key = token?.parse::<Uuid>().ok()?;
+    if key.get_version_num() != 4 {
+        return None;
+    }
+    Some(
+        Sha256::digest(key.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
 impl ControlTelemetry {
+    fn bind_token(&self, id: u64, token: Option<&str>) -> bool {
+        let hash = pairing_digest(token);
+        let mut g = self.inner.lock().unwrap();
+        if !g.active_conns.contains_key(&id) {
+            return false;
+        }
+        g.pairing.entry(id).or_insert_with(|| hash.clone()) == &hash
+    }
+    pub fn pairing(&self, id: u64) -> Result<Option<String>, String> {
+        let g = self.inner.lock().unwrap();
+        if !g.active_conns.contains_key(&id) {
+            return Err("客户端连接已关闭".into());
+        }
+        Ok(g.pairing.get(&id).cloned().flatten())
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    fn register_conn_with_label(
+    pub(crate) fn register_conn_with_label(
         &self,
         peer_addr: String,
         label: &str,
@@ -178,6 +209,7 @@ impl ControlTelemetry {
     fn mark_disconnected(&self, conn_id: u64) {
         let mut g = self.inner.lock().unwrap();
         g.active_streams.remove(&conn_id);
+        g.pairing.remove(&conn_id);
         if let Some(mut info) = g.active_conns.remove(&conn_id) {
             info.active = false;
             info.disconnected_at = Some(Local::now());
@@ -518,7 +550,7 @@ fn write_http_response(
         "HTTP/1.1 {status}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Content-Type, Mcp-Session-Id\r\n\
+         Access-Control-Allow-Headers: Content-Type, Mcp-Session-Id, Authorization\r\n\
          Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
          Connection: close\r\n",
         body.len()
@@ -556,6 +588,10 @@ fn handle_http_conn(
         return;
     }
 
+    let token = req
+        .headers
+        .get("authorization")
+        .and_then(|s| s.strip_prefix("Bearer "));
     match (req.method.as_str(), req.path.as_str()) {
         // ---------- SSE 传输 (/sse + /messages) ----------
         ("GET", "/sse") => {
@@ -568,6 +604,7 @@ fn handle_http_conn(
                 "MCP 客户端 (SSE)",
                 Some(track_stream),
             );
+            tel.bind_token(conn_id, token);
             let (sse_tx, sse_rx) = mpsc::channel::<SseMsg>();
             hub.sse_sessions.lock().unwrap().insert(
                 session_id.clone(),
@@ -624,6 +661,10 @@ fn handle_http_conn(
                 write_http_response(&mut stream, "404 Not Found", &[], b"unknown sessionId");
                 return;
             };
+            if !tel.bind_token(sess.conn_id, token) {
+                write_http_response(&mut stream, "403 Forbidden", &[], b"pairing mismatch");
+                return;
+            }
             let msg: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -701,12 +742,17 @@ fn handle_http_conn(
                     let sid = Uuid::new_v4().to_string();
                     let cid =
                         tel.register_conn_with_label(peer.to_string(), "MCP 客户端 (HTTP)", None);
+                    tel.bind_token(cid, token);
                     g.insert(sid.clone(), cid);
                     ctx.request_repaint();
                     (sid, cid)
                 }
             };
 
+            if !tel.bind_token(conn_id, token) {
+                write_http_response(&mut stream, "403 Forbidden", &[], b"pairing mismatch");
+                return;
+            }
             let mut backend = InProcessBackend {
                 port,
                 conn_id,
@@ -755,7 +801,13 @@ fn handle_http_conn(
 
         ("DELETE", "/mcp") | ("DELETE", "/stream") => {
             if let Some(sid) = req.headers.get("mcp-session-id") {
-                if let Some(cid) = hub.http_sessions.lock().unwrap().remove(sid) {
+                let mut sessions = hub.http_sessions.lock().unwrap();
+                if let Some(cid) = sessions.get(sid).copied() {
+                    if !tel.bind_token(cid, token) {
+                        write_http_response(&mut stream, "403 Forbidden", &[], b"pairing mismatch");
+                        return;
+                    }
+                    sessions.remove(sid);
                     tel.mark_disconnected(cid);
                     ctx.request_repaint();
                 }
@@ -867,6 +919,9 @@ pub fn start_on_port(
                                         .get("pid")
                                         .and_then(|v| v.as_u64())
                                         .and_then(|p| u32::try_from(p).ok());
+                                    if !tel_conn.bind_token(conn_id, req.args["token"].as_str()) {
+                                        break;
+                                    }
                                     tel_conn.update_hello(conn_id, client, version, pid);
                                     ctx.request_repaint();
                                     let resp =
@@ -1067,5 +1122,24 @@ mod tests {
         assert!(active2.is_empty());
         assert_eq!(disc2.len(), 1);
         assert!(!disc2[0].active);
+    }
+}
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+    #[test]
+    fn pairing_key_is_bound_once_and_absent_from_metadata() {
+        let tel = ControlTelemetry::new();
+        let id = tel.register_conn_with_label("demo".into(), "demo", None);
+        let key = Uuid::new_v4().to_string();
+        assert!(tel.bind_token(id, Some(&key)));
+        assert!(!tel.bind_token(id, None));
+        let digest = tel.pairing(id).unwrap().unwrap();
+        assert_ne!(digest, key);
+        let info = tel.snapshot().0[0].to_json().to_string();
+        assert!(!info.contains(&key) && !info.contains(&digest));
+        tel.mark_disconnected(id);
+        assert!(tel.pairing(id).is_err());
     }
 }

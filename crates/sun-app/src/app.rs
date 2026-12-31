@@ -40,6 +40,7 @@ use crate::terminal_view::TerminalView;
 use crate::theme::{self, Palette, TERM_THEMES};
 
 mod jobs;
+mod pairing;
 mod policy;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -329,6 +330,7 @@ enum TabClick {
 enum McpSubTab {
     Server,
     Tools,
+    Clients,
     Policies,
     Audit,
 }
@@ -390,6 +392,7 @@ pub struct SunApp {
     listing_grants: std::collections::BTreeMap<u64, (Uuid, u64)>,
     jobs: VecDeque<jobs::CommandTask>,
     waits: Vec<jobs::Wait>,
+    pairs: pairing::Pairings,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     mcp_pending_connect_brave: BTreeSet<u64>,
@@ -744,6 +747,7 @@ impl SunApp {
             listing_grants: Default::default(),
             jobs: VecDeque::new(),
             waits: Vec::new(),
+            pairs: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             mcp_pending_connect_brave: BTreeSet::new(),
@@ -3474,6 +3478,11 @@ impl SunApp {
                         {
                             self.mcp_sub_tab = McpSubTab::Tools;
                         }
+                        if mcp_pill_tab(ui, "客户端", self.mcp_sub_tab == McpSubTab::Clients)
+                            .clicked()
+                        {
+                            self.mcp_sub_tab = McpSubTab::Clients;
+                        }
                         if mcp_pill_tab(ui, "主机权限", self.mcp_sub_tab == McpSubTab::Policies)
                             .clicked()
                         {
@@ -3508,6 +3517,7 @@ impl SunApp {
             McpSubTab::Server => self.mcp_server_tab(ui),
             McpSubTab::Tools => self.mcp_tools_tab(ui),
             McpSubTab::Policies => self.policy_ui(ui),
+            McpSubTab::Clients => self.clients_ui(ui),
             McpSubTab::Audit => self.mcp_audit_tab(ui),
         }
     }
@@ -4940,6 +4950,7 @@ impl SunApp {
                 self.sftp_overwrite = Some((session_id, cmd, target));
             }
         }
+        self.pairing_modal(ctx);
         // MCP 工具调用授权
         if self.mcp_auth_prompt.is_none() {
             self.mcp_auth_prompt = self.mcp_auth_queue.pop_front();
@@ -5223,7 +5234,13 @@ impl SunApp {
             }
         }
         match cmd {
-            "state" => Ok(self.client_state(conn_id)),
+            "state" => {
+                let mut result = self.client_state(conn_id);
+                if self.check_client(conn_id, "sftp_list").is_err() {
+                    result["sftp"] = Value::Null;
+                }
+                Ok(result)
+            }
             "exec_command" => self.start_job(args, conn_id, client_label),
             "get_command" | "cancel_command" | "wait_output" => self.job_result(cmd, args, conn_id),
 
@@ -5875,6 +5892,7 @@ impl SunApp {
 
     fn pause_all(&mut self) {
         self.mcp_paused = true;
+        self.pairs.clear_pending();
         self.mcp_pending_connect_brave.clear();
         self.deny_pending(|_| true);
         self.toast("已全局暂停 MCP，已发出的操作不会自动撤销", false);
@@ -5895,11 +5913,20 @@ impl SunApp {
             calls.push(call);
         }
         for call in calls {
-            self.dispatch_call(ctx, call);
+            self.route_client(ctx, call);
         }
     }
 
     fn dispatch_call(&mut self, ctx: &egui::Context, mut call: control::ControlCall) {
+        let client_tool = if call.cmd == "_mcp_authorize" {
+            call.args["tool"].as_str().unwrap_or_default()
+        } else {
+            policy::tool_name(&call.cmd, &call.args)
+        };
+        if let Err(e) = self.check_client(call.conn_id, client_tool) {
+            let _ = call.reply.send(Err(e));
+            return;
+        }
         // 桥接进程的预检仅检查开关。实际权限判断在绑定目标后进行，所有传输一致。
         if call.cmd == "_mcp_authorize" {
             let tool = call.args["tool"].as_str().unwrap_or_default();
@@ -5989,6 +6016,10 @@ impl SunApp {
         client_label: String,
         reply: std::sync::mpsc::Sender<Result<Value, String>>,
     ) {
+        if let Err(e) = self.check_client(conn_id, policy::tool_name(&cmd, &args)) {
+            let _ = reply.send(Err(e));
+            return;
+        }
         if let Err(e) = self.check_access(&cmd, &args) {
             let _ = reply.send(Err(e));
             return;
