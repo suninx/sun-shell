@@ -564,3 +564,21 @@ pub fn close(painter: &Painter, rect: Rect, color: Color32) {
         stroke,
     );
 }
+
+/// MCP 服务图标：节点互联桥。
+pub fn mcp(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(rect.width() * 0.12);
+    let stroke = Stroke::new(1.5, color);
+    let rad = r.width() * 0.15;
+    let left = Pos2::new(r.min.x + rad, r.center().y);
+    let top_r = Pos2::new(r.max.x - rad, r.min.y + rad);
+    let bot_r = Pos2::new(r.max.x - rad, r.max.y - rad);
+
+    for target in [top_r, bot_r] {
+        let dir = (target - left).normalized();
+        painter.line_segment([left + dir * rad, target - dir * rad], stroke);
+    }
+    painter.circle_stroke(left, rad, stroke);
+    painter.circle_stroke(top_r, rad, stroke);
+    painter.circle_stroke(bot_r, rad, stroke);
+}

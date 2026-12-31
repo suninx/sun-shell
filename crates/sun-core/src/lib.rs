@@ -1,5 +1,7 @@
 pub mod config;
 pub mod control;
+pub mod mcp;
+pub mod mcp_rpc;
 pub mod secret;
 pub mod sftp;
 pub mod ssh;

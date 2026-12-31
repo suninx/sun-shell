@@ -2,7 +2,7 @@
 //!
 //! 布局：顶部栏 / 左侧主机列表 / 中央标签页 + 终端 / 右侧 SFTP 面板 / 弹窗。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,13 @@ use sun_core::config::{
     group_depth, group_leaf, group_parent, group_within, known_hosts_path, normalize_group,
     AuthMethod, Profile, ProfileStore,
 };
+use sun_core::control::DEFAULT_CONTROL_PORT;
+use sun_core::mcp::{
+    cli_command_snippet, client_configured_transport, codex_toml_snippet, configure_client,
+    http_json_snippet, http_url, mcp_binary_command, redact_audit_value, sse_json_snippet, sse_url,
+    stdio_json_snippet, unconfigure_client, McpClientKind, McpSettings, McpTransport, MCP_CLIENTS,
+    MCP_TOOLS, MCP_TOOL_CATEGORIES,
+};
 use sun_core::sftp::{
     self, basename, join_remote, parent_remote, SftpCommand, SftpRequest, SftpResponse,
 };
@@ -25,7 +32,7 @@ use sun_core::term::Terminal;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
-use crate::control::{self, ControlServer};
+use crate::control::{self, ControlServer, ControlTelemetry};
 use crate::icons;
 use crate::profile_editor::{EditorAction, ProfileEditor};
 use crate::sftp_panel::SftpPanel;
@@ -82,6 +89,34 @@ struct HostKeyPrompt {
     fingerprint: String,
     reply: Option<HostKeyReply>,
     mismatch: bool,
+}
+
+enum McpAuthAction {
+    AuthorizeOnly {
+        reply: std::sync::mpsc::Sender<Result<Value, String>>,
+    },
+    Execute {
+        cmd: String,
+        args: Value,
+        reply: std::sync::mpsc::Sender<Result<Value, String>>,
+    },
+}
+
+/// 关闭 Brave 模式时，对非只读 MCP 工具弹出的交互授权请求。
+struct McpAuthPrompt {
+    tool: String,
+    description: String,
+    client_label: String,
+    conn_id: u64,
+    args_pretty: String,
+    action: Option<McpAuthAction>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpAuthDecision {
+    Allow,
+    AllowAndBrave,
+    Deny,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,6 +261,28 @@ enum TabClick {
     Close,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum McpSubTab {
+    Server,
+    Tools,
+    Audit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AuditStatusFilter {
+    All,
+    Ok,
+    Err,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum McpManualFormat {
+    HttpJson,
+    SseJson,
+    CodexToml,
+    StdioJson,
+}
+
 /// 当前显示的页面。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
@@ -236,6 +293,7 @@ enum View {
     Snippets,
     KnownHosts,
     Logs,
+    Mcp,
     Workspace,
     Terminal,
 }
@@ -243,13 +301,14 @@ enum View {
 /// 左侧导航项：(页面, 名称, 图标)。
 type NavItem = (View, &'static str, fn(&Painter, Rect, Color32));
 
-const NAV_ITEMS: [NavItem; 6] = [
+const NAV_ITEMS: [NavItem; 7] = [
     (View::Hosts, "主机", icons::hosts),
     (View::Keychain, "密钥", icons::key),
     (View::PortForwarding, "端口转发", icons::port_forward),
     (View::Snippets, "代码片段", icons::snippets),
     (View::KnownHosts, "已知主机", icons::shield),
     (View::Logs, "日志", icons::logs),
+    (View::Mcp, "MCP", icons::mcp),
 ];
 
 /// 应用主体。
@@ -262,6 +321,8 @@ pub struct SunApp {
     editor: Option<ProfileEditor>,
     host_key_prompt: Option<HostKeyPrompt>,
     host_key_queue: VecDeque<HostKeyPrompt>,
+    mcp_auth_prompt: Option<McpAuthPrompt>,
+    mcp_auth_queue: VecDeque<McpAuthPrompt>,
     password_prompt: Option<PasswordPrompt>,
     sidebar_search: String,
     toast: Option<Toast>,
@@ -285,6 +346,22 @@ pub struct SunApp {
     sftp_session: Option<SftpSession>,
     sftp_selecting_host: bool,
     sftp_host_search: String,
+    mcp_settings: McpSettings,
+    mcp_sub_tab: McpSubTab,
+    mcp_port_input: String,
+    mcp_error: Option<String>,
+    mcp_client_statuses: Option<Vec<(McpClientKind, Option<McpTransport>)>>,
+    mcp_auto_transport: McpTransport,
+    mcp_manual_format: McpManualFormat,
+    mcp_tool_search: String,
+    mcp_collapsed_groups: BTreeSet<String>,
+    telemetry: Arc<ControlTelemetry>,
+    mcp_audit_search: String,
+    mcp_audit_status_filter: AuditStatusFilter,
+    mcp_audit_conn_filter: Option<u64>,
+    mcp_audit_expanded: BTreeSet<u64>,
+    mcp_audit_collapsed_conns: BTreeSet<u64>,
+    mcp_disconnected_collapsed: bool,
 }
 
 fn validate_ssh_port(value: &Value) -> Result<u16, String> {
@@ -489,6 +566,34 @@ impl SunApp {
             .build()
             .expect("创建 tokio 运行时失败");
 
+        let telemetry = ControlTelemetry::new();
+        let mcp_settings = McpSettings::load();
+        let mcp_port_input = mcp_settings.port.to_string();
+        let (control, mcp_error) = if control::env_control_forced() {
+            let port = sun_core::control::control_port();
+            match control::start_on_port(cc.egui_ctx.clone(), port, Arc::clone(&telemetry)) {
+                Ok(srv) => (Some(srv), None),
+                Err(e) => {
+                    eprintln!("[control] {e}");
+                    (None, Some(e))
+                }
+            }
+        } else if mcp_settings.enabled {
+            match control::start_on_port(
+                cc.egui_ctx.clone(),
+                mcp_settings.port,
+                Arc::clone(&telemetry),
+            ) {
+                Ok(srv) => (Some(srv), None),
+                Err(e) => {
+                    eprintln!("[control] {e}");
+                    (None, Some(e))
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         let mut app = SunApp {
             ctx: cc.egui_ctx.clone(),
             rt,
@@ -498,10 +603,12 @@ impl SunApp {
             editor: None,
             host_key_prompt: None,
             host_key_queue: VecDeque::new(),
+            mcp_auth_prompt: None,
+            mcp_auth_queue: VecDeque::new(),
             password_prompt: None,
             sidebar_search: String::new(),
             toast: None,
-            control: control::start(cc.egui_ctx.clone()),
+            control,
             view: View::Hosts,
             host_group_filter: None,
             terminal_theme: 0,
@@ -521,6 +628,22 @@ impl SunApp {
             sftp_session: None,
             sftp_selecting_host: true,
             sftp_host_search: String::new(),
+            mcp_settings,
+            mcp_sub_tab: McpSubTab::Server,
+            mcp_port_input,
+            mcp_error,
+            mcp_client_statuses: None,
+            mcp_auto_transport: McpTransport::Http,
+            mcp_manual_format: McpManualFormat::HttpJson,
+            mcp_tool_search: String::new(),
+            mcp_collapsed_groups: BTreeSet::new(),
+            telemetry,
+            mcp_audit_search: String::new(),
+            mcp_audit_status_filter: AuditStatusFilter::All,
+            mcp_audit_conn_filter: None,
+            mcp_audit_expanded: BTreeSet::new(),
+            mcp_audit_collapsed_conns: BTreeSet::new(),
+            mcp_disconnected_collapsed: false,
         };
 
         // 测试钩子：启动时自动连接指定主机（按 id / 名称 / 主机地址匹配）。
@@ -1135,6 +1258,7 @@ impl SunApp {
                 match view {
                     View::KnownHosts => self.known_hosts_cache = None,
                     View::Keychain => self.keychain_cache = None,
+                    View::Mcp => self.mcp_client_statuses = None,
                     _ => {}
                 }
             }
@@ -1152,6 +1276,7 @@ impl SunApp {
             View::Sftp => self.sftp_page(ui),
             View::Keychain => self.keychain_page(ui),
             View::KnownHosts => self.known_hosts_page(ui),
+            View::Mcp => self.mcp_page(ui),
             View::PortForwarding => placeholder_page(
                 ui,
                 "端口转发",
@@ -2876,11 +3001,1482 @@ impl SunApp {
         }
     }
 
+    fn mcp_page(&mut self, ui: &mut Ui) {
+        if self.mcp_client_statuses.is_none() {
+            let statuses = MCP_CLIENTS
+                .iter()
+                .map(|&kind| (kind, client_configured_transport(kind)))
+                .collect();
+            self.mcp_client_statuses = Some(statuses);
+        }
+
+        let (active_conns, _, _) = self.telemetry.snapshot();
+        let audit_tab_label = if active_conns.is_empty() {
+            "连接与审计".to_string()
+        } else {
+            format!("连接与审计 ({})", active_conns.len())
+        };
+
+        // 顶部色带：子选项卡（MCP 服务器 | 公开的工具 | 连接与审计）+ 监听状态
+        Frame::new()
+            .fill(Palette::BG_SIDEBAR)
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 28.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if mcp_pill_tab(ui, "MCP 服务器", self.mcp_sub_tab == McpSubTab::Server)
+                            .clicked()
+                        {
+                            self.mcp_sub_tab = McpSubTab::Server;
+                        }
+                        if mcp_pill_tab(ui, "公开的工具", self.mcp_sub_tab == McpSubTab::Tools)
+                            .clicked()
+                        {
+                            self.mcp_sub_tab = McpSubTab::Tools;
+                        }
+                        if mcp_pill_tab(ui, &audit_tab_label, self.mcp_sub_tab == McpSubTab::Audit)
+                            .clicked()
+                        {
+                            self.mcp_sub_tab = McpSubTab::Audit;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (dot_color, text) = if let Some(srv) = &self.control {
+                                (Palette::GREEN, format!("监听中 127.0.0.1:{}", srv.port))
+                            } else if let Some(err) = &self.mcp_error {
+                                (Palette::RED, format!("启动失败 · {err}"))
+                            } else {
+                                (Palette::TEXT_FAINT, "未启用".to_string())
+                            };
+                            ui.label(RichText::new(text).size(12.0).color(Palette::TEXT_SUB));
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.0, dot_color);
+                        });
+                    },
+                );
+            });
+
+        match self.mcp_sub_tab {
+            McpSubTab::Server => self.mcp_server_tab(ui),
+            McpSubTab::Tools => self.mcp_tools_tab(ui),
+            McpSubTab::Audit => self.mcp_audit_tab(ui),
+        }
+    }
+
+    fn save_mcp_settings(&mut self) {
+        if let Err(e) = self.mcp_settings.save() {
+            self.toast(format!("保存 MCP 设置失败: {e}"), true);
+        }
+    }
+
+    fn sync_mcp_server(&mut self) {
+        if let Some(mut old) = self.control.take() {
+            old.stop();
+        }
+        let target_port = if self.mcp_settings.enabled {
+            Some(self.mcp_settings.port)
+        } else if control::env_control_forced() {
+            Some(sun_core::control::control_port())
+        } else {
+            None
+        };
+        if let Some(port) = target_port {
+            match control::start_on_port(self.ctx.clone(), port, Arc::clone(&self.telemetry)) {
+                Ok(srv) => {
+                    self.control = Some(srv);
+                    self.mcp_error = None;
+                }
+                Err(e) => {
+                    self.mcp_error = Some(e.clone());
+                    self.toast(e, true);
+                }
+            }
+        } else {
+            self.mcp_error = None;
+        }
+    }
+
+    fn mcp_server_tab(&mut self, ui: &mut Ui) {
+        let cmd = mcp_binary_command();
+        let client_statuses = self.mcp_client_statuses.clone().unwrap_or_default();
+        let active_port = self
+            .control
+            .as_ref()
+            .map(|s| s.port)
+            .unwrap_or(self.mcp_settings.port);
+
+        let mut toggle_enabled = None;
+        let mut apply_port: Option<u16> = None;
+        let mut configure_target: Option<McpClientKind> = None;
+        let mut remove_target: Option<McpClientKind> = None;
+        let mut copy_toast: Option<(String, String)> = None;
+        let mut toggle_input_perm = None;
+        let mut toggle_write_perm = None;
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(24, 0))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("mcp_server_scroll")
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        let content_w = ui.available_width().clamp(360.0, 760.0);
+                        ui.set_max_width(content_w);
+                        ui.add_space(18.0);
+
+                        // 启用 MCP 服务器
+                        let mut enabled = self.mcp_settings.enabled;
+                        if mcp_checkbox(ui, &mut enabled, "启用 MCP 服务器", true) {
+                            toggle_enabled = Some(enabled);
+                        }
+                        if control::env_control_forced() && !self.mcp_settings.enabled {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "当前进程通过 SUN_SHELL_CONTROL=1 临时启用了控制端口",
+                                )
+                                .size(11.5)
+                                .color(Palette::AMBER),
+                            );
+                        }
+                        if let Some(err) = &self.mcp_error {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(err).size(12.0).color(Palette::RED));
+                        }
+
+                        ui.add_space(18.0);
+                        mcp_section_header(ui, "全局 MCP 服务器配置");
+                        ui.add_space(10.0);
+
+                        // 端口设置
+                        let parsed_port = self
+                            .mcp_port_input
+                            .trim()
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&p| p > 0);
+                        let port_dirty = parsed_port
+                            .is_some_and(|p| p != self.mcp_settings.port);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(
+                                RichText::new("端口:")
+                                    .size(13.0)
+                                    .color(Palette::TEXT_DIM),
+                            );
+                            Frame::new()
+                                .fill(Palette::BG_INPUT)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if parsed_port.is_none() {
+                                        Palette::RED
+                                    } else {
+                                        Palette::BORDER
+                                    },
+                                ))
+                                .corner_radius(7.0)
+                                .inner_margin(Margin::symmetric(10, 0))
+                                .show(ui, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(72.0, 28.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.mcp_port_input,
+                                                )
+                                                .frame(Frame::new())
+                                                .align(Align2::LEFT_CENTER)
+                                                .font(FontId::monospace(12.5))
+                                                .text_color(Palette::TEXT)
+                                                .desired_width(f32::INFINITY),
+                                            );
+                                        },
+                                    );
+                                });
+                            if small_button(ui, "应用", port_dirty).clicked() {
+                                if let Some(p) = parsed_port {
+                                    apply_port = Some(p);
+                                }
+                            }
+                            if self.mcp_settings.port != DEFAULT_CONTROL_PORT
+                                && small_button(ui, "恢复默认", true).clicked()
+                            {
+                                apply_port = Some(DEFAULT_CONTROL_PORT);
+                            }
+                        });
+
+                        let http_endpoint = http_url(active_port);
+                        let sse_endpoint = sse_url(active_port);
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(
+                                RichText::new("连接地址:")
+                                    .size(12.5)
+                                    .color(Palette::TEXT_SUB),
+                            );
+                            if small_button(ui, &http_endpoint, true)
+                                .on_hover_text("HTTP 流 (Streamable HTTP) · 点击复制地址")
+                                .clicked()
+                            {
+                                copy_toast = Some((
+                                    http_endpoint.clone(),
+                                    format!("已复制 HTTP 流地址: {http_endpoint}"),
+                                ));
+                            }
+                            if small_button(ui, &sse_endpoint, true)
+                                .on_hover_text("SSE · 点击复制地址")
+                                .clicked()
+                            {
+                                copy_toast = Some((
+                                    sse_endpoint.clone(),
+                                    format!("已复制 SSE 地址: {sse_endpoint}"),
+                                ));
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(
+                                RichText::new("Stdio 命令:")
+                                    .size(12.5)
+                                    .color(Palette::TEXT_SUB),
+                            );
+                            Frame::new()
+                                .fill(Palette::BG_PANEL)
+                                .corner_radius(6.0)
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&cmd)
+                                            .font(FontId::monospace(11.5))
+                                            .color(Palette::TEXT_DIM),
+                                    );
+                                });
+                            if small_button(ui, "复制路径", true).clicked() {
+                                copy_toast =
+                                    Some((cmd.clone(), "已复制 MCP 可执行文件路径".into()));
+                            }
+                        });
+
+                        // 客户端自动配置
+                        ui.add_space(22.0);
+                        mcp_section_header(ui, "客户端自动配置");
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("接入方式:")
+                                    .size(12.0)
+                                    .color(Palette::TEXT_SUB),
+                            );
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (tr, lbl) in [
+                                (McpTransport::Http, "HTTP 流 (IP+端口)"),
+                                (McpTransport::Sse, "SSE (IP+端口)"),
+                                (McpTransport::Stdio, "Stdio (本地进程)"),
+                            ] {
+                                if mcp_pill_tab(ui, lbl, self.mcp_auto_transport == tr).clicked() {
+                                    self.mcp_auto_transport = tr;
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+
+                        for (kind, configured_tr) in client_statuses {
+                            Frame::new()
+                                .fill(Palette::BG_CARD)
+                                .corner_radius(8.0)
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width((content_w - 28.0).max(200.0));
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.horizontal(|ui| {
+                                                ui.label(theme::semibold(
+                                                    kind.label(),
+                                                    13.0,
+                                                    Palette::TEXT,
+                                                ));
+                                                if !kind.supports_http() {
+                                                    ui.label(
+                                                        RichText::new("仅 Stdio")
+                                                            .size(10.5)
+                                                            .color(Palette::TEXT_FAINT),
+                                                    );
+                                                }
+                                            });
+                                            if let Some(p) = kind.config_path() {
+                                                ui.label(
+                                                    RichText::new(p.display().to_string())
+                                                        .size(11.0)
+                                                        .color(Palette::TEXT_FAINT),
+                                                );
+                                            }
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                if let Some(tr) = configured_tr {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "✓ 已配置 ({})",
+                                                            tr.label()
+                                                        ))
+                                                        .size(12.0)
+                                                        .color(Palette::GREEN),
+                                                    );
+                                                    if small_button(ui, "移除", true).clicked() {
+                                                        remove_target = Some(kind);
+                                                    }
+                                                    if small_button(ui, "更新配置", true).clicked()
+                                                    {
+                                                        configure_target = Some(kind);
+                                                    }
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new("⊘ 未配置")
+                                                            .size(12.0)
+                                                            .color(Palette::TEXT_FAINT),
+                                                    );
+                                                    if small_button(ui, "自动配置", true).clicked()
+                                                    {
+                                                        configure_target = Some(kind);
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+
+                        // 手动客户端配置
+                        ui.add_space(16.0);
+                        mcp_section_header(ui, "手动客户端配置");
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "支持直接填 IP + 端口（HTTP 流 / SSE），也兼容 Stdio 子进程配置；点击下面按钮切换或复制：",
+                            )
+                            .size(12.0)
+                            .color(Palette::TEXT_SUB),
+                        );
+                        ui.add_space(10.0);
+                        let preview_snippet = match self.mcp_manual_format {
+                            McpManualFormat::HttpJson => http_json_snippet(active_port),
+                            McpManualFormat::SseJson => sse_json_snippet(active_port),
+                            McpManualFormat::CodexToml => {
+                                let tr = if self.mcp_auto_transport == McpTransport::Stdio {
+                                    McpTransport::Stdio
+                                } else {
+                                    self.mcp_auto_transport
+                                };
+                                codex_toml_snippet(&cmd, active_port, tr)
+                            }
+                            McpManualFormat::StdioJson => stdio_json_snippet(&cmd, active_port),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (fmt, lbl) in [
+                                (McpManualFormat::HttpJson, "HTTP 流 (IP+端口)"),
+                                (McpManualFormat::SseJson, "SSE (IP+端口)"),
+                                (McpManualFormat::CodexToml, "Codex TOML"),
+                                (McpManualFormat::StdioJson, "Stdio (本地进程)"),
+                            ] {
+                                if mcp_pill_tab(ui, lbl, self.mcp_manual_format == fmt).clicked() {
+                                    self.mcp_manual_format = fmt;
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if small_button(ui, "复制配置", true).clicked() {
+                                    copy_toast = Some((
+                                        preview_snippet.clone(),
+                                        "已复制配置到剪贴板".into(),
+                                    ));
+                                }
+                                if small_button(ui, "CLI 验证命令", true).clicked() {
+                                    copy_toast = Some((
+                                        cli_command_snippet(&cmd, active_port),
+                                        "已复制 CLI 验证命令".into(),
+                                    ));
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        Frame::new()
+                            .fill(Palette::BG_PANEL)
+                            .stroke(Stroke::new(1.0, Palette::BORDER))
+                            .corner_radius(8.0)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width((content_w - 24.0).max(200.0));
+                                ui.label(
+                                    RichText::new(preview_snippet)
+                                        .font(FontId::monospace(11.5))
+                                        .color(Palette::TEXT_DIM),
+                                );
+                            });
+
+                        // 命令执行
+                        ui.add_space(22.0);
+                        mcp_section_header(ui, "命令执行");
+                        ui.add_space(10.0);
+
+                        if self.mcp_settings.brave_mode {
+                            ui.label(
+                                RichText::new(
+                                    "当前已开启「Brave 勇敢者模式」（位于公开的工具页），所有已启用工具均免确认直接执行。",
+                                )
+                                .size(11.5)
+                                .color(Palette::AMBER),
+                            );
+                            ui.add_space(8.0);
+                        }
+
+                        let perms_editable = !self.mcp_settings.brave_mode;
+                        let mut allow_input = self.mcp_settings.allow_terminal_input;
+                        if mcp_checkbox(
+                            ui,
+                            &mut allow_input,
+                            "允许通过 MCP 向终端发送命令（send_input）",
+                            perms_editable,
+                        ) {
+                            toggle_input_perm = Some(allow_input);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(
+                                RichText::new(
+                                    "谨慎使用 · 允许 AI 客户端向已连接的远程终端输入命令并执行",
+                                )
+                                .size(11.5)
+                                .color(Palette::TEXT_FAINT),
+                            );
+                        });
+
+                        ui.add_space(10.0);
+                        let mut allow_write = self.mcp_settings.allow_remote_write;
+                        if mcp_checkbox(
+                            ui,
+                            &mut allow_write,
+                            "允许通过 MCP 修改远端文件与主机配置（SFTP 写入 / 增删主机）",
+                            perms_editable,
+                        ) {
+                            toggle_write_perm = Some(allow_write);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(
+                                RichText::new(
+                                    "关闭后仅允许只读查看（list_profiles / get_screen / sftp_list / sftp_download）",
+                                )
+                                .size(11.5)
+                                .color(Palette::TEXT_FAINT),
+                            );
+                        });
+
+                        ui.add_space(28.0);
+                    });
+            });
+
+        let mut need_save = false;
+        if let Some(enabled) = toggle_enabled {
+            self.mcp_settings.enabled = enabled;
+            need_save = true;
+            self.sync_mcp_server();
+        }
+        if let Some(port) = apply_port {
+            self.mcp_settings.port = port;
+            self.mcp_port_input = port.to_string();
+            need_save = true;
+            if self.mcp_settings.enabled {
+                self.sync_mcp_server();
+            }
+            if self.mcp_error.is_none() {
+                self.toast(format!("MCP 控制端口已更新为 {port}"), false);
+            }
+        }
+        if let Some(allow) = toggle_input_perm {
+            self.mcp_settings.allow_terminal_input = allow;
+            need_save = true;
+        }
+        if let Some(allow) = toggle_write_perm {
+            self.mcp_settings.allow_remote_write = allow;
+            need_save = true;
+        }
+        if need_save {
+            self.save_mcp_settings();
+        }
+        if let Some(kind) = configure_target {
+            let tr = if kind.supports_http() {
+                self.mcp_auto_transport
+            } else {
+                McpTransport::Stdio
+            };
+            match configure_client(kind, tr, &cmd, active_port) {
+                Ok(path) => {
+                    self.mcp_client_statuses = None;
+                    self.toast(
+                        format!(
+                            "已为 {} 写入 {} 配置: {}",
+                            kind.label(),
+                            tr.label(),
+                            path.display()
+                        ),
+                        false,
+                    );
+                }
+                Err(e) => self.toast(format!("自动配置 {} 失败: {e}", kind.label()), true),
+            }
+        }
+        if let Some(kind) = remove_target {
+            match unconfigure_client(kind) {
+                Ok(_) => {
+                    self.mcp_client_statuses = None;
+                    self.toast(
+                        format!("已从 {} 移除 Sun Shell MCP 配置", kind.label()),
+                        false,
+                    );
+                }
+                Err(e) => self.toast(format!("移除 {} 配置失败: {e}", kind.label()), true),
+            }
+        }
+        if let Some((text, msg)) = copy_toast {
+            ui.ctx().copy_text(text);
+            self.toast(msg, false);
+        }
+    }
+
+    fn mcp_tools_tab(&mut self, ui: &mut Ui) {
+        let total_tools = MCP_TOOLS.len();
+        let enabled_tools = MCP_TOOLS
+            .iter()
+            .filter(|t| self.mcp_settings.is_tool_enabled(t.name))
+            .count();
+
+        let mut enable_all = false;
+        let mut disable_all = false;
+        let mut toggled_tool: Option<(&'static str, bool)> = None;
+        let mut toggle_group: Option<&'static str> = None;
+        let mut toggle_brave: Option<bool> = None;
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(24, 0))
+            .show(ui, |ui| {
+                let content_w = ui.available_width().clamp(360.0, 820.0);
+                ui.set_max_width(content_w);
+                ui.add_space(16.0);
+
+                // Brave 勇敢者模式卡片
+                let brave_on = self.mcp_settings.brave_mode;
+                Frame::new()
+                    .fill(Palette::BG_CARD)
+                    .stroke(if brave_on {
+                        Stroke::new(1.0, Palette::AMBER)
+                    } else {
+                        Stroke::new(1.0, Palette::BORDER)
+                    })
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((content_w - 28.0).max(200.0));
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_max_width((content_w - 190.0).max(120.0));
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                let mut checked = brave_on;
+                                if mcp_checkbox(ui, &mut checked, "Brave 勇敢者模式", true) {
+                                    toggle_brave = Some(checked);
+                                }
+                                ui.label(
+                                    RichText::new(
+                                        "开启后，所有已启用工具调用均不再拦截（无需弹窗授权）；关闭时，调用非只读工具需弹窗确认并展示具体参数。",
+                                    )
+                                    .size(11.5)
+                                    .color(Palette::TEXT_SUB),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (badge_bg, badge_fg, badge_txt) = if brave_on {
+                                    (
+                                        Color32::from_rgba_unmultiplied(0xFB, 0xBF, 0x24, 34),
+                                        Palette::AMBER,
+                                        "已开启 · 全部放行",
+                                    )
+                                } else {
+                                    (
+                                        Color32::from_rgba_unmultiplied(0x4C, 0x7D, 0xF7, 30),
+                                        Palette::ACCENT_HOVER,
+                                        "安全模式 · 非只读需授权",
+                                    )
+                                };
+                                Frame::new()
+                                    .fill(badge_bg)
+                                    .corner_radius(5.0)
+                                    .inner_margin(Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(badge_txt).size(11.5).color(badge_fg),
+                                        );
+                                    });
+                            });
+                        });
+                    });
+                ui.add_space(12.0);
+
+                ui.label(
+                    RichText::new(
+                        "控制向 AI 客户端暴露的工具列表。停用不需要的工具可减小上下文开销并限制操作范围。",
+                    )
+                    .size(12.0)
+                    .color(Palette::TEXT_SUB),
+                );
+                ui.add_space(10.0);
+
+                // 搜索框
+                Frame::new()
+                    .fill(Palette::BG_INPUT)
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::symmetric(10, 0))
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new((content_w - 20.0).max(120.0), 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (sr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                icons::search(ui.painter(), sr, Palette::TEXT_SUB);
+                                ui.visuals_mut().weak_text_color = Some(Palette::PLACEHOLDER_LIGHT);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.mcp_tool_search)
+                                        .frame(Frame::new())
+                                        .align(Align2::LEFT_CENTER)
+                                        .hint_text(
+                                            RichText::new("搜索工具")
+                                                .font(FontId::proportional(13.0)),
+                                        )
+                                        .font(FontId::proportional(13.0))
+                                        .text_color(Palette::TEXT)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            },
+                        );
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{enabled_tools} / {total_tools} 个已启用"))
+                            .size(12.0)
+                            .color(Palette::TEXT_SUB),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if small_button(ui, "全部停用", enabled_tools > 0).clicked() {
+                            disable_all = true;
+                        }
+                        if small_button(ui, "全部启用", enabled_tools < total_tools).clicked() {
+                            enable_all = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                let q = self.mcp_tool_search.trim().to_lowercase();
+                let list_h = (ui.available_height() - 6.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("mcp_tools_scroll")
+                    .max_height(list_h)
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.set_width(content_w);
+                        let mut any_match = false;
+                        for &category in &MCP_TOOL_CATEGORIES {
+                            let tools_in_cat: Vec<_> = MCP_TOOLS
+                                .iter()
+                                .filter(|t| {
+                                    t.category == category
+                                        && (q.is_empty()
+                                            || t.name.to_lowercase().contains(&q)
+                                            || t.description.to_lowercase().contains(&q)
+                                            || t.category.to_lowercase().contains(&q))
+                                })
+                                .collect();
+                            if tools_in_cat.is_empty() {
+                                continue;
+                            }
+                            any_match = true;
+                            let collapsed =
+                                q.is_empty() && self.mcp_collapsed_groups.contains(category);
+                            let cat_enabled = tools_in_cat
+                                .iter()
+                                .filter(|t| self.mcp_settings.is_tool_enabled(t.name))
+                                .count();
+
+                            let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+                                Vec2::new(content_w, 28.0),
+                                Sense::click(),
+                            );
+                            let ht = theme::anim(ui, ("mcp_cat", category), hdr_resp.hovered());
+                            if ht > 0.0 {
+                                ui.painter().rect_filled(
+                                    hdr_rect,
+                                    6.0,
+                                    Color32::from_white_alpha((ht * 12.0) as u8),
+                                );
+                            }
+                            let chev_rect = Rect::from_center_size(
+                                Pos2::new(hdr_rect.min.x + 10.0, hdr_rect.center().y),
+                                Vec2::splat(11.0),
+                            );
+                            if collapsed {
+                                icons::chevron_right(ui.painter(), chev_rect, Palette::TEXT_SUB);
+                            } else {
+                                icons::chevron_down(ui.painter(), chev_rect, Palette::TEXT_SUB);
+                            }
+                            ui.painter().text(
+                                Pos2::new(hdr_rect.min.x + 22.0, hdr_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                category,
+                                theme::font_semibold(12.5),
+                                Palette::TEXT_DIM,
+                            );
+                            ui.painter().text(
+                                Pos2::new(hdr_rect.max.x - 8.0, hdr_rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                format!("{cat_enabled}/{}", tools_in_cat.len()),
+                                theme::font_medium(11.5),
+                                Palette::TEXT_FAINT,
+                            );
+                            if hdr_resp.clicked() {
+                                toggle_group = Some(category);
+                            }
+
+                            if !collapsed {
+                                ui.add_space(4.0);
+                                for t in tools_in_cat {
+                                    let mut on = self.mcp_settings.is_tool_enabled(t.name);
+                                    Frame::new()
+                                        .fill(Palette::BG_CARD)
+                                        .corner_radius(8.0)
+                                        .inner_margin(Margin::symmetric(14, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_width((content_w - 28.0).max(200.0));
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.set_max_width((content_w - 130.0).max(120.0));
+                                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                                        ui.label(theme::semibold(
+                                                            t.name,
+                                                            13.0,
+                                                            if on {
+                                                                Palette::TEXT
+                                                            } else {
+                                                                Palette::TEXT_SUB
+                                                            },
+                                                        ));
+                                                        let (tag_bg, tag_fg, tag_txt) = if t.read_only {
+                                                            (
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    0x4A, 0xDE, 0x80, 26,
+                                                                ),
+                                                                Palette::GREEN,
+                                                                "只读",
+                                                            )
+                                                        } else if self.mcp_settings.brave_mode {
+                                                            (
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    0xFB, 0xBF, 0x24, 24,
+                                                                ),
+                                                                Palette::AMBER,
+                                                                "直通",
+                                                            )
+                                                        } else {
+                                                            (
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    0xFB, 0xBF, 0x24, 28,
+                                                                ),
+                                                                Palette::AMBER,
+                                                                "需授权",
+                                                            )
+                                                        };
+                                                        Frame::new()
+                                                            .fill(tag_bg)
+                                                            .corner_radius(4.0)
+                                                            .inner_margin(Margin::symmetric(6, 1))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(tag_txt)
+                                                                        .size(10.5)
+                                                                        .color(tag_fg),
+                                                                );
+                                                            });
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(t.description)
+                                                            .size(11.5)
+                                                            .color(Palette::TEXT_SUB),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if mcp_checkbox(ui, &mut on, "已启用", true)
+                                                        {
+                                                            toggled_tool = Some((t.name, on));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                            }
+                            ui.add_space(8.0);
+                        }
+                        if !any_match {
+                            ui.add_space(40.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("没有匹配的工具")
+                                        .size(13.0)
+                                        .color(Palette::TEXT_SUB),
+                                );
+                            });
+                        }
+                        ui.add_space(16.0);
+                    });
+            });
+
+        if let Some(cat) = toggle_group {
+            if !self.mcp_collapsed_groups.remove(cat) {
+                self.mcp_collapsed_groups.insert(cat.to_string());
+            }
+        }
+        let mut changed = false;
+        if enable_all {
+            self.mcp_settings.disabled_tools.clear();
+            changed = true;
+        }
+        if disable_all {
+            self.mcp_settings.disabled_tools =
+                MCP_TOOLS.iter().map(|t| t.name.to_string()).collect();
+            changed = true;
+        }
+        if let Some((name, on)) = toggled_tool {
+            if on {
+                self.mcp_settings.disabled_tools.remove(name);
+            } else {
+                self.mcp_settings.disabled_tools.insert(name.to_string());
+            }
+            changed = true;
+        }
+        if let Some(brave) = toggle_brave {
+            self.mcp_settings.brave_mode = brave;
+            changed = true;
+            if brave {
+                self.approve_all_pending_mcp_auth(self.ctx.clone());
+            }
+            self.toast(
+                if brave {
+                    "已开启 Brave 勇敢者模式（所有已启用工具不再拦截）"
+                } else {
+                    "已关闭 Brave 勇敢者模式（非只读工具调用将弹窗授权）"
+                },
+                false,
+            );
+        }
+        if changed {
+            self.save_mcp_settings();
+        }
+    }
+
+    fn mcp_audit_tab(&mut self, ui: &mut Ui) {
+        let (active_conns, disconnected_conns, audit_logs) = self.telemetry.snapshot();
+        if !active_conns.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        let mut disconnect_id: Option<u64> = None;
+        let mut toggle_conn_filter: Option<u64> = None;
+        let mut clear_all = false;
+        let mut copy_toast: Option<(String, String)> = None;
+        let mut expand_seq: Option<u64> = None;
+        let mut expand_all_seqs: Option<Vec<u64>> = None;
+        let mut collapse_all = false;
+        let mut toggle_group_conn: Option<u64> = None;
+
+        let q = self.mcp_audit_search.trim().to_lowercase();
+        let filtered_logs: Vec<_> = audit_logs
+            .iter()
+            .filter(|e| match self.mcp_audit_status_filter {
+                AuditStatusFilter::All => true,
+                AuditStatusFilter::Ok => e.ok,
+                AuditStatusFilter::Err => !e.ok,
+            })
+            .filter(|e| {
+                self.mcp_audit_conn_filter
+                    .is_none_or(|cid| e.conn_id == cid)
+            })
+            .filter(|e| {
+                q.is_empty()
+                    || e.tool.to_lowercase().contains(&q)
+                    || e.client_label.to_lowercase().contains(&q)
+                    || e.input.to_lowercase().contains(&q)
+                    || e.output.to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(24, 0))
+            .show(ui, |ui| {
+                let content_w = ui.available_width().clamp(360.0, 860.0);
+                let list_h = (ui.available_height() - 4.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("mcp_audit_scroll")
+                    .max_height(list_h)
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        ui.set_width(content_w);
+                        ui.add_space(16.0);
+
+                        // ---------- 活跃的连接 ----------
+                        mcp_section_header(
+                            ui,
+                            &format!("活跃的连接 ({})", active_conns.len()),
+                        );
+                        ui.add_space(10.0);
+                        if active_conns.is_empty() {
+                            ui.label(
+                                RichText::new("当前没有活跃的 MCP 客户端连接")
+                                    .size(12.0)
+                                    .color(Palette::TEXT_FAINT),
+                            );
+                        } else {
+                            for c in &active_conns {
+                                let selected = self.mcp_audit_conn_filter == Some(c.id);
+                                Frame::new()
+                                    .fill(Palette::BG_CARD)
+                                    .stroke(if selected {
+                                        Stroke::new(1.0, Palette::ACCENT)
+                                    } else {
+                                        Stroke::NONE
+                                    })
+                                    .corner_radius(8.0)
+                                    .inner_margin(Margin::symmetric(14, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width((content_w - 28.0).max(200.0));
+                                        ui.horizontal(|ui| {
+                                            let (dot, _) = ui.allocate_exact_size(
+                                                Vec2::splat(8.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot.center(),
+                                                4.0,
+                                                Palette::GREEN,
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                ui.horizontal(|ui| {
+                                                    ui.label(theme::semibold(
+                                                        format!("#{} {}", c.id, c.display_name()),
+                                                        13.0,
+                                                        Palette::TEXT,
+                                                    ));
+                                                    if let Some(pid) = c.client_pid {
+                                                        ui.label(
+                                                            RichText::new(format!("PID {pid}"))
+                                                                .size(11.0)
+                                                                .color(Palette::TEXT_FAINT),
+                                                        );
+                                                    }
+                                                });
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} · 连接于 {} · 已持续 {} · {} 次调用",
+                                                        c.peer_addr,
+                                                        c.connected_at.format("%H:%M:%S"),
+                                                        format_duration_secs(c.duration_secs()),
+                                                        c.request_count,
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(Palette::TEXT_SUB),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if small_button(ui, "断开", true).clicked() {
+                                                        disconnect_id = Some(c.id);
+                                                    }
+                                                    let flt_txt = if selected {
+                                                        "取消筛选"
+                                                    } else {
+                                                        "筛选日志"
+                                                    };
+                                                    if small_button(ui, flt_txt, true).clicked() {
+                                                        toggle_conn_filter = Some(c.id);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+
+                        // ---------- 已断开的连接（本次启动后） ----------
+                        ui.add_space(16.0);
+                        let disc_title =
+                            format!("已断开的连接（本次启动后） ({})", disconnected_conns.len());
+                        let (dh_rect, dh_resp) = ui.allocate_exact_size(
+                            Vec2::new(content_w, 22.0),
+                            Sense::click(),
+                        );
+                        let dt = theme::anim(ui, "mcp_disc_hdr", dh_resp.hovered());
+                        if dt > 0.0 {
+                            ui.painter().rect_filled(
+                                dh_rect,
+                                5.0,
+                                Color32::from_white_alpha((dt * 10.0) as u8),
+                            );
+                        }
+                        let chev = Rect::from_center_size(
+                            Pos2::new(dh_rect.min.x + 8.0, dh_rect.center().y),
+                            Vec2::splat(11.0),
+                        );
+                        if self.mcp_disconnected_collapsed {
+                            icons::chevron_right(ui.painter(), chev, Palette::TEXT_SUB);
+                        } else {
+                            icons::chevron_down(ui.painter(), chev, Palette::TEXT_SUB);
+                        }
+                        ui.painter().text(
+                            Pos2::new(dh_rect.min.x + 20.0, dh_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &disc_title,
+                            theme::font_semibold(13.0),
+                            Palette::TEXT,
+                        );
+                        let line_x = dh_rect.min.x + 20.0 + text_width_est(&disc_title, 13.0) + 12.0;
+                        if line_x < dh_rect.max.x {
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(line_x, dh_rect.center().y),
+                                    Pos2::new(dh_rect.max.x, dh_rect.center().y),
+                                ],
+                                Stroke::new(1.0, Palette::BORDER),
+                            );
+                        }
+                        if dh_resp.clicked() {
+                            self.mcp_disconnected_collapsed = !self.mcp_disconnected_collapsed;
+                        }
+
+                        if !self.mcp_disconnected_collapsed {
+                            ui.add_space(8.0);
+                            if disconnected_conns.is_empty() {
+                                ui.label(
+                                    RichText::new("本次启动后暂无已断开的连接")
+                                        .size(12.0)
+                                        .color(Palette::TEXT_FAINT),
+                                );
+                            } else {
+                                for c in &disconnected_conns {
+                                    let selected = self.mcp_audit_conn_filter == Some(c.id);
+                                    let disc_at = c
+                                        .disconnected_at
+                                        .map(|t| t.format("%H:%M:%S").to_string())
+                                        .unwrap_or_default();
+                                    Frame::new()
+                                        .fill(Palette::BG_CARD)
+                                        .stroke(if selected {
+                                            Stroke::new(1.0, Palette::ACCENT)
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .corner_radius(8.0)
+                                        .inner_margin(Margin::symmetric(14, 9))
+                                        .show(ui, |ui| {
+                                            ui.set_width((content_w - 28.0).max(200.0));
+                                            ui.horizontal(|ui| {
+                                                let (dot, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(8.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot.center(),
+                                                    4.0,
+                                                    Palette::TEXT_FAINT,
+                                                );
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                                    ui.label(theme::medium(
+                                                        format!("#{} {}", c.id, c.display_name()),
+                                                        12.5,
+                                                        Palette::TEXT_DIM,
+                                                    ));
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · {} → {} ({}) · {} 次调用",
+                                                            c.peer_addr,
+                                                            c.connected_at.format("%H:%M:%S"),
+                                                            disc_at,
+                                                            format_duration_secs(c.duration_secs()),
+                                                            c.request_count,
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(Palette::TEXT_FAINT),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        let flt_txt = if selected {
+                                                            "取消筛选"
+                                                        } else {
+                                                            "筛选日志"
+                                                        };
+                                                        if small_button(ui, flt_txt, true).clicked()
+                                                        {
+                                                            toggle_conn_filter = Some(c.id);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            }
+                        }
+
+                        // ---------- 审计日志 ----------
+                        ui.add_space(20.0);
+                        mcp_section_header(
+                            ui,
+                            &format!("审计日志 ({}/{})", filtered_logs.len(), audit_logs.len()),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("记录全部 MCP 工具与控制调用的入参和出参（敏感凭据已自动脱敏）；仅可通过 mcp_audit_log 只读查询。")
+                                .size(11.5)
+                                .color(Palette::TEXT_SUB),
+                        );
+                        ui.add_space(10.0);
+
+                        // 搜索框
+                        Frame::new()
+                            .fill(Palette::BG_INPUT)
+                            .corner_radius(8.0)
+                            .inner_margin(Margin::symmetric(10, 0))
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new((content_w - 20.0).max(120.0), 30.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let (sr, _) = ui.allocate_exact_size(
+                                            Vec2::splat(14.0),
+                                            Sense::hover(),
+                                        );
+                                        icons::search(ui.painter(), sr, Palette::TEXT_SUB);
+                                        ui.visuals_mut().weak_text_color =
+                                            Some(Palette::PLACEHOLDER_LIGHT);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.mcp_audit_search)
+                                                .frame(Frame::new())
+                                                .align(Align2::LEFT_CENTER)
+                                                .hint_text(
+                                                    RichText::new("搜索工具名、入参或出参")
+                                                        .font(FontId::proportional(13.0)),
+                                                )
+                                                .font(FontId::proportional(13.0))
+                                                .text_color(Palette::TEXT)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    },
+                                );
+                            });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if mcp_pill_tab(
+                                ui,
+                                "全部",
+                                self.mcp_audit_status_filter == AuditStatusFilter::All,
+                            )
+                            .clicked()
+                            {
+                                self.mcp_audit_status_filter = AuditStatusFilter::All;
+                            }
+                            if mcp_pill_tab(
+                                ui,
+                                "成功",
+                                self.mcp_audit_status_filter == AuditStatusFilter::Ok,
+                            )
+                            .clicked()
+                            {
+                                self.mcp_audit_status_filter = AuditStatusFilter::Ok;
+                            }
+                            if mcp_pill_tab(
+                                ui,
+                                "失败",
+                                self.mcp_audit_status_filter == AuditStatusFilter::Err,
+                            )
+                            .clicked()
+                            {
+                                self.mcp_audit_status_filter = AuditStatusFilter::Err;
+                            }
+                            if let Some(cid) = self.mcp_audit_conn_filter {
+                                if small_button(ui, &format!("连接 #{cid} ×"), true).clicked() {
+                                    toggle_conn_filter = Some(cid);
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if small_button(
+                                    ui,
+                                    "清空记录",
+                                    !audit_logs.is_empty() || !disconnected_conns.is_empty(),
+                                )
+                                .clicked()
+                                {
+                                    clear_all = true;
+                                }
+                                if small_button(ui, "全部收起", !self.mcp_audit_expanded.is_empty())
+                                    .clicked()
+                                {
+                                    collapse_all = true;
+                                }
+                                if small_button(ui, "全部展开", !filtered_logs.is_empty()).clicked()
+                                {
+                                    expand_all_seqs =
+                                        Some(filtered_logs.iter().map(|e| e.seq).collect());
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+
+                        if filtered_logs.is_empty() {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(if audit_logs.is_empty() {
+                                        "暂无调用记录，AI 客户端通过 MCP 调用工具后会实时展示在这里"
+                                    } else {
+                                        "没有匹配的审计日志"
+                                    })
+                                    .size(12.5)
+                                    .color(Palette::TEXT_SUB),
+                                );
+                            });
+                        } else {
+                            // 按连接分组（按最近活动连接优先排序）
+                            let mut conn_groups: Vec<(u64, Vec<&crate::control::McpAuditEntry>)> =
+                                Vec::new();
+                            for entry in &filtered_logs {
+                                if let Some((_, list)) =
+                                    conn_groups.iter_mut().find(|(cid, _)| *cid == entry.conn_id)
+                                {
+                                    list.push(entry);
+                                } else {
+                                    conn_groups.push((entry.conn_id, vec![entry]));
+                                }
+                            }
+
+                            for (conn_id, entries) in conn_groups {
+                                let conn_meta = active_conns
+                                    .iter()
+                                    .chain(disconnected_conns.iter())
+                                    .find(|c| c.id == conn_id);
+                                let is_active = conn_meta.is_some_and(|c| c.active);
+                                let group_title = conn_meta
+                                    .map(|c| format!("#{conn_id} {}", c.display_name()))
+                                    .unwrap_or_else(|| {
+                                        format!("#{conn_id} {}", entries[0].client_label)
+                                    });
+                                let group_sub = conn_meta
+                                    .map(|c| c.peer_addr.as_str())
+                                    .unwrap_or("");
+                                let collapsed = q.is_empty()
+                                    && self.mcp_audit_collapsed_conns.contains(&conn_id);
+
+                                let (gh_rect, gh_resp) = ui.allocate_exact_size(
+                                    Vec2::new(content_w, 30.0),
+                                    Sense::click(),
+                                );
+                                let gt = theme::anim(
+                                    ui,
+                                    ("mcp_audit_grp", conn_id),
+                                    gh_resp.hovered(),
+                                );
+                                ui.painter().rect_filled(
+                                    gh_rect,
+                                    7.0,
+                                    theme::lerp_color(
+                                        Palette::BG_CARD,
+                                        Palette::BG_CARD_HOVER,
+                                        gt,
+                                    ),
+                                );
+                                let chev = Rect::from_center_size(
+                                    Pos2::new(gh_rect.min.x + 12.0, gh_rect.center().y),
+                                    Vec2::splat(11.0),
+                                );
+                                if collapsed {
+                                    icons::chevron_right(ui.painter(), chev, Palette::TEXT_SUB);
+                                } else {
+                                    icons::chevron_down(ui.painter(), chev, Palette::TEXT_SUB);
+                                }
+                                ui.painter().circle_filled(
+                                    Pos2::new(gh_rect.min.x + 26.0, gh_rect.center().y),
+                                    3.8,
+                                    if is_active {
+                                        Palette::GREEN
+                                    } else {
+                                        Palette::TEXT_FAINT
+                                    },
+                                );
+                                ui.painter().text(
+                                    Pos2::new(gh_rect.min.x + 36.0, gh_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &group_title,
+                                    theme::font_semibold(12.5),
+                                    Palette::TEXT,
+                                );
+                                let right_txt = if group_sub.is_empty() {
+                                    format!(
+                                        "{} · {} 条日志",
+                                        if is_active { "活跃" } else { "已断开" },
+                                        entries.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "{group_sub} · {} · {} 条日志",
+                                        if is_active { "活跃" } else { "已断开" },
+                                        entries.len()
+                                    )
+                                };
+                                ui.painter().text(
+                                    Pos2::new(gh_rect.max.x - 12.0, gh_rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    right_txt,
+                                    theme::font_medium(11.5),
+                                    Palette::TEXT_SUB,
+                                );
+                                if gh_resp.clicked() {
+                                    toggle_group_conn = Some(conn_id);
+                                }
+
+                                if !collapsed {
+                                    ui.add_space(4.0);
+                                    Frame::new()
+                                        .fill(Palette::BG_PANEL)
+                                        .stroke(Stroke::new(1.0, Palette::BORDER))
+                                        .corner_radius(8.0)
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width((content_w - 22.0).max(200.0));
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(("mcp_audit_conn_scroll", conn_id))
+                                                .max_height(320.0)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    let card_w = (content_w - 50.0).max(180.0);
+                                                    for entry in entries {
+                                                        let expanded =
+                                                            self.mcp_audit_expanded.contains(&entry.seq);
+                                                        render_audit_entry_card(
+                                                            ui,
+                                                            entry,
+                                                            card_w,
+                                                            expanded,
+                                                            &mut expand_seq,
+                                                            &mut copy_toast,
+                                                        );
+                                                        ui.add_space(6.0);
+                                                    }
+                                                });
+                                        });
+                                }
+                                ui.add_space(10.0);
+                            }
+                        }
+                        ui.add_space(24.0);
+                    });
+            });
+
+        if let Some(cid) = toggle_group_conn {
+            if !self.mcp_audit_collapsed_conns.remove(&cid) {
+                self.mcp_audit_collapsed_conns.insert(cid);
+            }
+        }
+        if let Some(cid) = disconnect_id {
+            self.telemetry.disconnect_conn(cid);
+            self.toast(format!("已断开连接 #{cid}"), false);
+        }
+        if let Some(cid) = toggle_conn_filter {
+            if self.mcp_audit_conn_filter == Some(cid) {
+                self.mcp_audit_conn_filter = None;
+            } else {
+                self.mcp_audit_conn_filter = Some(cid);
+            }
+        }
+        if clear_all {
+            self.telemetry.clear_history();
+            self.mcp_audit_expanded.clear();
+            self.mcp_audit_collapsed_conns.clear();
+            self.mcp_audit_conn_filter = None;
+        }
+        if let Some(seq) = expand_seq {
+            if !self.mcp_audit_expanded.remove(&seq) {
+                self.mcp_audit_expanded.insert(seq);
+            }
+        }
+        if let Some(seqs) = expand_all_seqs {
+            self.mcp_audit_collapsed_conns.clear();
+            self.mcp_audit_expanded = seqs.into_iter().collect();
+        }
+        if collapse_all {
+            self.mcp_audit_expanded.clear();
+        }
+        if let Some((text, msg)) = copy_toast {
+            ui.ctx().copy_text(text);
+            self.toast(msg, false);
+        }
+    }
+
     // ------------------------------------------------------------------
     // 弹窗
     // ------------------------------------------------------------------
 
     fn modals(&mut self, ctx: &egui::Context) {
+        // MCP 工具调用授权
+        if self.mcp_auth_prompt.is_none() {
+            self.mcp_auth_prompt = self.mcp_auth_queue.pop_front();
+        }
+        let mcp_decision = self
+            .mcp_auth_prompt
+            .as_ref()
+            .and_then(|prompt| mcp_auth_modal(ctx, prompt));
+        if let Some(dec) = mcp_decision {
+            self.resolve_mcp_auth(ctx, dec);
+        }
+
         // 主机密钥确认
         if self.host_key_prompt.is_none() {
             self.host_key_prompt = self.host_key_queue.pop_front();
@@ -3104,6 +4700,9 @@ impl SunApp {
     }
 
     fn handle_control(&mut self, cmd: &str, args: &Value) -> Result<Value, String> {
+        if cmd != "state" {
+            self.mcp_settings.check_control_cmd(cmd)?;
+        }
         match cmd {
             "state" => Ok(self.state_json()),
 
@@ -3206,9 +4805,21 @@ impl SunApp {
                             View::KnownHosts
                         }
                         "logs" => View::Logs,
+                        "mcp" => {
+                            self.mcp_client_statuses = None;
+                            View::Mcp
+                        }
                         "workspace" => View::Workspace,
                         "terminal" => View::Terminal,
                         other => return Err(format!("未知视图: {other}")),
+                    };
+                }
+                if let Some(tab) = args.get("mcp_tab").and_then(|v| v.as_str()) {
+                    self.mcp_sub_tab = match tab {
+                        "server" => McpSubTab::Server,
+                        "tools" => McpSubTab::Tools,
+                        "audit" => McpSubTab::Audit,
+                        other => return Err(format!("未知 MCP 子选项卡: {other}")),
                     };
                 }
                 if let Some(open) = args.get("settings_open").and_then(|v| v.as_bool()) {
@@ -3541,6 +5152,45 @@ impl SunApp {
                 Ok(json!({ "started": true }))
             }
 
+            "mcp_audit_log" => {
+                let (active, disconnected, logs) = self.telemetry.snapshot();
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50)
+                    .clamp(1, 200) as usize;
+                let tool_filter = args
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let status_filter = args.get("status").and_then(|v| v.as_str()).unwrap_or("all");
+                let conn_filter = args.get("conn_id").and_then(|v| v.as_u64());
+                let filtered: Vec<Value> = logs
+                    .iter()
+                    .filter(|e| {
+                        tool_filter
+                            .as_ref()
+                            .is_none_or(|t| e.tool.to_lowercase().contains(t))
+                    })
+                    .filter(|e| match status_filter {
+                        "ok" => e.ok,
+                        "error" => !e.ok,
+                        _ => true,
+                    })
+                    .filter(|e| conn_filter.is_none_or(|cid| e.conn_id == cid))
+                    .take(limit)
+                    .map(|e| e.to_json())
+                    .collect();
+                Ok(json!({
+                    "read_only": true,
+                    "active_connections": active.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+                    "disconnected_connections": disconnected.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+                    "audit_logs": filtered,
+                    "total_audit_logs": logs.len(),
+                }))
+            }
+
             other => Err(format!("未知控制命令: {other}")),
         }
     }
@@ -3573,28 +5223,173 @@ impl SunApp {
             calls.push(call);
         }
         for call in calls {
-            if call.cmd == "screenshot" {
-                let path = call
+            if call.cmd == "_mcp_authorize" {
+                let tool = call
                     .args
-                    .get("path")
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                if let Err(e) = self.mcp_settings.check_tool_allowed(&tool) {
+                    let _ = call.reply.send(Err(e));
+                    continue;
+                }
+                if !self.mcp_settings.needs_authorization(&tool) {
+                    let _ = call.reply.send(Ok(json!({ "approved": true })));
+                    continue;
+                }
+                let description = call
+                    .args
+                    .get("description")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if path.is_empty() {
-                    let _ = call.reply.send(Err("缺少 path 参数".into()));
-                    continue;
-                }
-                let reply = call.reply.clone();
-                let screen_w = ctx.viewport_rect().width().max(1.0);
-                let callback = egui::ScreenshotCallback::new(move |image| {
-                    let _ = reply.send(save_screenshot(&image, &path, screen_w));
+                let raw_args = call.args.get("args").cloned().unwrap_or(Value::Null);
+                let args_pretty = serde_json::to_string_pretty(&redact_audit_value(&raw_args))
+                    .unwrap_or_else(|_| raw_args.to_string());
+                self.mcp_auth_queue.push_back(McpAuthPrompt {
+                    tool,
+                    description,
+                    client_label: call.client_label,
+                    conn_id: call.conn_id,
+                    args_pretty,
+                    action: Some(McpAuthAction::AuthorizeOnly { reply: call.reply }),
                 });
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
                 ctx.request_repaint();
                 continue;
             }
-            let res = self.handle_control(call.cmd.as_str(), &call.args);
-            let _ = call.reply.send(res);
+
+            if call.cmd != "state" {
+                if let Err(e) = self.mcp_settings.check_control_cmd(&call.cmd) {
+                    let _ = call.reply.send(Err(e));
+                    continue;
+                }
+                if !call.internal {
+                    if let Some(tool_name) = McpSettings::map_control_cmd_to_tool(&call.cmd) {
+                        if self.mcp_settings.needs_authorization(tool_name) {
+                            let description = MCP_TOOLS
+                                .iter()
+                                .find(|t| t.name == tool_name)
+                                .map(|t| t.description)
+                                .unwrap_or("")
+                                .to_string();
+                            let args_pretty =
+                                serde_json::to_string_pretty(&redact_audit_value(&call.args))
+                                    .unwrap_or_else(|_| call.args.to_string());
+                            self.mcp_auth_queue.push_back(McpAuthPrompt {
+                                tool: tool_name.to_string(),
+                                description,
+                                client_label: call.client_label,
+                                conn_id: call.conn_id,
+                                args_pretty,
+                                action: Some(McpAuthAction::Execute {
+                                    cmd: call.cmd,
+                                    args: call.args,
+                                    reply: call.reply,
+                                }),
+                            });
+                            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                                egui::UserAttentionType::Informational,
+                            ));
+                            ctx.request_repaint();
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            self.execute_control_call(ctx, call.cmd, call.args, call.reply);
+        }
+    }
+
+    fn execute_control_call(
+        &mut self,
+        ctx: &egui::Context,
+        cmd: String,
+        args: Value,
+        reply: std::sync::mpsc::Sender<Result<Value, String>>,
+    ) {
+        if cmd == "screenshot" {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if path.is_empty() {
+                let _ = reply.send(Err("缺少 path 参数".into()));
+                return;
+            }
+            let screen_w = ctx.viewport_rect().width().max(1.0);
+            let callback = egui::ScreenshotCallback::new(move |image| {
+                let _ = reply.send(save_screenshot(&image, &path, screen_w));
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+            ctx.request_repaint();
+            return;
+        }
+        let res = self.handle_control(cmd.as_str(), &args);
+        let _ = reply.send(res);
+    }
+
+    fn complete_mcp_auth(&mut self, ctx: &egui::Context, mut prompt: McpAuthPrompt, allow: bool) {
+        let Some(action) = prompt.action.take() else {
+            return;
+        };
+        if allow {
+            match action {
+                McpAuthAction::AuthorizeOnly { reply } => {
+                    let _ = reply.send(Ok(json!({ "approved": true })));
+                }
+                McpAuthAction::Execute { cmd, args, reply } => {
+                    self.execute_control_call(ctx, cmd, args, reply);
+                }
+            }
+        } else {
+            let err = Err(format!("用户拒绝执行 MCP 工具: {}", prompt.tool));
+            match action {
+                McpAuthAction::AuthorizeOnly { reply } => {
+                    let _ = reply.send(err);
+                }
+                McpAuthAction::Execute { reply, .. } => {
+                    let _ = reply.send(err);
+                }
+            }
+        }
+    }
+
+    fn resolve_mcp_auth(&mut self, ctx: &egui::Context, decision: McpAuthDecision) {
+        if self.mcp_auth_prompt.is_none() {
+            self.mcp_auth_prompt = self.mcp_auth_queue.pop_front();
+        }
+        let Some(prompt) = self.mcp_auth_prompt.take() else {
+            return;
+        };
+        match decision {
+            McpAuthDecision::Allow => {
+                self.complete_mcp_auth(ctx, prompt, true);
+            }
+            McpAuthDecision::AllowAndBrave => {
+                self.mcp_settings.brave_mode = true;
+                self.save_mcp_settings();
+                self.complete_mcp_auth(ctx, prompt, true);
+                self.approve_all_pending_mcp_auth(ctx.clone());
+                self.toast("已允许并开启 Brave 勇敢者模式", false);
+            }
+            McpAuthDecision::Deny => {
+                self.complete_mcp_auth(ctx, prompt, false);
+            }
+        }
+    }
+
+    fn approve_all_pending_mcp_auth(&mut self, ctx: egui::Context) {
+        if let Some(prompt) = self.mcp_auth_prompt.take() {
+            self.complete_mcp_auth(&ctx, prompt, true);
+        }
+        while let Some(prompt) = self.mcp_auth_queue.pop_front() {
+            self.complete_mcp_auth(&ctx, prompt, true);
         }
     }
 
@@ -4782,6 +6577,124 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
     decision
 }
 
+/// 非只读 MCP 工具调用授权弹窗。
+fn mcp_auth_modal(ctx: &egui::Context, prompt: &McpAuthPrompt) -> Option<McpAuthDecision> {
+    let mut decision: Option<McpAuthDecision> = None;
+    let modal = egui::Modal::new(Id::unique("mcp_auth_modal")).show(ctx, |ui| {
+        ui.set_width(500.0);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            icons::sun(
+                ui.painter(),
+                rect.center(),
+                7.5,
+                Palette::AMBER,
+                Palette::AMBER.gamma_multiply(0.8),
+            );
+            ui.add_space(4.0);
+            ui.label(theme::semibold("MCP 工具调用授权", 16.0, Palette::TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("#{} {}", prompt.conn_id, prompt.client_label))
+                        .size(11.5)
+                        .color(Palette::TEXT_SUB),
+                );
+            });
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("当前处于安全模式，AI 客户端请求执行以下非只读操作，请核对调用内容：")
+                .size(12.5)
+                .color(Palette::TEXT_DIM),
+        );
+        ui.add_space(10.0);
+
+        Frame::new()
+            .fill(Palette::BG_CARD)
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(476.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::semibold(&prompt.tool, 13.5, Palette::TEXT));
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(0xFB, 0xBF, 0x24, 28))
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("非只读").size(11.0).color(Palette::AMBER));
+                        });
+                });
+                if !prompt.description.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(&prompt.description)
+                            .size(11.5)
+                            .color(Palette::TEXT_SUB),
+                    );
+                }
+            });
+
+        ui.add_space(10.0);
+        ui.label(theme::medium("调用内容（入参）", 12.0, Palette::TEXT_DIM));
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(Palette::BG_PANEL)
+            .stroke(Stroke::new(1.0, Palette::BORDER_STRONG))
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(476.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("mcp_auth_args_scroll")
+                    .max_height(210.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&prompt.args_pretty)
+                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                    .color(Palette::TEXT),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+
+        ui.add_space(14.0);
+        let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(sep, 0.0, Palette::BORDER);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if action_button(
+                ui,
+                "允许并开启 Brave 模式",
+                156.0,
+                34.0,
+                ActionKind::Outline,
+            )
+            .clicked()
+            {
+                decision = Some(McpAuthDecision::AllowAndBrave);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if action_button(ui, "允许本次", 92.0, 34.0, ActionKind::Primary).clicked() {
+                    decision = Some(McpAuthDecision::Allow);
+                }
+                if action_button(ui, "拒绝", 72.0, 34.0, ActionKind::Muted).clicked() {
+                    decision = Some(McpAuthDecision::Deny);
+                }
+            });
+        });
+    });
+
+    if decision.is_none() && modal.should_close() {
+        decision = Some(McpAuthDecision::Deny);
+    }
+    decision
+}
+
 /// 主机密钥确认弹窗。返回 None 表示保持打开，Some(bool) 表示用户决定。
 fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
     let mut decision: Option<bool> = None;
@@ -4998,6 +6911,303 @@ pub fn action_button(
     kind: ActionKind,
 ) -> Response {
     action_button_radius(ui, text, width, height, kind, 8.0)
+}
+
+/// MCP 顶栏切换 pill。
+fn mcp_pill_tab(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let w = text_width_est(label, 12.5) + 24.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    let t = theme::anim(ui, ("mcp_tab", label), resp.hovered());
+    let painter = ui.painter_at(rect);
+    let bg = if active {
+        Palette::BG_SEARCH
+    } else if t > 0.0 {
+        Color32::from_white_alpha((t * 14.0) as u8)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg.a() > 0 {
+        painter.rect_filled(rect, 7.0, bg);
+    }
+    let color = if active {
+        Palette::TEXT
+    } else {
+        theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t)
+    };
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::font_medium(12.5),
+        color,
+    );
+    resp
+}
+
+/// MCP 分区标题 + 右侧延伸细分隔线（对齐 IDEA 设置风格）。
+fn mcp_section_header(ui: &mut Ui, title: &str) {
+    let w = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.text(
+        Pos2::new(rect.min.x, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        theme::font_semibold(13.0),
+        Palette::TEXT,
+    );
+    let line_x = rect.min.x + text_width_est(title, 13.0) + 12.0;
+    if line_x < rect.max.x {
+        painter.line_segment(
+            [
+                Pos2::new(line_x, rect.center().y),
+                Pos2::new(rect.max.x, rect.center().y),
+            ],
+            Stroke::new(1.0, Palette::BORDER),
+        );
+    }
+}
+
+/// 自绘圆角复选框（勾选时呈主题蓝底白对勾）。
+fn mcp_checkbox(ui: &mut Ui, checked: &mut bool, label: &str, enabled: bool) -> bool {
+    let label_w = if label.is_empty() {
+        0.0
+    } else {
+        8.0 + text_width_est(label, 13.0) + 4.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(16.0 + label_w, 22.0),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let mut changed = false;
+    if enabled && resp.clicked() {
+        *checked = !*checked;
+        changed = true;
+    }
+    let t = theme::anim(ui, resp.id, resp.hovered() && enabled);
+    let painter = ui.painter_at(rect);
+    let box_rect = Rect::from_min_size(
+        Pos2::new(rect.min.x, rect.center().y - 8.0),
+        Vec2::splat(16.0),
+    );
+    if *checked {
+        let fill = theme::lerp_color(Palette::ACCENT, Palette::ACCENT_HOVER, t);
+        painter.rect_filled(box_rect, 4.0, fill);
+        let ck = Stroke::new(1.8, Color32::WHITE);
+        let c = box_rect.center();
+        painter.line_segment(
+            [
+                Pos2::new(c.x - 3.8, c.y + 0.2),
+                Pos2::new(c.x - 1.0, c.y + 3.0),
+            ],
+            ck,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(c.x - 1.0, c.y + 3.0),
+                Pos2::new(c.x + 4.0, c.y - 2.6),
+            ],
+            ck,
+        );
+    } else {
+        painter.rect_filled(box_rect, 4.0, Palette::BG_INPUT);
+        let stroke_color = theme::lerp_color(
+            Palette::BORDER_STRONG,
+            Color32::from_rgb(0x63, 0x69, 0x86),
+            t,
+        );
+        painter.rect_stroke(
+            box_rect,
+            4.0,
+            Stroke::new(1.0, stroke_color),
+            StrokeKind::Inside,
+        );
+    }
+    if !label.is_empty() {
+        let text_color = if enabled {
+            theme::lerp_color(
+                Palette::TEXT_DIM,
+                Palette::TEXT,
+                if *checked { 1.0 } else { t },
+            )
+        } else {
+            Palette::TEXT_FAINT
+        };
+        painter.text(
+            Pos2::new(box_rect.max.x + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            theme::font_medium(13.0),
+            text_color,
+        );
+    }
+    changed
+}
+
+fn format_duration_secs(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+fn single_line_preview(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "(空)".to_string()
+    } else {
+        elide(&collapsed, max_chars)
+    }
+}
+
+fn render_audit_entry_card(
+    ui: &mut Ui,
+    entry: &crate::control::McpAuditEntry,
+    card_w: f32,
+    expanded: bool,
+    expand_seq: &mut Option<u64>,
+    copy_toast: &mut Option<(String, String)>,
+) {
+    Frame::new()
+        .fill(Palette::BG_CARD)
+        .corner_radius(8.0)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width((card_w - 24.0).max(160.0));
+            let hdr = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (cr, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                if expanded {
+                    icons::chevron_down(ui.painter(), cr, Palette::TEXT_SUB);
+                } else {
+                    icons::chevron_right(ui.painter(), cr, Palette::TEXT_SUB);
+                }
+                let (badge_bg, badge_fg, badge_txt) = if entry.ok {
+                    (
+                        Color32::from_rgba_unmultiplied(0x4A, 0xDE, 0x80, 32),
+                        Palette::GREEN,
+                        "成功",
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 32),
+                        Palette::RED,
+                        "失败",
+                    )
+                };
+                Frame::new()
+                    .fill(badge_bg)
+                    .corner_radius(4.0)
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(badge_txt).size(11.0).color(badge_fg));
+                    });
+                ui.label(theme::semibold(&entry.tool, 13.0, Palette::TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new(format!("{} ms", entry.duration_ms))
+                            .size(11.5)
+                            .color(Palette::TEXT_FAINT),
+                    );
+                    ui.label(
+                        RichText::new(entry.timestamp.format("%H:%M:%S%.3f").to_string())
+                            .size(11.5)
+                            .color(Palette::TEXT_SUB),
+                    );
+                });
+            });
+            if hdr.response.interact(Sense::click()).clicked() {
+                *expand_seq = Some(entry.seq);
+            }
+
+            if !expanded {
+                ui.add_space(4.0);
+                let in_preview = single_line_preview(&entry.input, 80);
+                let out_preview = single_line_preview(&entry.output, 80);
+                ui.label(
+                    RichText::new(format!("入参: {in_preview}"))
+                        .font(FontId::monospace(11.0))
+                        .color(Palette::TEXT_SUB),
+                );
+                ui.label(
+                    RichText::new(format!("出参: {out_preview}"))
+                        .font(FontId::monospace(11.0))
+                        .color(if entry.ok {
+                            Palette::TEXT_FAINT
+                        } else {
+                            Palette::RED
+                        }),
+                );
+            } else {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::medium("入参", 12.0, Palette::TEXT_DIM));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if small_button(ui, "复制入参", true).clicked() {
+                            *copy_toast = Some((entry.input.clone(), "已复制入参到剪贴板".into()));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                audit_code_box(ui, &entry.input, (card_w - 46.0).max(120.0), true);
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::medium(
+                        "出参",
+                        12.0,
+                        if entry.ok {
+                            Palette::TEXT_DIM
+                        } else {
+                            Palette::RED
+                        },
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if small_button(ui, "复制出参", true).clicked() {
+                            *copy_toast = Some((entry.output.clone(), "已复制出参到剪贴板".into()));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                audit_code_box(ui, &entry.output, (card_w - 46.0).max(120.0), entry.ok);
+            }
+        });
+}
+
+fn audit_code_box(ui: &mut Ui, content: &str, width: f32, ok: bool) {
+    let shown = if content.chars().count() > 2400 {
+        let prefix: String = content.chars().take(2400).collect();
+        format!("{prefix}\n…（内容过长，请点击「复制」查看完整内容）")
+    } else if content.is_empty() {
+        "(空)".to_string()
+    } else {
+        content.to_string()
+    };
+    Frame::new()
+        .fill(Palette::BG_PANEL)
+        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .corner_radius(6.0)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(width.max(120.0));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(shown)
+                        .font(FontId::monospace(11.5))
+                        .color(if ok { Palette::TEXT_DIM } else { Palette::RED }),
+                )
+                .wrap(),
+            );
+        });
 }
 
 fn small_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {

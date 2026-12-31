@@ -28,6 +28,9 @@ pub struct ControlRequest {
     pub cmd: String,
     #[serde(default)]
     pub args: Value,
+    /// 为 `true` 表示来自 MCP 桥接的底层轮询/步骤调用，不单独记入审计日志。
+    #[serde(default)]
+    pub internal: bool,
 }
 
 /// 应用返回的响应。
@@ -61,34 +64,77 @@ impl ControlResponse {
     }
 }
 
-/// 阻塞式发送一条控制命令并等待响应（供 MCP 桥接进程使用）。
+/// 持久化的本地控制连接（支持同一 TCP 会话连续发送多条命令，供 MCP 服务复用）。
+pub struct ControlStream {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    port: u16,
+    next_id: u64,
+}
+
+impl ControlStream {
+    pub fn connect(port: u16) -> Result<Self, String> {
+        let writer = TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
+            format!(
+                "无法连接 Sun Shell 控制端口 127.0.0.1:{port}（应用未启动或未开启 MCP 服务）: {e}"
+            )
+        })?;
+        let _ = writer.set_read_timeout(Some(Duration::from_secs(190)));
+        let _ = writer.set_write_timeout(Some(Duration::from_secs(10)));
+        let reader_stream = writer
+            .try_clone()
+            .map_err(|e| format!("克隆控制连接失败: {e}"))?;
+        Ok(Self {
+            reader: BufReader::new(reader_stream),
+            writer,
+            port,
+            next_id: 1,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn send(&mut self, cmd: &str, args: Value, internal: bool) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let req = serde_json::json!({
+            "id": id,
+            "cmd": cmd,
+            "args": args,
+            "internal": internal,
+        });
+        let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        self.writer
+            .write_all(line.as_bytes())
+            .and_then(|_| self.writer.write_all(b"\n"))
+            .and_then(|_| self.writer.flush())
+            .map_err(|e| format!("发送控制命令失败: {e}"))?;
+
+        let mut resp_line = String::new();
+        self.reader
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("读取控制响应失败: {e}"))?;
+        if resp_line.trim().is_empty() {
+            return Err("应用关闭了控制连接".into());
+        }
+        let resp: ControlResponse =
+            serde_json::from_str(&resp_line).map_err(|e| format!("解析控制响应失败: {e}"))?;
+        if resp.ok {
+            Ok(resp.data.unwrap_or(Value::Null))
+        } else {
+            Err(resp.error.unwrap_or_else(|| "未知错误".into()))
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// 阻塞式发送一条控制命令并等待响应（单次短连接）。
 pub fn request(port: u16, cmd: &str, args: Value) -> Result<Value, String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("无法连接 Sun Shell 控制端口 127.0.0.1:{port}（应用未启动或未开启 SUN_SHELL_CONTROL=1）: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-
-    let req = serde_json::json!({ "id": 1, "cmd": cmd, "args": args });
-    let line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    stream
-        .write_all(line.as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("发送控制命令失败: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
-        .map_err(|e| format!("读取控制响应失败: {e}"))?;
-    if resp_line.trim().is_empty() {
-        return Err("应用关闭了控制连接".into());
-    }
-    let resp: ControlResponse =
-        serde_json::from_str(&resp_line).map_err(|e| format!("解析控制响应失败: {e}"))?;
-    if resp.ok {
-        Ok(resp.data.unwrap_or(Value::Null))
-    } else {
-        Err(resp.error.unwrap_or_else(|| "未知错误".into()))
-    }
+    let mut conn = ControlStream::connect(port)?;
+    conn.send(cmd, args, false)
 }
