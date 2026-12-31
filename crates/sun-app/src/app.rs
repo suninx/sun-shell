@@ -170,7 +170,7 @@ struct HostKeyPrompt {
     mismatch: bool,
 }
 
-/// 关闭 Brave 模式时，对非只读 MCP 工具弹出的交互授权请求。
+/// 绑定本次控制调用和目标快照，审批后重新校验。
 struct McpAuthPrompt {
     requested: Instant,
     target_key: Value,
@@ -8290,6 +8290,30 @@ mod tests {
             |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn isolated_mcp_pages_render_with_demo_data() {
+        let mut app = test_app();
+        app.mcp_client_statuses = Some(Vec::new());
+        app.view = View::Mcp;
+        app.store.upsert(Profile::new("demo", "demo", "demo"));
+        let id = app
+            .telemetry
+            .register_conn_with_label("demo".into(), "demo", None);
+        app.pairs.trust_test(id);
+        for page in [
+            McpSubTab::Clients,
+            McpSubTab::Overview,
+            McpSubTab::Policies,
+            McpSubTab::Timeline,
+            McpSubTab::Audit,
+            McpSubTab::Tools,
+        ] {
+            app.mcp_sub_tab = page;
+            test_frame(&mut app);
+            assert_eq!(app.view, View::Mcp);
+        }
     }
 
     #[test]

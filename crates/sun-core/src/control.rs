@@ -10,6 +10,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const UNREACHABLE: &str = "无法连接 Sun Shell 控制端口";
+
+/// 只有建立 TCP 连接失败才能推断服务未运行。配对、暂停和授权错误由应用返回。
+pub fn listener_unavailable(message: &str) -> bool {
+    message.starts_with(UNREACHABLE)
+}
+
 /// 默认控制端口。
 pub const DEFAULT_CONTROL_PORT: u16 = 47823;
 
@@ -84,9 +91,7 @@ pub struct ControlStream {
 impl ControlStream {
     pub fn connect(port: u16) -> Result<Self, String> {
         let writer = TcpStream::connect(("127.0.0.1", port)).map_err(|e| {
-            format!(
-                "无法连接 Sun Shell 控制端口 127.0.0.1:{port}（应用未启动或未开启 MCP 服务）: {e}"
-            )
+            format!("{UNREACHABLE} 127.0.0.1:{port}（应用未启动或未开启 MCP 服务）: {e}")
         })?;
         let _ = writer.set_read_timeout(Some(Duration::from_secs(190)));
         let _ = writer.set_write_timeout(Some(Duration::from_secs(10)));

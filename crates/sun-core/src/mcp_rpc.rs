@@ -120,10 +120,42 @@ pub fn all_tool_schemas() -> Vec<Value> {
                 }
             }),
         ),
-tool("exec_command","在已连接标签的独立 SSH 通道执行命令，返回任务 ID。",json!({"type":"object","properties":{"tab_id":{"type":"string"},"command":{"type":"string","minLength":1},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600,"default":60}},"required":["command"]})),
-tool("get_command","查看本连接任务的状态、标准输出、标准错误、退出码和耗时。",json!({"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]})),
-tool("wait_output","等待输出包含指定文本，省略文本时等待任务结束。等待超时不会停止任务。",json!({"type":"object","properties":{"job_id":{"type":"string"},"text":{"type":"string"},"wait_secs":{"type":"integer","minimum":1,"maximum":60,"default":15}},"required":["job_id"]})),
-tool("cancel_command","请求终止 SSH 命令并关闭独立通道，远端进程可能继续运行。",json!({"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]})),
+        tool(
+            "exec_command",
+            "在已连接标签的独立 SSH 通道执行命令，返回任务 ID。",
+            json!({
+                "type":"object",
+                "properties":{
+                    "tab_id":{"type":"string"},
+                    "command":{"type":"string","minLength":1},
+                    "timeout_secs":{"type":"integer","minimum":1,"maximum":3600,"default":60}
+                },
+                "required":["command"]
+            }),
+        ),
+        tool(
+            "get_command",
+            "查看本连接任务的状态、标准输出、标准错误、退出码和耗时。",
+            json!({"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}),
+        ),
+        tool(
+            "wait_output",
+            "等待输出包含指定文本，省略文本时等待任务结束。等待超时不会停止任务。",
+            json!({
+                "type":"object",
+                "properties":{
+                    "job_id":{"type":"string"},
+                    "text":{"type":"string"},
+                    "wait_secs":{"type":"integer","minimum":1,"maximum":60,"default":15}
+                },
+                "required":["job_id"]
+            }),
+        ),
+        tool(
+            "cancel_command",
+            "请求终止 SSH 命令并关闭独立通道，远端进程可能继续运行。",
+            json!({"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"]}),
+        ),
         tool(
             "send_input",
             "向终端发送键盘输入。默认在末尾追加回车执行。",
@@ -547,6 +579,7 @@ fn run_tool(name: &str, args: &Value, backend: &mut dyn McpBackend) -> Result<St
                 "tabs": s["tabs"].as_array().map(|a| a.len()).unwrap_or(0),
                 "active_tab": s["active_tab"],
             }))),
+            Err(e) if !crate::control::listener_unavailable(&e) => Err(e),
             Err(e) => Ok(pretty(json!({
                 "running": false,
                 "port": backend.port(),
@@ -1163,6 +1196,22 @@ fn tool_screenshot(args: &Value, backend: &mut dyn McpBackend) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schemas_match_permissions_and_expose_task_fields() {
+        let schemas = all_tool_schemas();
+        assert_eq!(schemas.len(), MCP_TOOLS.len());
+        for tool in MCP_TOOLS {
+            let matching: Vec<_> = schemas.iter().filter(|s| s["name"] == tool.name).collect();
+            assert_eq!(matching.len(), 1, "{}", tool.name);
+            for key in ["task_id", "reason"] {
+                assert_eq!(
+                    matching[0]["inputSchema"]["properties"][key]["type"],
+                    "string"
+                );
+            }
+        }
+    }
 
     struct MockSftp {
         state: Value,

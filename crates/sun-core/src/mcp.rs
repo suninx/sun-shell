@@ -378,10 +378,30 @@ pub const MCP_TOOLS: &[McpToolMeta] = &[
         description: "回答待确认的主机密钥：accept=true 接受并写入 known_hosts，false 拒绝。",
         read_only: false,
     },
-McpToolMeta{name:"exec_command",description:"在已连接标签的独立 SSH 通道执行命令，返回任务 ID。",category:"终端会话",read_only:false},
-McpToolMeta{name:"get_command",description:"查看本连接任务的状态、标准输出、标准错误、退出码和耗时。",category:"终端会话",read_only:true},
-McpToolMeta{name:"wait_output",description:"等待输出包含指定文本，省略文本时等待任务结束。等待超时不会停止任务。",category:"终端会话",read_only:true},
-McpToolMeta{name:"cancel_command",description:"请求终止 SSH 命令并关闭独立通道，远端进程可能继续运行。",category:"终端会话",read_only:false},
+    McpToolMeta {
+        name: "exec_command",
+        category: "终端会话",
+        description: "在已连接标签的独立 SSH 通道执行命令，返回任务 ID。",
+        read_only: false,
+    },
+    McpToolMeta {
+        name: "get_command",
+        category: "终端会话",
+        description: "查看本连接任务的状态、标准输出、标准错误、退出码和耗时。",
+        read_only: true,
+    },
+    McpToolMeta {
+        name: "wait_output",
+        category: "终端会话",
+        description: "等待输出包含指定文本，省略文本时等待任务结束。等待超时不会停止任务。",
+        read_only: true,
+    },
+    McpToolMeta {
+        name: "cancel_command",
+        category: "终端会话",
+        description: "请求终止 SSH 命令并关闭独立通道，远端进程可能继续运行。",
+        read_only: false,
+    },
     // SFTP 传输
     McpToolMeta {
         name: "open_sftp",

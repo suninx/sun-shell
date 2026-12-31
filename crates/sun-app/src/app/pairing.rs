@@ -8,6 +8,7 @@ pub(super) struct Pairings {
     pub pending: VecDeque<(Instant, control::ControlCall)>,
     scope: ClientScope,
     remember: bool,
+    reviewing: Option<u64>,
 }
 impl Pairings {
     pub fn clear_pending(&mut self) {
@@ -77,8 +78,16 @@ impl SunApp {
             }
         });
         let Some((_, call)) = self.pairs.pending.front() else {
+            self.pairs.remember = false;
+            self.pairs.scope = ClientScope::Read;
+            self.pairs.reviewing = None;
             return;
         };
+        if self.pairs.reviewing != Some(call.conn_id) {
+            self.pairs.reviewing = Some(call.conn_id);
+            self.pairs.scope = ClientScope::Read;
+            self.pairs.remember = false;
+        }
         let id = call.conn_id;
         let key = self.telemetry.pairing(id).ok().flatten();
         let mut answer = None;
@@ -146,38 +155,50 @@ impl SunApp {
         let active = self.telemetry.active_conn_ids();
         let mut dirty = false;
         let mut affected = BTreeSet::new();
-        egui::ScrollArea::vertical().id_salt("clients").show(ui,|ui|{
-            ui.heading("配对与授权");
-            ui.label("每个客户端使用独立配对码。stdio 设置 SUN_SHELL_PAIRING_TOKEN，HTTP / SSE 每次请求使用 Authorization: Bearer <配对码>。");
-            if ui.button("生成并复制新配对码").clicked(){
-                ui.ctx().copy_text(Uuid::new_v4().to_string()); self.toast("配对码已复制，请将它保存在客户端配置中",false);
-            }
-            ui.label("只读可查询会话、屏幕和目录。终端可连接和执行命令。全部工具包含 SFTP 写入、配置修改和审计。");
-            ui.separator();
-            ui.strong("本次连接");
-            self.pairs.local.retain(|id,g|{
-                let before=g.clone();
-                let remove=grant_row(ui,&format!("#{id}"),g);
-                if before!=*g||remove{affected.insert(*id);}
-                if remove{self.pairs.denied.insert(*id);}
-                !remove
-            });
-            ui.strong("已记住的配对");
-            self.mcp_settings.trusted_clients.retain(|hash,g|{
-                let before=g.clone();
-                let remove=grant_row(ui,hash.get(..12).unwrap_or_default(),g);
-                if remove||before!=*g {
-                    dirty=true;
-                    for id in &active{
-                        if self.telemetry.pairing(*id).ok().flatten().as_ref()==Some(hash){
-                            affected.insert(*id);
-                            if remove{self.pairs.denied.insert(*id);}
+        egui::ScrollArea::vertical()
+            .id_salt("clients")
+            .show(ui, |ui| {
+                ui.heading("配对与授权");
+                ui.label("每个客户端使用独立配对码。");
+                ui.monospace("stdio    SUN_SHELL_PAIRING_TOKEN");
+                ui.monospace("HTTP / SSE    Authorization: Bearer <配对码>");
+                if ui.button("生成并复制新配对码").clicked() {
+                    ui.ctx().copy_text(Uuid::new_v4().to_string());
+                    self.toast("配对码已复制，请将它保存在客户端配置中", false);
+                }
+                ui.label("只读可查询会话、屏幕和目录。终端可连接和执行命令。");
+                ui.label("全部工具包含 SFTP 写入、配置修改和审计。");
+                ui.separator();
+                ui.strong("本次连接");
+                self.pairs.local.retain(|id, g| {
+                    let before = g.clone();
+                    let remove = grant_row(ui, &format!("#{id}"), g);
+                    if before != *g || remove {
+                        affected.insert(*id);
+                    }
+                    if remove {
+                        self.pairs.denied.insert(*id);
+                    }
+                    !remove
+                });
+                ui.strong("已记住的配对");
+                self.mcp_settings.trusted_clients.retain(|hash, g| {
+                    let before = g.clone();
+                    let remove = grant_row(ui, hash.get(..12).unwrap_or_default(), g);
+                    if remove || before != *g {
+                        dirty = true;
+                        for id in &active {
+                            if self.telemetry.pairing(*id).ok().flatten().as_ref() == Some(hash) {
+                                affected.insert(*id);
+                                if remove {
+                                    self.pairs.denied.insert(*id);
+                                }
+                            }
                         }
                     }
-                }
-                !remove
+                    !remove
+                });
             });
-        });
         if dirty {
             self.save_mcp_settings();
         }
@@ -228,6 +249,48 @@ impl Pairings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paired_loopback_rechecks_pause_for_shared_control_transport() {
+        let mut app = super::super::tests::test_app();
+        let ctx = app.ctx.clone();
+        let server = control::start_on_port(ctx.clone(), 0, app.telemetry.clone()).unwrap();
+        let port = server.port;
+        app.control = Some(server);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let mut c = sun_core::control::ControlStream::connect(port).unwrap();
+            let identity = c
+                .send(
+                    "_mcp_hello",
+                    json!({"client":"demo","token":Uuid::new_v4()}),
+                    true,
+                )
+                .unwrap();
+            tx.send(identity["conn_id"].as_u64().unwrap()).unwrap();
+            let result = c.send("state", json!({}), true).unwrap();
+            assert!(result["tabs"].is_array());
+            let denied = c.send("state", json!({}), true).unwrap_err();
+            assert!(denied.contains("暂停"));
+        });
+        let id = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        let until = Instant::now() + Duration::from_secs(4);
+        while app.pairs.pending.is_empty() && Instant::now() < until {
+            app.pump_control(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_, call) = app.pairs.pending.pop_front().expect("首次访问需要配对");
+        assert_eq!(call.conn_id, id);
+        app.pairs.trust_test(id);
+        app.route_client(&ctx, call);
+        app.pause_all();
+        while !client.is_finished() && Instant::now() < until {
+            app.pump_control(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.is_finished());
+        client.join().unwrap();
+    }
+
     #[test]
     fn first_use_requires_pairing_and_names_do_not_share_permissions() {
         let mut app = super::super::tests::test_app();

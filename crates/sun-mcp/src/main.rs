@@ -108,6 +108,14 @@ fn port() -> u16 {
 
 struct StdioBackend;
 
+fn launch_probe(state: Result<Value, String>) -> Result<Option<Value>, String> {
+    match state {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if sun_core::control::listener_unavailable(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl McpBackend for StdioBackend {
     fn port(&self) -> u16 {
         port()
@@ -118,7 +126,7 @@ impl McpBackend for StdioBackend {
     }
 
     fn launch_app(&mut self) -> Result<Value, String> {
-        if let Ok(s) = self.control("state", json!({})) {
+        if let Some(s) = launch_probe(self.control("state", json!({})))? {
             return Ok(json!({
                 "launched": false,
                 "running": true,
@@ -134,7 +142,8 @@ impl McpBackend for StdioBackend {
             .map_err(|e| format!("创建日志文件失败: {e}"))?;
 
         let mut cmd = Command::new(&bin);
-        cmd.env("SUN_SHELL_CONTROL", "1")
+        cmd.env_remove("SUN_SHELL_PAIRING_TOKEN")
+            .env("SUN_SHELL_CONTROL", "1")
             .env("SUN_SHELL_CONTROL_PORT", port().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::from(out))
@@ -163,7 +172,8 @@ impl McpBackend for StdioBackend {
                         "log": log_path,
                     }));
                 }
-                Err(e) => last_err = e,
+                Err(e) if sun_core::control::listener_unavailable(&e) => last_err = e,
+                Err(e) => return Err(e),
             }
         }
         Err(format!(
@@ -342,6 +352,26 @@ mod tests {
     use super::*;
     use std::io::BufReader;
     use std::net::TcpListener;
+
+    #[test]
+    fn launch_only_when_listener_is_unreachable() {
+        for msg in [
+            "客户端未配对",
+            "客户端授权已撤销，请重新连接",
+            "MCP 已全局暂停",
+            "审批超时或客户端已断开",
+        ] {
+            assert_eq!(launch_probe(Err(msg.into())), Err(msg.to_owned()));
+        }
+        assert_eq!(
+            launch_probe(Ok(json!({"tabs":[]}))),
+            Ok(Some(json!({"tabs":[]})))
+        );
+        assert_eq!(
+            launch_probe(Err("无法连接 Sun Shell 控制端口 127.0.0.1".into())),
+            Ok(None)
+        );
+    }
 
     #[test]
     fn lost_reply_does_not_replay_input_and_next_query_reconnects() {
