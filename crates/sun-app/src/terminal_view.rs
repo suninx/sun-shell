@@ -55,7 +55,8 @@ impl TerminalView {
         connected: bool,
         font_size: &mut f32,
         theme: &TermTheme,
-    ) {
+    ) -> bool {
+        let mut sent = false;
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
 
         let font_id = FontId::monospace(*font_size);
@@ -63,7 +64,7 @@ impl TerminalView {
             .ctx()
             .fonts_mut(|f| (f.glyph_width(&font_id, 'M'), f.row_height(&font_id)));
         if cell_w <= 0.0 || cell_h <= 0.0 {
-            return;
+            return false;
         }
 
         // 根据可用区域计算行列数并同步到远端。
@@ -218,7 +219,7 @@ impl TerminalView {
             if !out.is_empty() {
                 term.scroll_to_bottom();
                 self.selection = None;
-                let _ = cmd_tx.send(SessionCommand::Input(out));
+                sent = cmd_tx.send(SessionCommand::Input(out)).is_ok();
             }
         }
 
@@ -376,6 +377,7 @@ impl TerminalView {
 
         // 终端被点击时保持焦点；其它控件抢走焦点后不再接收输入。
         let _ = focused;
+        sent
     }
 
     /// 提取当前选区的文本。

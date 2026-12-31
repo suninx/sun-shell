@@ -64,7 +64,16 @@ struct AiCommandRecord {
     enter: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Access {
+    Open,
+    Paused,
+    Revoked,
+}
+
 struct Tab {
+    access: Access,
     id: Uuid,
     profile: Profile,
     term: Terminal,
@@ -385,6 +394,7 @@ pub struct SunApp {
     host_key_prompt: Option<HostKeyPrompt>,
     host_key_queue: VecDeque<HostKeyPrompt>,
     mcp_auth_prompt: Option<McpAuthPrompt>,
+    mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     mcp_pending_connect_brave: BTreeSet<u64>,
     password_prompt: Option<PasswordPrompt>,
@@ -735,6 +745,7 @@ impl SunApp {
             host_key_prompt: None,
             host_key_queue: VecDeque::new(),
             mcp_auth_prompt: None,
+            mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             mcp_pending_connect_brave: BTreeSet::new(),
             password_prompt: None,
@@ -843,6 +854,7 @@ impl SunApp {
     ) -> Uuid {
         let tab_id = Uuid::new_v4();
         self.tabs.push(Tab {
+            access: Access::Open,
             id: tab_id,
             profile,
             term: Terminal::new(24, 80),
@@ -1337,7 +1349,13 @@ impl SunApp {
         if toggle_dock {
             self.terminal_settings_open = !self.terminal_settings_open;
         }
-        if toggle_window_brave {
+        if toggle_window_brave
+            && !self.mcp_paused
+            && self
+                .active
+                .and_then(|i| self.tabs.get(i))
+                .is_some_and(|t| t.access == Access::Open)
+        {
             if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
                 self.tabs[i].mcp_brave = !self.tabs[i].mcp_brave;
                 let on = self.tabs[i].mcp_brave;
@@ -1883,7 +1901,8 @@ impl SunApp {
         // 终端占满剩余区域（MCP 接管时展示实时指令条 + 边框特效）
         let outer_rect = ui.available_rect_before_wrap();
         let mut toggle_brave = false;
-        let mut release_mcp = false;
+        let mut access = None;
+        let mut interrupt = false;
         {
             let theme_idx = self.terminal_theme.min(TERM_THEMES.len() - 1);
             let theme = &TERM_THEMES[theme_idx];
@@ -1891,7 +1910,12 @@ impl SunApp {
             let tab = &mut self.tabs[active];
             let connected = tab.status == TabStatus::Connected;
             let mcp_active = tab.is_mcp_controlled();
-            let show_mcp_bar = mcp_active || tab.mcp_brave || !tab.mcp_commands.is_empty();
+            let show_mcp_bar = self.control.is_some()
+                || self.mcp_paused
+                || tab.access != Access::Open
+                || mcp_active
+                || tab.mcp_brave
+                || !tab.mcp_commands.is_empty();
 
             ui.push_id(tab.id, |ui| {
                 if show_mcp_bar {
@@ -1917,7 +1941,13 @@ impl SunApp {
                                     Palette::TEXT_SUB
                                 };
                                 icons::bot(ui.painter(), br, accent);
-                                let status_text = if mcp_active {
+                                let status_text = if self.mcp_paused {
+                                    "AI 全局已暂停".into()
+                                } else if tab.access == Access::Revoked {
+                                    "已收回 AI 权限".into()
+                                } else if tab.access == Access::Paused {
+                                    "AI 已暂停".into()
+                                } else if mcp_active {
                                     match &tab.mcp_last_client {
                                         Some(c) => format!("MCP 控制中 · {c}"),
                                         None => "MCP 控制中".to_string(),
@@ -1925,7 +1955,7 @@ impl SunApp {
                                 } else if tab.mcp_brave {
                                     "当前窗口 Brave 模式".to_string()
                                 } else {
-                                    "AI 历史执行".to_string()
+                                    "AI 待命".to_string()
                                 };
                                 ui.label(theme::semibold(status_text, 12.0, accent));
 
@@ -1943,13 +1973,36 @@ impl SunApp {
                                         .color(Palette::TEXT),
                                     );
                                 }
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if mcp_active && small_button(ui, "解除标记", true).clicked()
-                                    {
-                                        release_mcp = true;
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if !self.mcp_paused {
+                                    let label = match tab.access {
+                                        Access::Open => "暂停 AI",
+                                        Access::Paused => "恢复 AI",
+                                        Access::Revoked => "重新授权 AI",
+                                    };
+                                    if small_button(ui, label, true).clicked() {
+                                        access = Some(if tab.access == Access::Open {
+                                            Access::Paused
+                                        } else {
+                                            Access::Open
+                                        });
                                     }
+                                    if tab.access != Access::Revoked
+                                        && small_button(ui, "收回权限", true).clicked()
+                                    {
+                                        access = Some(Access::Revoked);
+                                    }
+                                }
+                                if small_button(ui, "中断 Ctrl+C", connected)
+                                    .on_hover_text(
+                                        "暂停本窗口并向交互终端发送一次 Ctrl+C，不能保证进程退出",
+                                    )
+                                    .clicked()
+                                {
+                                    interrupt = true;
+                                }
+                                if tab.access == Access::Open && !self.mcp_paused {
                                     let brave_lbl = if tab.mcp_brave {
                                         "窗口 Brave: 开"
                                     } else {
@@ -1958,17 +2011,17 @@ impl SunApp {
                                     if small_button(ui, brave_lbl, true).clicked() {
                                         toggle_brave = true;
                                     }
-                                    if !tab.mcp_commands.is_empty() {
-                                        let hist_lbl = if tab.mcp_history_open {
-                                            format!("收起记录 ({})", tab.mcp_commands.len())
-                                        } else {
-                                            format!("AI 命令流 ({})", tab.mcp_commands.len())
-                                        };
-                                        if small_button(ui, &hist_lbl, true).clicked() {
-                                            tab.mcp_history_open = !tab.mcp_history_open;
-                                        }
+                                }
+                                if !tab.mcp_commands.is_empty() {
+                                    let hist_lbl = if tab.mcp_history_open {
+                                        format!("收起记录 ({})", tab.mcp_commands.len())
+                                    } else {
+                                        format!("AI 命令流 ({})", tab.mcp_commands.len())
+                                    };
+                                    if small_button(ui, &hist_lbl, true).clicked() {
+                                        tab.mcp_history_open = !tab.mcp_history_open;
                                     }
-                                });
+                                }
                             });
 
                             if tab.mcp_history_open && !tab.mcp_commands.is_empty() {
@@ -2023,8 +2076,14 @@ impl SunApp {
                 }
 
                 Frame::new().fill(theme.bg).show(ui, |ui| {
-                    tab.view
-                        .show(ui, &mut tab.term, &tab.cmd_tx, connected, font_size, theme);
+                    if tab
+                        .view
+                        .show(ui, &mut tab.term, &tab.cmd_tx, connected, font_size, theme)
+                        && tab.access == Access::Open
+                        && (mcp_active || tab.mcp_brave || tab.mcp_last_client.is_some())
+                    {
+                        access = Some(Access::Paused);
+                    }
                 });
             });
 
@@ -2089,10 +2148,11 @@ impl SunApp {
                 false,
             );
         }
-        if release_mcp {
-            let tab = &mut self.tabs[active];
-            tab.mcp_controlled_by.clear();
-            tab.mcp_pulse_until = None;
+        if let Some(next) = access {
+            self.set_access(active, next);
+        }
+        if interrupt {
+            self.interrupt_tab(active);
         }
     }
 
@@ -3434,6 +3494,9 @@ impl SunApp {
                 );
             });
 
+        if !self.mcp_paused && ui.button("全局暂停 MCP  ·  Ctrl/⌘ + Shift + Esc").clicked() {
+            self.pause_all();
+        }
         match self.mcp_sub_tab {
             McpSubTab::Server => self.mcp_server_tab(ui),
             McpSubTab::Tools => self.mcp_tools_tab(ui),
@@ -5019,6 +5082,7 @@ impl SunApp {
                     "host_key_warning": t.host_key_warning,
                     "mcp_controlled": t.is_mcp_controlled(),
                     "mcp_brave": t.mcp_brave,
+                    "mcp_access": t.access,
                     "mcp_commands_count": t.mcp_commands.len(),
                     "sftp_open": sftp_visible,
                     "rows": t.term.rows(),
@@ -5114,6 +5178,7 @@ impl SunApp {
         conn_id: u64,
         client_label: &str,
     ) -> Result<Value, String> {
+        self.check_access(cmd, args)?;
         if cmd != "state" {
             let bypass = self.is_tab_brave(cmd, args);
             if !bypass {
@@ -5691,20 +5756,103 @@ impl SunApp {
                 | "input"
                 | "close_tab"
                 | "focus_tab"
+                | "disconnect"
                 | "host_key_reply"
                 | "get_screen"
                 | "screen"
         );
-        if !tab_scoped {
+        if !tab_scoped
+            && !(matches!(tool_or_cmd, "sftp_connect" | "sftp_toggle" | "open_sftp")
+                && args["tab_id"].is_string())
+        {
             return None;
         }
-        let idx = if let Some(id) = args.get("tab_id").and_then(|v| v.as_str()) {
+        let prompt_id = (tool_or_cmd == "host_key_reply")
+            .then(|| self.pending_host_key().map(|p| p.tab_id.to_string()))
+            .flatten();
+        let idx = if let Some(id) = args
+            .get("tab_id")
+            .and_then(|v| v.as_str())
+            .or(prompt_id.as_deref())
+        {
             self.tabs.iter().position(|t| t.id.to_string() == id)
         } else {
             self.active.filter(|&i| i < self.tabs.len())
         }?;
         let t = &self.tabs[idx];
         Some((t.id, tab_title(t), t.mcp_brave))
+    }
+
+    fn check_access(&self, cmd: &str, args: &Value) -> Result<(), String> {
+        if self.mcp_paused {
+            return Err("MCP 已全局暂停".into());
+        }
+        if cmd == "screenshot" && self.tabs.iter().any(|t| t.access != Access::Open) {
+            return Err("存在已暂停或已收回的窗口，禁止截图".into());
+        }
+        if let Some((id, _, _)) = self.resolve_target_tab(cmd, args) {
+            if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+                match t.access {
+                    Access::Paused => return Err("此窗口已暂停 AI".into()),
+                    Access::Revoked => return Err("此窗口的 AI 权限已收回".into()),
+                    Access::Open => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn deny_pending(&mut self, matches: impl Fn(&McpAuthPrompt) -> bool) {
+        if let Some(p) = self.mcp_auth_prompt.take() {
+            self.mcp_auth_queue.push_front(p);
+        }
+        for p in std::mem::take(&mut self.mcp_auth_queue) {
+            if matches(&p) {
+                self.complete_mcp_auth(&self.ctx.clone(), p, false);
+            } else {
+                self.mcp_auth_queue.push_back(p);
+            }
+        }
+    }
+
+    fn set_access(&mut self, idx: usize, access: Access) {
+        let t = &mut self.tabs[idx];
+        t.access = access;
+        let id = t.id;
+        if access != Access::Open {
+            t.mcp_controlled_by.clear();
+            t.mcp_pulse_until = None;
+            if access == Access::Revoked {
+                t.mcp_brave = false;
+                t.mcp_last_client = None;
+            }
+            self.deny_pending(|p| p.target_tab_id == Some(id) || p.tool == "screenshot");
+        }
+    }
+
+    fn interrupt_tab(&mut self, idx: usize) {
+        if self.tabs[idx].access == Access::Open {
+            self.set_access(idx, Access::Paused);
+        }
+        let failed = self.tabs[idx]
+            .cmd_tx
+            .send(SessionCommand::Input(vec![3]))
+            .is_err();
+        self.toast(
+            if failed {
+                "中断发送失败"
+            } else {
+                "已发送 Ctrl+C，请检查终端输出"
+            },
+            failed,
+        );
+    }
+
+    fn pause_all(&mut self) {
+        self.mcp_paused = true;
+        self.mcp_pending_connect_brave.clear();
+        self.deny_pending(|_| true);
+        self.toast("已全局暂停 MCP，已发出的操作不会自动撤销", false);
     }
 
     fn is_tab_brave(&self, tool_or_cmd: &str, args: &Value) -> bool {
@@ -5721,7 +5869,19 @@ impl SunApp {
         while let Ok(call) = server.calls.try_recv() {
             calls.push(call);
         }
-        for call in calls {
+        for mut call in calls {
+            if let Err(e) = self.check_access(&call.cmd, &call.args) {
+                let _ = call.reply.send(Err(e));
+                continue;
+            }
+            if let Some((id, _, _)) = self.resolve_target_tab(&call.cmd, &call.args) {
+                if call.args.is_null() {
+                    call.args = json!({});
+                }
+                if let Some(obj) = call.args.as_object_mut() {
+                    obj.insert("tab_id".into(), json!(id));
+                }
+            }
             if call.cmd == "_mcp_authorize" {
                 let tool = call
                     .args
@@ -5730,6 +5890,10 @@ impl SunApp {
                     .unwrap_or("unknown")
                     .to_string();
                 let raw_args = call.args.get("args").cloned().unwrap_or(Value::Null);
+                if let Err(e) = self.check_access(&tool, &raw_args) {
+                    let _ = call.reply.send(Err(e));
+                    continue;
+                }
                 let win_brave = self.is_tab_brave(&tool, &raw_args);
                 if win_brave {
                     if self.mcp_settings.disabled_tools.contains(&tool) {
@@ -5840,6 +6004,10 @@ impl SunApp {
         client_label: String,
         reply: std::sync::mpsc::Sender<Result<Value, String>>,
     ) {
+        if let Err(e) = self.check_access(&cmd, &args) {
+            let _ = reply.send(Err(e));
+            return;
+        }
         if cmd == "screenshot" {
             let path = args
                 .get("path")
@@ -6008,7 +6176,24 @@ impl eframe::App for SunApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.pump_events();
         let ctx = ui.ctx().clone();
-        self.pump_control(&ctx);
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Escape,
+            )
+        }) {
+            self.pause_all();
+        }
+        if self.mcp_paused {
+            egui::Panel::top("paused").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(Palette::AMBER, "MCP 已全局暂停 · 已发送的操作可能仍在执行");
+                    if ui.button("恢复全局 MCP").clicked() {
+                        self.mcp_paused = false;
+                    }
+                });
+            });
+        }
 
         // macOS：把原生红绿灯垂直居中到自绘顶栏里（内容延伸到标题栏下方）。
         #[cfg(target_os = "macos")]
@@ -6093,6 +6278,7 @@ impl eframe::App for SunApp {
             .frame(Frame::new().fill(Palette::BG_WINDOW))
             .show(ui, |ui| self.central(ui));
 
+        self.pump_control(&ctx);
         self.modals(&ctx);
         self.render_toast(&ctx);
     }
@@ -8022,6 +8208,38 @@ mod tests {
             |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn takeover_blocks_brave_and_only_explicit_interrupt_sends_ctrl_c() {
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.attach_tab(
+            Profile::new("demo", "demo", "demo"),
+            tx,
+            mpsc::unbounded_channel().1,
+        );
+        app.tabs[0].status = TabStatus::Connected;
+        app.tabs[0].mcp_brave = true;
+        app.set_access(0, Access::Paused);
+        for cmd in ["input", "screen", "disconnect", "close_tab", "screenshot"] {
+            assert!(app.handle_control(cmd, &json!({}), 1, "demo").is_err());
+        }
+        assert!(rx.try_recv().is_err());
+        app.set_access(0, Access::Revoked);
+        assert!(!app.tabs[0].mcp_brave);
+        app.interrupt_tab(0);
+        assert!(matches!(rx.try_recv(),Ok(SessionCommand::Input(bytes)) if bytes==[3]));
+        app.pause_all();
+        app.set_access(0, Access::Open);
+        assert!(app
+            .handle_control("input", &json!({"text":"test"}), 1, "demo")
+            .is_err());
+        app.mcp_paused = false;
+        assert!(app
+            .handle_control("input", &json!({"text":"test"}), 1, "demo")
+            .is_ok());
+        test_frame(&mut app);
     }
 
     #[test]

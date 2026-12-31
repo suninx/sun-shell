@@ -143,6 +143,8 @@ crates/
 
 在左侧导航栏打开 **MCP**，可以在 [MCP 服务器](docs/screenshots/mcp-server.png) 配置客户端，在 [公开的工具](docs/screenshots/mcp-tools.png) 选择允许调用的工具，在 [连接与审计](docs/screenshots/mcp-audit.png) 查看调用参数、结果和耗时。
 
+在应用内按 **Ctrl/⌘ + Shift + Esc** 可暂停所有 MCP 请求。终端支持单独暂停、恢复和收回授权，人工输入会暂停该窗口的 AI 控制。收回时同时关闭窗口 Brave。暂停不会撤销已发出的操作，需中断前台程序时可单独点击 **中断 Ctrl+C**。
+
 当 MCP 客户端操作终端时，顶部会显示客户端名称和最新命令。展开 **AI 命令流** 可查看该标签页的命令记录。下图使用隔离环境中的演示账号和模拟输出。
 
 ![演示客户端控制终端并展开 AI 命令流](docs/screenshots/mcp-terminal.png)

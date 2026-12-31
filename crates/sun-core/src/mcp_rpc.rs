@@ -449,6 +449,13 @@ pub fn invoke_tool(
         if settings.needs_authorization(name) {
             // 在用户确认之前固定会话，等待期间切换主机不能改变操作目标。
             let mut args = args.clone();
+            if matches!(name, "send_input" | "close_tab") && args["tab_id"].as_str().is_none() {
+                if !args.is_object() {
+                    return Err("工具参数必须是对象".into());
+                }
+                let snapshot = state(backend)?;
+                args["tab_id"] = find_tab(&snapshot, None).ok_or("没有活动标签页")?["id"].clone();
+            }
             if matches!(
                 name,
                 "sftp_list" | "sftp_upload" | "sftp_download" | "sftp_delete" | "sftp_mkdir"
