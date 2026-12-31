@@ -231,6 +231,11 @@ impl ControlTelemetry {
         (active, disconnected, logs)
     }
 
+    pub fn active_conn_ids(&self) -> std::collections::HashSet<u64> {
+        let g = self.inner.lock().unwrap();
+        g.active_conns.keys().copied().collect()
+    }
+
     fn client_label(&self, conn_id: u64) -> String {
         let g = self.inner.lock().unwrap();
         g.active_conns

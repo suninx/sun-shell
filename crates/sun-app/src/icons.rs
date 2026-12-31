@@ -582,3 +582,35 @@ pub fn mcp(painter: &Painter, rect: Rect, color: Color32) {
     painter.circle_stroke(top_r, rad, stroke);
     painter.circle_stroke(bot_r, rad, stroke);
 }
+
+/// 机器人（Bot / AI 接管）图标：天线 + 圆角机身 + 双眼。
+pub fn bot(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(rect.width() * 0.08);
+    let stroke = Stroke::new(1.4, color);
+    // 天线
+    let ant_top = Pos2::new(r.center().x, r.min.y + r.height() * 0.06);
+    let head_top = Pos2::new(r.center().x, r.min.y + r.height() * 0.28);
+    painter.line_segment([ant_top, head_top], stroke);
+    painter.circle_filled(ant_top, (r.width() * 0.09).max(1.2), color);
+    // 头部方框
+    let head = Rect::from_min_max(
+        Pos2::new(r.min.x + r.width() * 0.06, head_top.y),
+        Pos2::new(r.max.x - r.width() * 0.06, r.max.y - r.height() * 0.06),
+    );
+    painter.rect_stroke(head, 3.0, stroke, eframe::egui::StrokeKind::Inside);
+    // 双眼
+    let eye_y = head.min.y + head.height() * 0.44;
+    let eye_dx = head.width() * 0.22;
+    let eye_r = (r.width() * 0.09).max(1.2);
+    painter.circle_filled(Pos2::new(head.center().x - eye_dx, eye_y), eye_r, color);
+    painter.circle_filled(Pos2::new(head.center().x + eye_dx, eye_y), eye_r, color);
+    // 嘴巴横线
+    let mouth_y = head.min.y + head.height() * 0.74;
+    painter.line_segment(
+        [
+            Pos2::new(head.center().x - eye_dx * 0.8, mouth_y),
+            Pos2::new(head.center().x + eye_dx * 0.8, mouth_y),
+        ],
+        Stroke::new(1.2, color),
+    );
+}
