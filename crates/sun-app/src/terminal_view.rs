@@ -1,15 +1,16 @@
 //! 终端视图：把 `vt100` 屏幕网格绘制到 egui，并处理键盘/鼠标输入。
 
 use eframe::egui::{
-    Align2, Color32, Event, FontId, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind,
-    Ui, Vec2,
+    text::{ByteIndex, LayoutJob, LayoutSection, TextFormat},
+    Color32, Event, FontId, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
 };
 use sun_core::ssh::SessionCommand;
 use sun_core::term::Terminal;
 use tokio::sync::mpsc::UnboundedSender;
 use vt100::Color as VtColor;
 
-use crate::theme::{Palette, TermTheme};
+use crate::theme::{self, Palette, TermTheme};
 
 const PAD: f32 = 8.0;
 const MIN_FONT_SIZE: f32 = 9.0;
@@ -31,6 +32,18 @@ impl Selection {
         }
     }
 
+    fn from_drag(screen: &vt100::Screen, anchor: (u16, u16), tip: (u16, u16)) -> Self {
+        let mut sel = Self::normalized(anchor, tip);
+        // 从全角字符的后半格起选时，也要选中它的起始格。
+        if screen
+            .cell(sel.start.0, sel.start.1)
+            .is_some_and(vt100::Cell::is_wide_continuation)
+        {
+            sel.start.1 = sel.start.1.saturating_sub(1);
+        }
+        sel
+    }
+
     fn contains(&self, row: u16, col: u16) -> bool {
         (row, col) >= self.start && (row, col) <= self.end
     }
@@ -41,7 +54,7 @@ impl Selection {
 pub struct TerminalView {
     pub focus_next: bool,
     selection: Option<Selection>,
-    dragging: bool,
+    drag_anchor: Option<(u16, u16)>,
     sent_size: Option<(u16, u16)>,
 }
 
@@ -56,12 +69,13 @@ impl TerminalView {
         connected: bool,
         allow_input: bool,
         font_size: &mut f32,
+        ligatures: bool,
         theme: &TermTheme,
     ) -> bool {
         let mut sent = false;
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
 
-        let font_id = FontId::monospace(*font_size);
+        let font_id = theme::terminal_font(*font_size, ligatures);
         let (cell_w, cell_h) = ui
             .ctx()
             .fonts_mut(|f| (f.glyph_width(&font_id, 'M'), f.row_height(&font_id)));
@@ -74,7 +88,10 @@ impl TerminalView {
             (((rect.width() - 2.0 * PAD) / cell_w).floor() as i64).clamp(2, u16::MAX as i64) as u16;
         let rows = (((rect.height() - 2.0 * PAD) / cell_h).floor() as i64).clamp(2, u16::MAX as i64)
             as u16;
-        term.resize(rows, cols);
+        if term.resize(rows, cols) {
+            self.selection = None;
+            self.drag_anchor = None;
+        }
         // 本地网格可在握手阶段变化。首次连接成功时必须同步一次最新尺寸。
         if !connected {
             self.sent_size = None;
@@ -95,22 +112,18 @@ impl TerminalView {
         }
         if response.drag_started() {
             response.request_focus();
-            if let Some(pos) = response.interact_pointer_pos() {
-                let cell = cell_at(pos, origin, cell_w, cell_h, rows, cols);
-                self.selection = Some(Selection::normalized(cell, cell));
-                self.dragging = true;
-            }
+            self.drag_anchor = ui
+                .input(|i| i.pointer.press_origin())
+                .map(|pos| cell_at(pos, origin, cell_w, cell_h, rows, cols));
         }
-        if response.dragged() && self.dragging {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let cell = cell_at(pos, origin, cell_w, cell_h, rows, cols);
-                if let Some(sel) = self.selection {
-                    self.selection = Some(Selection::normalized(sel.start, cell));
-                }
+        if response.dragged() || response.drag_stopped() {
+            if let (Some(anchor), Some(pos)) = (self.drag_anchor, response.interact_pointer_pos()) {
+                let tip = cell_at(pos, origin, cell_w, cell_h, rows, cols);
+                self.selection = Some(Selection::from_drag(term.screen(), anchor, tip));
             }
         }
         if response.drag_stopped() {
-            self.dragging = false;
+            self.drag_anchor = None;
         }
 
         // 滚轮回看历史输出。
@@ -232,54 +245,22 @@ impl TerminalView {
         let screen = term.screen();
         let scrolled = term.scrollback() > 0;
 
-        // 1) 背景色 + 选区
-        for row in 0..rows {
-            let y = origin.y + row as f32 * cell_h;
-            for col in 0..cols {
-                let Some(cell) = screen.cell(row, col) else {
-                    continue;
-                };
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-                let mut fg = resolve_color(cell.fgcolor(), theme.fg, cell.bold(), theme);
-                let mut bg = resolve_color(cell.bgcolor(), theme.bg, false, theme);
-                if cell.inverse() {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if bg != theme.bg {
-                    let w = if cell.is_wide() { 2.0 } else { 1.0 };
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(origin.x + col as f32 * cell_w, y),
-                            Vec2::new(cell_w * w, cell_h),
-                        ),
-                        0.0,
-                        bg,
-                    );
-                }
-                if let Some(sel) = self.selection {
-                    if sel.contains(row, col) {
-                        painter.rect_filled(
-                            Rect::from_min_size(
-                                Pos2::new(origin.x + col as f32 * cell_w, y),
-                                Vec2::new(cell_w, cell_h),
-                            ),
-                            0.0,
-                            theme.selection(),
-                        );
-                    }
-                }
+        let cursor = (connected && !scrolled && !screen.hide_cursor()).then(|| {
+            let (row, col) = screen.cursor_position();
+            if screen
+                .cell(row, col)
+                .is_some_and(vt100::Cell::is_wide_continuation)
+            {
+                (row, col.saturating_sub(1))
+            } else {
+                (row, col)
             }
-        }
+        });
 
-        // 2) 文字（把相同样式的连续单元格合并成一次绘制）
+        // 先绘制整行背景，再画字形，防止相邻单元的背景盖住跨列字形。
+        let mut runs: Vec<TextRun> = Vec::new();
         for row in 0..rows {
             let y = origin.y + row as f32 * cell_h;
-            let mut run = String::new();
-            let mut run_start: u16 = 0;
-            let mut run_style: Option<(Color32, bool)> = None; // (fg, underline)
-
             for col in 0..cols {
                 let Some(cell) = screen.cell(row, col) else {
                     continue;
@@ -287,6 +268,11 @@ impl TerminalView {
                 if cell.is_wide_continuation() {
                     continue;
                 }
+                let columns = if cell.is_wide() { 2 } else { 1 };
+                let rect = Rect::from_min_size(
+                    Pos2::new(origin.x + col as f32 * cell_w, y),
+                    Vec2::new(cell_w * columns as f32, cell_h),
+                );
                 let mut fg = resolve_color(cell.fgcolor(), theme.fg, cell.bold(), theme);
                 let mut bg = resolve_color(cell.bgcolor(), theme.bg, false, theme);
                 if cell.inverse() {
@@ -295,65 +281,64 @@ impl TerminalView {
                 if cell.dim() {
                     fg = fg.gamma_multiply(0.65);
                 }
-                let style = (fg, cell.underline());
-                let contents = cell.contents();
-
-                if run_style != Some(style) {
-                    flush_run(
-                        &painter, &mut run, run_start, run_style, origin, y, cell_w, cell_h,
-                        &font_id,
-                    );
-                    run_start = col;
-                    run_style = Some(style);
+                if bg != theme.bg {
+                    painter.rect_filled(rect, 0.0, bg);
                 }
-                if !contents.is_empty() {
-                    run.push_str(contents);
-                } else {
-                    run.push(' ');
+                let selected = self.selection.is_some_and(|sel| sel.contains(row, col));
+                if selected {
+                    painter.rect_filled(rect, 0.0, theme.selection());
                 }
-            }
-            flush_run(
-                &painter, &mut run, run_start, run_style, origin, y, cell_w, cell_h, &font_id,
-            );
-        }
-
-        // 3) 光标
-        if connected && !scrolled && !screen.hide_cursor() {
-            let (crow, ccol) = screen.cursor_position();
-            if crow < rows && ccol < cols {
-                let crect = Rect::from_min_size(
-                    Pos2::new(
-                        origin.x + ccol as f32 * cell_w,
-                        origin.y + crow as f32 * cell_h,
-                    ),
-                    Vec2::new(cell_w, cell_h),
-                );
-                if focused {
-                    painter.rect_filled(crect, 0.0, theme.cursor);
-                    if let Some(cell) = screen.cell(crow, ccol) {
-                        let contents = cell.contents();
-                        if !contents.trim().is_empty() {
-                            painter.text(
-                                crect.min,
-                                Align2::LEFT_TOP,
-                                contents,
-                                font_id.clone(),
-                                theme.bg,
-                            );
-                        }
+                let on_cursor = cursor == Some((row, col));
+                if on_cursor {
+                    if focused {
+                        painter.rect_filled(rect, 0.0, theme.cursor);
+                        fg = theme.bg;
+                    } else {
+                        painter.rect_stroke(
+                            rect,
+                            0.0,
+                            Stroke::new(1.0, theme.cursor),
+                            StrokeKind::Inside,
+                        );
                     }
-                } else {
-                    painter.rect_stroke(
-                        crect,
-                        0.0,
-                        Stroke::new(1.0, theme.cursor),
-                        StrokeKind::Inside,
-                    );
                 }
+
+                let contents = cell.contents();
+                if contents.is_empty() && !cell.underline() {
+                    continue;
+                }
+                let style = RunStyle {
+                    fg,
+                    underline: cell.underline(),
+                    selected,
+                };
+                // 光标、选区边缘、全角字符和组合字符都是独立的排版边界。
+                let joinable = !on_cursor && columns == 1 && contents.len() == 1;
+                if let Some(last) = runs.last_mut().filter(|run| {
+                    joinable && run.joinable && run.start + run.columns == col && run.style == style
+                }) {
+                    last.columns += 1;
+                    last.text.push_str(contents);
+                } else {
+                    runs.push(TextRun {
+                        start: col,
+                        columns,
+                        text: contents.to_owned(),
+                        style,
+                        joinable,
+                    });
+                }
+            }
+            for run in runs.drain(..) {
+                let rect = Rect::from_min_size(
+                    Pos2::new(origin.x + run.start as f32 * cell_w, y),
+                    Vec2::new(cell_w * run.columns as f32, cell_h),
+                );
+                run.paint(&painter, rect, &font_id, ligatures);
             }
         }
 
-        // 4) 滚动位置提示
+        // 滚动位置提示
         if scrolled {
             let sb = term.scrollback();
             let text = format!(" 回看历史 · 上滚 {sb} 行 · 按任意键返回底部 ");
@@ -380,8 +365,6 @@ impl TerminalView {
             painter.galley(badge.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
         }
 
-        // 终端被点击时保持焦点；其它控件抢走焦点后不再接收输入。
-        let _ = focused;
         sent
     }
 
@@ -389,16 +372,10 @@ impl TerminalView {
     pub fn selection_text(&self, term: &Terminal) -> Option<String> {
         let sel = self.selection?;
         let screen = term.screen();
-        if sel.start == sel.end {
-            return None;
-        }
-        let text = screen.contents_between(sel.start.0, sel.start.1, sel.end.0, sel.end.1);
-        let trimmed = text.trim_end().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
+        // 选区包含末格，vt100 的 end_col 为开区间。
+        let end_col = sel.end.1.saturating_add(1).min(term.cols());
+        let text = screen.contents_between(sel.start.0, sel.start.1, sel.end.0, end_col);
+        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -412,47 +389,49 @@ fn cell_at(pos: Pos2, origin: Pos2, cell_w: f32, cell_h: f32, rows: u16, cols: u
     (row, col)
 }
 
-/// 把一段同色文本画出来，并在需要时补下划线。
-#[allow(clippy::too_many_arguments)]
-fn flush_run(
-    painter: &Painter,
-    run: &mut String,
-    start_col: u16,
-    style: Option<(Color32, bool)>,
-    origin: Pos2,
-    y: f32,
-    cell_w: f32,
-    cell_h: f32,
-    font_id: &FontId,
-) {
-    let Some((fg, underline)) = style else {
-        run.clear();
-        return;
-    };
-    if run.trim().is_empty() {
-        run.clear();
-        return;
+#[derive(Clone, Copy, PartialEq)]
+struct RunStyle {
+    fg: Color32,
+    underline: bool,
+    selected: bool,
+}
+
+struct TextRun {
+    start: u16,
+    columns: u16,
+    text: String,
+    style: RunStyle,
+    joinable: bool,
+}
+
+impl TextRun {
+    fn paint(self, painter: &Painter, rect: Rect, font: &FontId, ligatures: bool) {
+        let color = self.style.fg;
+        if !self.text.trim().is_empty() {
+            let format = TextFormat::simple(font.clone(), color);
+            let job = if ligatures || !self.joinable || self.columns == 1 {
+                LayoutJob::simple_format(self.text, format)
+            } else {
+                // egui 只在同一 section 内塑形。关闭连字仍批量绘制整段 ASCII。
+                let sections = (0..self.text.len())
+                    .map(|i| LayoutSection::new(ByteIndex(i)..ByteIndex(i + 1), format.clone()))
+                    .collect();
+                LayoutJob {
+                    text: self.text,
+                    sections,
+                    ..Default::default()
+                }
+            };
+            painter.galley(rect.min, painter.layout_job(job), color);
+        }
+        if self.style.underline {
+            let y = rect.bottom() - 1.5;
+            painter.line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                Stroke::new(1.0, color),
+            );
+        }
     }
-    let x = origin.x + start_col as f32 * cell_w;
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        run.as_str(),
-        font_id.clone(),
-        fg,
-    );
-    if underline {
-        // 粗略按字符宽度估算下划线长度。
-        let width = run.chars().count() as f32 * cell_w;
-        painter.line_segment(
-            [
-                Pos2::new(x, y + cell_h - 1.5),
-                Pos2::new(x + width, y + cell_h - 1.5),
-            ],
-            Stroke::new(1.0, fg),
-        );
-    }
-    run.clear();
 }
 
 fn resolve_color(c: VtColor, default: Color32, bold: bool, theme: &TermTheme) -> Color32 {
@@ -604,6 +583,118 @@ pub fn encode_key(key: Key, modifiers: Modifiers, app_cursor: bool) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui;
+
+    fn frame(
+        ctx: &egui::Context,
+        view: &mut TerminalView,
+        term: &mut Terminal,
+        ligatures: bool,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(440., 180.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                view.show(
+                    ui,
+                    term,
+                    &tx,
+                    true,
+                    true,
+                    &mut 14.0,
+                    ligatures,
+                    &theme::TERM_THEMES[0],
+                );
+            },
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn texts(output: &egui::FullOutput) -> Vec<&egui::epaint::TextShape> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ligature_shapes_two_columns_and_splits_at_cursor() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut term = Terminal::new(3, 20);
+        let mut view = TerminalView::default();
+        term.process(b"->");
+        let off = frame(&ctx, &mut view, &mut term, false, vec![]);
+        assert_eq!(texts(&off)[0].galley.job.sections.len(), 2);
+
+        let on = frame(&ctx, &mut view, &mut term, true, vec![]);
+        let arrow = texts(&on)[0];
+        assert_eq!(arrow.galley.text(), "->");
+        assert_eq!(arrow.galley.job.sections.len(), 1);
+        let w = ctx.fonts_mut(|fonts| fonts.glyph_width(&theme::terminal_font(14.0, true), 'M'));
+        assert!((arrow.galley.size().x - 2.0 * w).abs() < 0.1);
+        assert_eq!(term.screen().cursor_position(), (0, 2));
+
+        term.process(b"\x1b[D");
+        let split = frame(&ctx, &mut view, &mut term, true, vec![]);
+        let parts = texts(&split);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].galley.text(), "-");
+        assert_eq!(parts[1].galley.text(), ">");
+        assert!((parts[1].pos.x - arrow.pos.x - w).abs() < 0.1);
+        // 同一字体的实际光栅字形发生改变，排除仅合并绘制调用的情况。
+        assert!(parts
+            .iter()
+            .zip(&arrow.galley.rows[0].glyphs)
+            .any(|(part, glyph)| part.galley.rows[0].glyphs[0].uv_rect.size != glyph.uv_rect.size));
+        assert_eq!(term.screen().contents(), "->");
+    }
+
+    #[test]
+    fn reverse_drag_keeps_original_anchor_and_copies_inclusive_columns() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut term = Terminal::new(3, 20);
+        let mut view = TerminalView::default();
+        term.process("中->x".as_bytes());
+        let first = frame(&ctx, &mut view, &mut term, true, vec![]);
+        let arrow = texts(&first)[1];
+        let w = ctx.fonts_mut(|fonts| fonts.glyph_width(&theme::terminal_font(14.0, true), 'M'));
+        let pos = |col: f32| arrow.pos + Vec2::new(w * (col + 0.5), 6.);
+        let button = |pressed, pos| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut drag = |events| frame(&ctx, &mut view, &mut term, true, events);
+        drag(vec![Event::PointerMoved(pos(1.)), button(true, pos(1.))]);
+        drag(vec![Event::PointerMoved(pos(-1.))]);
+        drag(vec![Event::PointerMoved(pos(0.))]);
+        let marked = drag(vec![button(false, pos(0.))]);
+        assert_eq!(texts(&marked)[1].galley.text(), "->");
+        let copied = drag(vec![Event::Copy]);
+        assert!(copied
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s=="->")));
+        view.selection = Some(Selection::from_drag(term.screen(), (0, 1), (0, 2)));
+        assert_eq!(view.selection_text(&term).as_deref(), Some("中-"));
+        let partial = frame(&ctx, &mut view, &mut term, true, vec![]);
+        assert_eq!(texts(&partial)[1].galley.text(), "-");
+        assert_eq!(texts(&partial)[2].galley.text(), ">x");
+    }
 
     #[test]
     fn selection_normalizes() {

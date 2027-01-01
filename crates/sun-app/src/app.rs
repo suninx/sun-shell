@@ -496,6 +496,7 @@ pub struct SunApp {
     host_group_filter: Option<String>,
     terminal_theme: usize,
     terminal_font_size: f32,
+    terminal_ligatures: bool,
     terminal_settings_open: bool,
     split: Option<split::Split>,
     known_hosts_cache: Option<std::io::Result<ssh::hosts::HostFile>>,
@@ -900,6 +901,7 @@ impl SunApp {
             host_group_filter: None,
             terminal_theme: 0,
             terminal_font_size: 14.0,
+            terminal_ligatures: false,
             terminal_settings_open: false,
             split: None,
             known_hosts_cache: None,
@@ -2350,6 +2352,7 @@ impl SunApp {
                         connected,
                         allow_input,
                         font_size,
+                        self.terminal_ligatures,
                         theme,
                     ) && tab.access == Access::Open
                         && (mcp_active || tab.mcp_brave || tab.mcp_last_client.is_some())
@@ -2428,7 +2431,7 @@ impl SunApp {
         }
     }
 
-    /// 终端外观抽屉：字号 + 主题列表（带缩略预览）。
+    /// 终端外观抽屉：字号、连字和主题列表。
     fn terminal_settings_ui(&mut self, ui: &mut Ui) {
         // 标题
         ui.horizontal(|ui| {
@@ -2516,6 +2519,21 @@ impl SunApp {
                 if plus.clicked() {
                     self.terminal_font_size = (self.terminal_font_size + 1.0).min(28.0);
                 }
+            });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.terminal_ligatures, "编程连字")
+                .on_hover_text("使用 JetBrains Mono 合并 ->、=> 等符号，复制时保留原字符。");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button("字体许可", |ui| {
+                    ui.set_width(450.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(theme::FONT_LICENSE).wrap());
+                        });
+                });
             });
         });
         ui.add_space(12.0);
@@ -5562,6 +5580,9 @@ impl SunApp {
                 if let Some(size) = args.get("font_size").and_then(|v| v.as_f64()) {
                     self.terminal_font_size = (size as f32).clamp(9.0, 28.0);
                 }
+                if let Some(enabled) = args.get("ligatures").and_then(|v| v.as_bool()) {
+                    self.terminal_ligatures = enabled;
+                }
                 if let Some(g) = args.get("group_filter") {
                     self.host_group_filter =
                         g.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
@@ -5595,6 +5616,7 @@ impl SunApp {
                     "settings_open": self.terminal_settings_open,
                     "theme": TERM_THEMES[self.terminal_theme.min(TERM_THEMES.len() - 1)].name,
                     "font_size": self.terminal_font_size,
+                    "ligatures": self.terminal_ligatures,
                     "group_filter": self.host_group_filter,
                 }))
             }
@@ -8629,6 +8651,34 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+
+    #[test]
+    fn terminal_settings_toggle_ligatures_on_the_active_tab() {
+        let mut app = test_app();
+        app.attach_tab(
+            Profile::new("demo", "localhost", "u"),
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().1,
+        );
+        app.terminal_settings_open = true;
+        app.tabs[0].term.process(b"=>");
+        test_frame(&mut app);
+        let mut shapes = render(&mut app, vec![]);
+        assert!(!app.terminal_ligatures);
+        for enabled in [true, false] {
+            let pos = text_rect(&shapes, "编程连字").unwrap().center();
+            shapes = render(&mut app, click_at(pos));
+            assert_eq!(app.terminal_ligatures, enabled);
+            assert!(shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "=>"
+                    && t.galley.job.sections.len() == if enabled { 1 } else { 2 }
+            )));
+        }
+        let pos = text_rect(&shapes, "字体许可").unwrap().center();
+        render(&mut app, click_at(pos));
+        let opened = render(&mut app, vec![]);
+        assert!(text_rect(&opened, "Copyright 2020 The JetBrains Mono").is_some());
     }
 
     #[test]

@@ -425,6 +425,23 @@ const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf")
 const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 
+// 两个内置字体家族共用 SIL OFL 1.1，随应用提供完整许可文本。
+pub const FONT_LICENSE: &str = concat!(
+    "Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)\n",
+    include_str!("../assets/fonts/Inter-LICENSE.txt"),
+);
+
+pub fn terminal_font(size: f32, ligatures: bool) -> egui::FontId {
+    if ligatures {
+        egui::FontId::new(
+            size,
+            FontFamily::Name(betamax_fonts::JETBRAINS_MONO_FAMILY.into()),
+        )
+    } else {
+        egui::FontId::monospace(size)
+    }
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -512,6 +529,17 @@ fn install_fonts(ctx: &egui::Context) {
             .insert("sun-cjk-mono".into(), Arc::new(mono));
         mono_family.push("sun-cjk-mono".into());
     }
+    // 编程连字只替换终端的首选字体，保留系统等宽与中文回退。
+    let name = betamax_fonts::JETBRAINS_MONO_FAMILY;
+    fonts.font_data.insert(
+        name.into(),
+        Arc::new(FontData::from_static(betamax_fonts::JETBRAINS_MONO)),
+    );
+    let mut ligature_family = mono_family.clone();
+    ligature_family.insert(0, name.into());
+    fonts
+        .families
+        .insert(FontFamily::Name(name.into()), ligature_family);
     fonts.families.insert(FontFamily::Monospace, mono_family);
 
     // 比例字体家族：Inter + 中文回退 + emoji。
