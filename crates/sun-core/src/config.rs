@@ -37,6 +37,9 @@ pub struct Profile {
     #[serde(default = "default_port")]
     pub port: u16,
     pub username: String,
+    /// 单跳 ProxyJump，按配置 ID 引用，不复制凭据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_id: Option<String>,
     #[serde(default)]
     pub auth: AuthMethod,
     /// 密码。仅当 `save_secret == true` 时才会写入磁盘。
@@ -76,6 +79,7 @@ impl Profile {
             host,
             port: 22,
             username: username.into(),
+            jump_id: None,
             auth: AuthMethod::Password,
             password: None,
             save_secret: false,

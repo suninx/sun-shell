@@ -35,6 +35,7 @@ pub struct SessionParams {
     pub port: u16,
     pub username: String,
     pub use_agent: bool,
+    pub jump: Option<Box<SessionParams>>,
     pub password: Option<String>,
     pub key_path: Option<String>,
     pub passphrase: Option<String>,
@@ -100,6 +101,8 @@ pub type ClientHandle = Handle<ClientHandler>;
 
 mod agent;
 pub mod hosts;
+#[cfg(test)]
+mod jump_tests;
 pub mod keys;
 
 /// 客户端回调处理器：负责主机密钥校验。
@@ -110,6 +113,7 @@ pub struct ClientHandler {
     events: mpsc::UnboundedSender<SessionEvent>,
     notify: Arc<dyn Fn() + Send + Sync>,
     confirmation_pending: Arc<AtomicBool>,
+    _jump: Option<Arc<ClientHandle>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -238,6 +242,33 @@ async fn establish_handle(
     events: &mpsc::UnboundedSender<SessionEvent>,
     notify: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Option<Arc<Handle<ClientHandler>>>, String> {
+    let Some(jump) = params.jump.as_deref() else {
+        return connect_one(params, None, commands, events, notify).await;
+    };
+    if jump.jump.is_some() {
+        return Err("不支持多级跳板机".into());
+    }
+    let Some(handle) = connect_one(jump, None, commands, events, notify)
+        .await
+        .map_err(|e| format!("跳板机 {} · {e}", jump.host))?
+    else {
+        return Ok(None);
+    };
+    connect_one(params, Some(handle), commands, events, notify)
+        .await
+        .map_err(|e| format!("目标主机 {} · {e}", params.host))
+}
+
+trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Transport for T {}
+
+async fn connect_one(
+    params: &SessionParams,
+    jump: Option<Arc<ClientHandle>>,
+    commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+    notify: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<Option<Arc<ClientHandle>>, String> {
     let mut cfg = client::Config::default();
     cfg.keepalive_interval = Some(Duration::from_secs(30));
     cfg.keepalive_max = 3;
@@ -254,16 +285,29 @@ async fn establish_handle(
         events: events.clone(),
         notify: notify.clone(),
         confirmation_pending: confirmation_pending.clone(),
+        _jump: jump.clone(),
     };
 
-    let addr = (params.host.as_str(), params.port);
-    let socket = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let socket: Box<dyn Transport> = if let Some(proxy) = jump {
+        let channel = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            proxy.channel_open_direct_tcpip(&params.host, params.port.into(), "127.0.0.1", 0),
+        )
         .await
-        .map_err(|_| format!("连接 {}:{} 超时", params.host, params.port))?
-        .map_err(|e| format!("连接 {}:{} 失败: {e}", params.host, params.port))?;
-    if config.nodelay {
-        let _ = socket.set_nodelay(true);
-    }
+        .map_err(|_| "跳板机打开目标通道超时")?
+        .map_err(|e| format!("跳板机无法打开目标通道 · {e}"))?;
+        Box::new(channel.into_stream())
+    } else {
+        let addr = (params.host.as_str(), params.port);
+        let socket = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| format!("连接 {}:{} 超时", params.host, params.port))?
+            .map_err(|e| format!("连接 {}:{} 失败: {e}", params.host, params.port))?;
+        if config.nodelay {
+            let _ = socket.set_nodelay(true);
+        }
+        Box::new(socket)
+    };
     let mut connect = Box::pin(client::connect_stream(config, socket, handler));
     let mut remaining = CONNECT_TIMEOUT;
     let mut last_tick = std::time::Instant::now();

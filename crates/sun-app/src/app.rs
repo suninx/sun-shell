@@ -270,6 +270,7 @@ enum PasswordPromptTarget {
 struct PasswordPrompt {
     profile: Profile,
     target: PasswordPromptTarget,
+    destination: Option<Profile>,
     input: String,
     error: Option<String>,
     focus_requested: bool,
@@ -641,6 +642,7 @@ fn build_session_params(profile: &Profile) -> SessionParams {
         port: profile.port,
         username: profile.username.clone(),
         use_agent: matches!(profile.auth, AuthMethod::Agent),
+        jump: None,
         password: profile
             .password
             .clone()
@@ -934,9 +936,59 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     /// 打开新建 / 编辑主机抽屉，并注入已有分组列表（供分组下拉选择）。
-    fn open_editor(&mut self, editor: ProfileEditor) {
+    fn open_editor(&mut self, mut editor: ProfileEditor) {
+        let is_jump = self
+            .store
+            .profiles()
+            .iter()
+            .any(|child| child.jump_id.as_ref() == Some(&editor.working.id));
+        editor.jumps = self
+            .store
+            .profiles()
+            .iter()
+            .filter(|p| !is_jump && p.id != editor.working.id && p.jump_id.is_none())
+            .map(|p| (p.id.clone(), format!("{} · {}", p.name, p.display_target())))
+            .collect();
         self.view = View::Hosts;
         self.editor = Some(editor.with_groups(self.store.all_groups()));
+    }
+
+    fn prepare_connection(
+        &mut self,
+        profile: &Profile,
+        target: PasswordPromptTarget,
+    ) -> Option<SessionParams> {
+        let mut params = build_session_params(profile);
+        let jump = if let Some(id) = &profile.jump_id {
+            let Some(p) = self
+                .store
+                .get(id)
+                .filter(|p| p.id != profile.id && p.jump_id.is_none())
+            else {
+                self.toast("跳板机不存在或配置了多级跳转，请重新选择", true);
+                return None;
+            };
+            params.jump = Some(Box::new(build_session_params(p)));
+            Some(p)
+        } else {
+            None
+        };
+        let missing = jump
+            .filter(|p| needs_credential(p))
+            .or_else(|| needs_credential(profile).then_some(profile));
+        if let Some(p) = missing {
+            self.password_prompt = Some(PasswordPrompt {
+                profile: p.clone(),
+                destination: (p.id != profile.id).then(|| profile.clone()),
+                target,
+                input: String::new(),
+                error: None,
+                focus_requested: false,
+            });
+            None
+        } else {
+            Some(params)
+        }
     }
 
     fn connect_profile(&mut self, profile: Profile) -> Uuid {
@@ -945,21 +997,13 @@ impl SunApp {
         // 发起新连接时收起之前遗留的密码输入框。
         self.password_prompt = None;
         // 密码认证但内存中没有密码（未保存或密钥不匹配无法解密）→ 弹窗询问。
-        if needs_credential(&profile) {
-            self.password_prompt = Some(PasswordPrompt {
-                profile,
-                target: PasswordPromptTarget::Terminal,
-                input: String::new(),
-                error: None,
-                focus_requested: false,
-            });
+        let Some(params) = self.prepare_connection(&profile, PasswordPromptTarget::Terminal) else {
             return Uuid::nil();
-        }
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
-        let params = build_session_params(&profile);
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new({
             let ctx = self.ctx.clone();
             move || ctx.request_repaint()
@@ -1003,16 +1047,9 @@ impl SunApp {
     /// 在 SFTP 视图中手动选择主机并建立独立 SFTP 会话。
     fn connect_sftp_profile(&mut self, profile: Profile) -> Uuid {
         self.password_prompt = None;
-        if needs_credential(&profile) {
-            self.password_prompt = Some(PasswordPrompt {
-                profile,
-                target: PasswordPromptTarget::Sftp,
-                input: String::new(),
-                error: None,
-                focus_requested: false,
-            });
+        let Some(params) = self.prepare_connection(&profile, PasswordPromptTarget::Sftp) else {
             return Uuid::nil();
-        }
+        };
 
         self.disconnect_sftp();
 
@@ -1021,7 +1058,6 @@ impl SunApp {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
-        let params = build_session_params(&profile);
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new({
             let ctx = self.ctx.clone();
             move || ctx.request_repaint()
@@ -5020,6 +5056,7 @@ impl SunApp {
                         self.password_prompt = Some(prompt);
                         return;
                     }
+                    let profile = prompt.destination.unwrap_or(profile);
                     match prompt.target {
                         PasswordPromptTarget::Terminal => {
                             self.connect_profile(profile);
@@ -7411,7 +7448,12 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
         ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
-                "{}（{}）需要{credential}。",
+                "{}{}（{}）需要{credential}。",
+                if prompt.destination.is_some() {
+                    "跳板机 "
+                } else {
+                    ""
+                },
                 prompt.profile.name,
                 prompt.profile.display_target()
             ))

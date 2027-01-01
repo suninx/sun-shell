@@ -42,6 +42,7 @@ pub struct ProfileEditor {
     pub group_open: bool,
     /// 已有分组路径（归一化，含祖先分组），由应用层注入供下拉选择。
     pub existing_groups: Vec<String>,
+    pub jumps: Vec<(String, String)>,
     pub auth_kind: AuthKind,
     pub color_index: usize,
     pub error: Option<String>,
@@ -86,6 +87,7 @@ impl ProfileEditor {
             group: p.group.clone().unwrap_or_default(),
             group_open: false,
             existing_groups: Vec::new(),
+            jumps: Vec::new(),
             auth_kind,
             color_index,
             error: None,
@@ -117,6 +119,14 @@ impl ProfileEditor {
             return Err("端口必须是 1-65535 的数字".into());
         }
 
+        if self
+            .working
+            .jump_id
+            .as_ref()
+            .is_some_and(|id| !self.jumps.iter().any(|(v, _)| v == id))
+        {
+            return Err("跳板机配置失效，请重新选择".into());
+        }
         let mut profile = self.working.clone();
         // 是否保存凭据由复选框决定；写盘时 ProfileStore 会用本机密钥加密后存储。
         profile.save_secret = self.working.save_secret;
@@ -341,6 +351,28 @@ impl ProfileEditor {
                                 .rect_filled(sep, 0.0, Color32::from_rgb(0x3F, 0x42, 0x57));
                             ui.add_space(9.0);
 
+                            ui.label("跳板机 · ProxyJump");
+                            let jump = &mut self.working.jump_id;
+                            let current = jump
+                                .as_ref()
+                                .map(|id| {
+                                    self.jumps
+                                        .iter()
+                                        .find(|(v, _)| v == id)
+                                        .map_or("配置失效，请重新选择", |(_, s)| {
+                                            s.as_str()
+                                        })
+                                })
+                                .unwrap_or("直连");
+                            egui::ComboBox::from_id_salt("jump")
+                                .selected_text(current)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(jump, None, "直连");
+                                    for (id, name) in &self.jumps {
+                                        ui.selectable_value(jump, Some(id.clone()), name);
+                                    }
+                                });
+                            ui.add_space(10.);
                             section_title(ui, "凭据");
                             ui.add_space(10.0);
                             // 认证方式分段切换（密码 / 私钥）
