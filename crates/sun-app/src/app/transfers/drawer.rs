@@ -4,9 +4,17 @@ use crate::sftp_panel::{format_size, Progress};
 
 const BAR: f32 = 44.;
 const ROW: f32 = 36.;
+const SPEED_WIDTH: f32 = 104.;
 
 impl SftpSession {
     pub(in crate::app) fn transfer_panel(&mut self, ui: &mut Ui) {
+        let speed = self.panel.bytes_per_second(Instant::now()).map(|rate| {
+            // 网络停顿时不会有新进度事件，仍要把过期读数更新为零。
+            if rate > 0 {
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+            format!("{}/s", format_size(rate))
+        });
         let expanded = self.transfers.expanded;
         let extra = if expanded {
             (ui.available_height() * 0.27 / ROW).round().clamp(4., 6.) * ROW
@@ -26,9 +34,10 @@ impl SftpSession {
                         extra,
                         &self.panel,
                         self.status == TabStatus::Connected,
+                        speed.as_deref(),
                     );
                 }
-                self.transfers.bar(ui, &self.panel);
+                self.transfers.bar(ui, &self.panel, speed.as_deref());
                 self.transfers.reports(ui);
             });
     }
@@ -56,6 +65,20 @@ fn span(r: Rect, start: f32, end: f32) -> Rect {
     Rect::from_min_max(Pos2::new(start, r.top()), Pos2::new(end, r.bottom()))
 }
 
+fn draw_speed(p: &Painter, right: f32, y: f32, speed: Option<&str>) {
+    p.text(
+        Pos2::new(right, y),
+        Align2::RIGHT_CENTER,
+        speed.unwrap_or("—"),
+        theme::font_medium(12.),
+        if speed.is_some() {
+            Palette::CYAN
+        } else {
+            Palette::TEXT_SUB
+        },
+    );
+}
+
 fn divider(p: &Painter, rect: Rect) {
     p.hline(
         rect.x_range(),
@@ -77,7 +100,7 @@ impl Meter {
             .map(|p| (p.done as f32 / p.total as f32).clamp(0., 1.));
         if let Some((processed, total)) = folder {
             return if let Some(total) = total {
-                let part = if file.is_some_and(|p| p.label == "校验断点") {
+                let part = if file.is_some_and(|p| p.verifying) {
                     0.
                 } else {
                     ratio.unwrap_or_default()
@@ -228,7 +251,7 @@ impl Job {
 }
 
 impl Queue {
-    fn bar(&mut self, ui: &mut Ui, panel: &SftpPanel) {
+    fn bar(&mut self, ui: &mut Ui, panel: &SftpPanel, speed: Option<&str>) {
         let (r, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), BAR), Sense::click());
         let p = ui.painter_at(r);
@@ -310,11 +333,7 @@ impl Queue {
                 let (state, color) = j.status();
                 let verb = match &j.state {
                     State::Running(_, cancel, false) if !cancel.load(Ordering::Relaxed) => {
-                        if panel
-                            .progress
-                            .as_ref()
-                            .is_some_and(|p| p.label == "校验断点")
-                        {
+                        if panel.progress.as_ref().is_some_and(|p| p.verifying) {
                             "校验断点".into()
                         } else {
                             format!("{action}中")
@@ -333,9 +352,13 @@ impl Queue {
                 panel.progress.as_ref(),
                 active.and_then(|j| j.folder_progress),
             );
-            let meter_x = (start + (r.width() * 0.28).min(410.)).min(stats.left() - 335.);
+            let meter_end = stats.left() - SPEED_WIDTH;
+            let meter_x = (start + (r.width() * 0.28).min(410.)).min(meter_end - 310.);
             cell(&p, span(r, start, meter_x - 20.), &title, color);
-            meter.draw(ui, span(r, meter_x, stats.left() - 14.), false);
+            meter.draw(ui, span(r, meter_x, meter_end), false);
+            if speed.is_some() {
+                draw_speed(&p, stats.left() - 24., y, speed);
+            }
             let waiting = remaining.saturating_sub(usize::from(active.is_some()));
             let count = if failed > 0 {
                 format!("失败 {failed}")
@@ -435,7 +458,14 @@ impl Queue {
         }
     }
 
-    fn rows(&mut self, ui: &mut Ui, height: f32, panel: &SftpPanel, connected: bool) {
+    fn rows(
+        &mut self,
+        ui: &mut Ui,
+        height: f32,
+        panel: &SftpPanel,
+        connected: bool,
+        speed: Option<&str>,
+    ) {
         let (head, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::hover());
         let p = ui.painter_at(head);
@@ -444,8 +474,16 @@ impl Queue {
         let x = head.left() + 18.;
         let end = head.right() - 18.;
         let destination = x + head.width() * 0.26;
-        let progress = x + head.width() * 0.5;
         let state = end - 280.;
+        let speed_left = state - SPEED_WIDTH;
+        let progress = (x + head.width() * 0.5).min(speed_left - 160.);
+        p.text(
+            Pos2::new(state - 24., head.center().y),
+            Align2::RIGHT_CENTER,
+            "实时速度",
+            theme::font_medium(11.5),
+            Palette::TEXT_DIM,
+        );
         for (label, left) in [
             ("文件", x),
             ("目标位置", destination),
@@ -537,9 +575,12 @@ impl Queue {
                 let (label, color) = j.status();
                 p.circle_filled(Pos2::new(state + 3., y), 3., color);
                 cell(&p, span(r, state + 13., state + 76.), label, color);
-                let result = span(r, progress, state - 20.);
+                let result = span(r, progress, speed_left - 16.);
                 let mut hover = j.label();
-                if matches!(j.state, State::Running(..)) {
+                let running =
+                    matches!(j.state, State::Running(id, _, _) if panel.pending_op_id == Some(id));
+                draw_speed(&p, state - 24., y, if running { speed } else { None });
+                if running {
                     Meter::current(panel.progress.as_ref(), j.folder_progress)
                         .draw(ui, result, true);
                     if let Some(file) = &panel.progress {

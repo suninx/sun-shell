@@ -640,30 +640,41 @@ mod tests {
         click(&mut app, "上传", M::NONE, PointerButton::Primary);
         let id = requests.try_recv().unwrap().id;
         assert_eq!(positions(&mut app), initial);
-        let progress = |done| SftpResponse {
+        let start = Instant::now();
+        let progress = |done, offset, bytes| SftpResponse {
             id,
             event: SftpEvent::Progress {
                 label: "from-a".into(),
                 done,
                 total: 100,
+                sample: Some(sftp::TransferSample {
+                    since: start + Duration::from_millis(offset),
+                    at: start + Duration::from_millis(offset + 500),
+                    bytes,
+                }),
             },
         };
         app.sftp_session
             .as_mut()
             .unwrap()
-            .handle_response(progress(50));
+            .handle_response(progress(50, 0, 50));
         assert_eq!(positions(&mut app), initial);
         point(&mut app, "上传中");
         point(&mut app, "50%");
+        assert!(point(&mut app, "100 B/s").y > SIZE.y - 44.);
         click(&mut app, "传输队列", M::NONE, PointerButton::Primary);
         assert_eq!(positions(&mut app), initial);
         let header = point(&mut app, "目标位置");
+        let speed = point(&mut app, "实时速度");
+        assert!(point(&mut app, "100 B/s").y < SIZE.y - 44.);
         assert!(point(&mut app, "已加入上传队列").y < header.y);
         app.sftp_session
             .as_mut()
             .unwrap()
-            .handle_response(progress(90));
+            .handle_response(progress(90, 500, 40));
         assert_eq!(point(&mut app, "目标位置"), header);
+        assert_eq!(point(&mut app, "实时速度"), speed);
+        point(&mut app, "80 B/s");
         point(&mut app, "90%");
         app.sftp_session
             .as_mut()
@@ -676,6 +687,7 @@ mod tests {
                 },
             });
         point(&mut app, "已完成");
+        assert!(text_rect(&render_at(&mut app, SIZE, vec![]), "80 B/s").is_none());
         click(&mut app, "清除已结束", M::NONE, PointerButton::Primary);
         point(&mut app, "暂无传输任务");
         point(&mut app, "拖到另一侧上传或下载");
@@ -684,6 +696,60 @@ mod tests {
         click(&mut app, "收起", M::NONE, PointerButton::Primary);
         assert_eq!(positions(&mut app), initial);
         assert!(text_rect(&render_at(&mut app, SIZE, vec![]), "目标位置").is_none());
+    }
+
+    #[test]
+    fn download_speed_only_appears_on_the_active_row_and_resets_between_jobs() {
+        let (mut app, mut requests) = file_app();
+        app.sftp_local_dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        click(&mut app, "to-a", M::NONE, PointerButton::Primary);
+        click(&mut app, "to-b", M::COMMAND, PointerButton::Primary);
+        click(&mut app, "下载", M::NONE, PointerButton::Primary);
+        click(&mut app, "传输队列", M::NONE, PointerButton::Primary);
+        let first = requests.try_recv().unwrap().id;
+        let now = Instant::now();
+        let progress = |id, bytes| SftpResponse {
+            id,
+            event: SftpEvent::Progress {
+                label: "下载".into(),
+                done: bytes,
+                total: 8 * 1024 * 1024,
+                sample: Some(sftp::TransferSample {
+                    since: now,
+                    at: now + Duration::from_millis(500),
+                    bytes,
+                }),
+            },
+        };
+        app.sftp_session
+            .as_mut()
+            .unwrap()
+            .handle_response(progress(first, 1024 * 1024));
+        let row = point(&mut app, "下载  ·  to-a");
+        assert!((point(&mut app, "2.0 MB/s").y - row.y).abs() < 2.);
+        app.sftp_session
+            .as_mut()
+            .unwrap()
+            .handle_response(SftpResponse {
+                id: first,
+                event: SftpEvent::Downloaded {
+                    remote: "/dst/to-a".into(),
+                    local: app.sftp_local_dir.join("to-a"),
+                },
+            });
+        render_at(&mut app, SIZE, vec![]);
+        let second = requests.try_recv().unwrap().id;
+        app.sftp_session
+            .as_mut()
+            .unwrap()
+            .handle_response(progress(first, 1024 * 1024));
+        assert!(text_rect(&render_at(&mut app, SIZE, vec![]), "2.0 MB/s").is_none());
+        app.sftp_session
+            .as_mut()
+            .unwrap()
+            .handle_response(progress(second, 512));
+        let row = point(&mut app, "下载  ·  to-b");
+        assert!((point(&mut app, "1.0 KB/s").y - row.y).abs() < 2.);
     }
 
     #[test]

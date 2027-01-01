@@ -176,6 +176,7 @@ pub(super) async fn verify_prefix(
                     label: "校验断点".into(),
                     done,
                     total: offset,
+                    sample: None,
                 },
             );
         }

@@ -1,8 +1,9 @@
 //! SFTP 状态模型：处理 SFTP 任务回传的事件，维护远端目录状态（供 SFTP 双栏页面使用）。
 
+use std::time::{Duration, Instant};
 use sun_core::sftp::{
     basename, join_remote, parent_remote, RemoteEntry, SftpCommand, SftpEvent, SftpRequest,
-    SftpResponse,
+    SftpResponse, TransferSample,
 };
 
 /// 选择保存原始索引，Shift 范围按当前可见排序计算。
@@ -74,6 +75,42 @@ pub struct Progress {
     pub label: String,
     pub done: u64,
     pub total: u64,
+    pub verifying: bool,
+}
+
+/// 同一个请求内合并连续的小文件，切换队列任务或校验断点时重新计时。
+#[derive(Default)]
+struct TransferSpeed {
+    since: Option<Instant>,
+    bytes: u64,
+    measured: Option<(Instant, u64)>,
+}
+
+impl TransferSpeed {
+    fn record(&mut self, sample: TransferSample) {
+        let since = *self.since.get_or_insert(sample.since);
+        self.bytes += sample.bytes;
+        let elapsed = sample.at.saturating_duration_since(since);
+        // 尽快给出首个读数，之后约每半秒更新，避免数字频繁跳动。
+        let interval = if self.measured.is_none() { 100 } else { 450 };
+        if elapsed >= Duration::from_millis(interval) {
+            let rate = (self.bytes as f64 / elapsed.as_secs_f64()).round() as u64;
+            self.measured = Some((sample.at, rate));
+            self.bytes = 0;
+            self.since = Some(sample.at);
+        }
+    }
+
+    fn current(&self, now: Instant) -> Option<u64> {
+        let (at, rate) = self.measured?;
+        Some(
+            if now.saturating_duration_since(at) >= Duration::from_millis(1500) {
+                0
+            } else {
+                rate
+            },
+        )
+    }
 }
 
 /// 远端 SFTP 面板状态。
@@ -89,6 +126,7 @@ pub struct SftpPanel {
     pub error: Option<String>,
     pub op_error: Option<String>,
     pub progress: Option<Progress>,
+    speed: TransferSpeed,
     pub status: Option<String>,
     /// 成功或失败的文件操作序号，供控制接口判断操作是否完成。
     pub op_seq: u64,
@@ -119,6 +157,7 @@ impl Default for SftpPanel {
             error: None,
             op_error: None,
             progress: None,
+            speed: TransferSpeed::default(),
             status: None,
             op_seq: 0,
             operation_pending: false,
@@ -132,6 +171,13 @@ impl Default for SftpPanel {
 }
 
 impl SftpPanel {
+    pub fn bytes_per_second(&self, now: Instant) -> Option<u64> {
+        if !self.operation_pending {
+            return None;
+        }
+        self.speed.current(now)
+    }
+
     pub fn rename_command(&self, from: &str, name: &str) -> Result<SftpCommand, &'static str> {
         if self.is_busy() {
             return Err("请等待当前操作完成");
@@ -194,6 +240,7 @@ impl SftpPanel {
             self.error = None;
             self.op_error = None;
             self.progress = None;
+            self.speed = TransferSpeed::default();
         }
         SftpRequest {
             id,
@@ -363,9 +410,24 @@ impl SftpPanel {
                 }
                 None
             }
-            SftpEvent::Progress { label, done, total } => {
-                if self.pending_op_id.is_none_or(|p| p == id) {
-                    self.progress = Some(Progress { label, done, total });
+            SftpEvent::Progress {
+                label,
+                done,
+                total,
+                sample,
+            } => {
+                if self.pending_op_id == Some(id) {
+                    if let Some(sample) = sample {
+                        self.speed.record(sample);
+                    } else {
+                        self.speed = TransferSpeed::default();
+                    }
+                    self.progress = Some(Progress {
+                        label,
+                        done,
+                        total,
+                        verifying: sample.is_none(),
+                    });
                 }
                 None
             }
@@ -487,6 +549,29 @@ mod tests {
         assert_eq!(format_size(999), "999 B");
         assert_eq!(format_size(1024), "1.0 KB");
         assert_eq!(format_size(1024 * 1024 * 3 / 2), "1.5 MB");
+    }
+
+    #[test]
+    fn speed_combines_small_files_and_expires_when_stalled() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut speed = TransferSpeed::default();
+        let sample = |from, to, bytes| TransferSample {
+            since: at(from),
+            at: at(to),
+            bytes,
+        };
+        speed.record(sample(0, 40, 40));
+        assert_eq!(speed.current(at(40)), None);
+        speed.record(sample(80, 120, 80));
+        assert_eq!(speed.current(at(120)), Some(1000));
+        speed.record(sample(120, 360, 120));
+        assert_eq!(speed.current(at(360)), Some(1000));
+        speed.record(sample(360, 600, 120));
+        assert_eq!(speed.current(at(600)), Some(500));
+        assert_eq!(speed.current(at(2200)), Some(0));
+        speed.record(sample(600, 2600, 2048));
+        assert_eq!(speed.current(at(2600)), Some(1024));
     }
 
     #[test]

@@ -499,7 +499,11 @@ async fn interrupted_transfers_verify_partial_bytes_and_resume_in_both_direction
     assert!(!resume.path.exists());
     assert!(matches!(
         rx.try_recv().unwrap().event,
-        SftpEvent::Progress { done: 4, .. }
+        SftpEvent::Progress {
+            done: 4,
+            sample: None,
+            ..
+        }
     ));
     let upload = || SftpCommand::Upload {
         local: local.clone(),
@@ -520,6 +524,19 @@ async fn interrupted_transfers_verify_partial_bytes_and_resume_in_both_direction
         .await
         .unwrap();
     assert_eq!(server.files.lock().unwrap()[TARGET], data);
+    // 续传的网速只统计新数据，校验和最后一次强制上报都不能重复计数。
+    let mut transferred = HashMap::<u64, u64>::new();
+    while let Ok(response) = rx.try_recv() {
+        if let SftpEvent::Progress {
+            sample: Some(sample),
+            ..
+        } = response.event
+        {
+            *transferred.entry(response.id).or_default() += sample.bytes;
+        }
+    }
+    assert_eq!(transferred[&2], data.len() as u64 - 4);
+    assert_eq!(transferred[&3], data.len() as u64 - 5);
     assert!(!resume.path.exists());
     let cp = Checkpoint::open(Some(&resume), stamp).unwrap();
     cp.save().unwrap();

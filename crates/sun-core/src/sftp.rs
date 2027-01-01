@@ -102,6 +102,14 @@ pub struct SftpResponse {
     pub event: SftpEvent,
 }
 
+/// 两次进度上报之间实际写入的数据，不包含已有断点。使用传输线程的时间，避免界面批量收取事件时误测速。
+#[derive(Debug, Clone, Copy)]
+pub struct TransferSample {
+    pub since: Instant,
+    pub at: Instant,
+    pub bytes: u64,
+}
+
 /// SFTP 任务回传给界面的事件。
 #[derive(Debug)]
 pub enum SftpEvent {
@@ -146,6 +154,8 @@ pub enum SftpEvent {
         label: String,
         done: u64,
         total: u64,
+        /// 断点校验不属于上传或下载。
+        sample: Option<TransferSample>,
     },
     Error {
         message: String,
@@ -715,6 +725,31 @@ async fn copy_progress(
 ) -> Result<(), String> {
     let (id, events, notify) = (transfer.id, transfer.events, transfer.notify);
     let mut last_emit = Instant::now();
+    let mut last_done = done;
+    let mut report = |done: u64, finished: bool| {
+        let at = Instant::now();
+        if !finished && at.duration_since(last_emit) < PROGRESS_INTERVAL {
+            return;
+        }
+        let sample = TransferSample {
+            since: last_emit,
+            at,
+            bytes: done - last_done,
+        };
+        emit(
+            id,
+            events,
+            notify,
+            SftpEvent::Progress {
+                label: label.clone(),
+                done,
+                total: if finished { done } else { total.unwrap_or(0) },
+                sample: Some(sample),
+            },
+        );
+        last_emit = at;
+        last_done = done;
+    };
     let mut buf = vec![0u8; CHUNK];
     loop {
         transfer.check()?;
@@ -730,19 +765,7 @@ async fn copy_progress(
             .await
             .map_err(|e| format!("{label} 写入失败: {e}"))?;
         done += n as u64;
-        if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            emit(
-                id,
-                events,
-                notify,
-                SftpEvent::Progress {
-                    label: label.clone(),
-                    done,
-                    total: total.unwrap_or(0),
-                },
-            );
-            last_emit = Instant::now();
-        }
+        report(done, false);
     }
     dest.flush()
         .await
@@ -754,16 +777,7 @@ async fn copy_progress(
             ));
         }
     }
-    emit(
-        id,
-        events,
-        notify,
-        SftpEvent::Progress {
-            label,
-            done,
-            total: done,
-        },
-    );
+    report(done, true);
     Ok(())
 }
 
