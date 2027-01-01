@@ -15,9 +15,11 @@ use tokio::sync::mpsc;
 
 use crate::ssh::ClientHandler;
 mod resume;
+mod tree;
 pub use resume::Resume;
 use resume::{verify_prefix, Checkpoint, Stamp};
 use tokio::io::AsyncSeekExt;
+pub use tree::DeletePlan;
 
 /// 传输分块大小（读写缓冲）。
 const CHUNK: usize = 256 * 1024;
@@ -38,6 +40,10 @@ pub struct RemoteEntry {
 /// 界面发给 SFTP 任务的命令。
 #[derive(Clone, Debug)]
 pub enum SftpCommand {
+    PreviewTree {
+        path: String,
+    },
+    DeleteTree(DeletePlan),
     Home,
     List {
         path: String,
@@ -92,6 +98,7 @@ pub struct SftpResponse {
 /// SFTP 任务回传给界面的事件。
 #[derive(Debug)]
 pub enum SftpEvent {
+    TreePreview(DeletePlan),
     /// 子系统就绪，附带远端家目录。
     Ready {
         home: String,
@@ -257,6 +264,15 @@ async fn handle_command(
         resume,
     };
     match cmd {
+        SftpCommand::PreviewTree { path } => {
+            let plan = DeletePlan::scan(sftp, path).await?;
+            emit(id, events, notify, SftpEvent::TreePreview(plan));
+        }
+        SftpCommand::DeleteTree(plan) => {
+            let path = plan.root().to_owned();
+            plan.remove(sftp).await?;
+            emit(id, events, notify, SftpEvent::Deleted { path });
+        }
         SftpCommand::Home => {
             let home = sftp
                 .canonicalize(".")

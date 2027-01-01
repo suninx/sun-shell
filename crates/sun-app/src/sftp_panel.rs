@@ -19,6 +19,8 @@ pub struct SftpPanel {
     pub entries: Vec<RemoteEntry>,
     pub selected: Option<usize>,
     pub rename: Option<(String, String)>,
+    pub tree: Option<sun_core::sftp::DeletePlan>,
+    pub tree_error: Option<String>,
     select_after_refresh: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
@@ -47,6 +49,8 @@ impl Default for SftpPanel {
             entries: Vec::new(),
             selected: None,
             rename: None,
+            tree: None,
+            tree_error: None,
             select_after_refresh: None,
             loading: false,
             error: None,
@@ -114,6 +118,8 @@ impl SftpPanel {
                 SftpCommand::Upload { .. } => "上传",
                 SftpCommand::Download { .. } => "下载",
                 SftpCommand::Delete { .. } => "删除",
+                SftpCommand::PreviewTree { .. } => "预览目录",
+                SftpCommand::DeleteTree(_) => "递归删除",
                 SftpCommand::Mkdir { .. } => "新建目录",
                 SftpCommand::Rename { .. } => "重命名",
                 _ => "文件操作",
@@ -204,6 +210,16 @@ impl SftpPanel {
                     path: self.cwd.clone(),
                 })
             }
+            SftpEvent::TreePreview(plan) => {
+                if self.pending_op_id != Some(id) {
+                    return None;
+                }
+                self.pending_op_id = None;
+                self.operation_pending = false;
+                self.op_seq = self.op_seq.wrapping_add(1);
+                self.tree = Some(plan);
+                None
+            }
             SftpEvent::Deleted { path } => {
                 if self.pending_op_id.is_some_and(|p| p != id) {
                     return None;
@@ -263,6 +279,12 @@ impl SftpPanel {
                     self.op_seq = self.op_seq.wrapping_add(1);
                     self.operation_pending = false;
                     self.op_error = Some(message.clone());
+                    if self.operation == "递归删除" {
+                        self.tree_error = Some(message);
+                        return Some(SftpCommand::List {
+                            path: self.cwd.clone(),
+                        });
+                    }
                     self.progress = None;
                 } else {
                     if self.pending_list_id.is_some_and(|p| p != id) {

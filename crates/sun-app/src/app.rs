@@ -139,6 +139,65 @@ struct SftpSession {
 }
 
 impl SftpSession {
+    fn tree_modal(&mut self, ctx: &egui::Context) {
+        if let Some(error) = self.panel.tree_error.take() {
+            let modal = egui::Modal::new(Id::unique(("tree_failed", self.id))).show(ctx, |ui| {
+                ui.set_width(480.);
+                ui.heading("递归删除未完成");
+                egui::ScrollArea::vertical()
+                    .max_height(300.)
+                    .show(ui, |ui| {
+                        ui.label(&error);
+                    });
+                ui.button("关闭").clicked()
+            });
+            if !modal.inner && !modal.should_close() {
+                self.panel.tree_error = Some(error);
+            }
+            return;
+        }
+        let Some(plan) = self.panel.tree.take() else {
+            return;
+        };
+        if self.status != TabStatus::Connected || parent_remote(plan.root()) != self.panel.cwd {
+            return;
+        }
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal =
+            egui::Modal::new(Id::unique(("delete_tree", self.id, plan.root()))).show(ctx, |ui| {
+                ui.set_width(480.);
+                ui.heading(format!("永久删除 {} 项？", plan.paths().len()));
+                ui.label(self.profile.display_target());
+                ui.strong(plan.root());
+                ui.colored_label(
+                    Palette::RED,
+                    "包含以下全部子目录和文件，符号链接只删除链接本身。",
+                );
+                egui::ScrollArea::vertical()
+                    .max_height(260.)
+                    .show(ui, |ui| {
+                        for (path, kind) in plan.paths() {
+                            ui.label(format!("{kind} · {path}"));
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    cancel = ui.button("取消").clicked();
+                    confirm = ui
+                        .add_enabled(
+                            !self.panel.is_busy() && !self.transfers.active(),
+                            egui::Button::new("确认永久删除"),
+                        )
+                        .clicked();
+                });
+            });
+        if confirm {
+            let _ = dispatch_sftp_session(self, SftpCommand::DeleteTree(plan));
+        } else if !cancel && !modal.should_close() {
+            self.panel.tree = Some(plan);
+        }
+    }
+
     fn matches_profile(&self, p: &Profile) -> bool {
         self.profile.id == p.id
             && self.profile.host == p.host
@@ -2907,28 +2966,39 @@ impl SunApp {
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(format!("删除 {} ？", basename(&path)))
-                                            .size(12.0)
-                                            .color(Palette::RED),
+                                        RichText::new(format!(
+                                            "删除 {} ？",
+                                            elide(basename(&path), 12)
+                                        ))
+                                        .size(12.0)
+                                        .color(Palette::RED),
                                     );
-                                    if action_button(
+                                    let entry = r
+                                        .entries
+                                        .iter()
+                                        .find(|e| join_remote(&r.cwd, &e.name) == path);
+                                    let folder = entry.is_some_and(|e| e.is_dir && !e.is_symlink);
+                                    if folder
+                                        && small_button(ui, "预览递归删除", can_edit).clicked()
+                                    {
+                                        remote_cmds
+                                            .push(SftpCommand::PreviewTree { path: path.clone() });
+                                        self.sftp_confirm_delete = None;
+                                    }
+                                    if small_button(
                                         ui,
-                                        "确认删除",
-                                        72.0,
-                                        28.0,
-                                        ActionKind::Primary,
+                                        if folder {
+                                            "删除空目录"
+                                        } else {
+                                            "确认删除"
+                                        },
+                                        can_edit && entry.is_some(),
                                     )
                                     .clicked()
                                     {
-                                        let is_dir = r
-                                            .entries
-                                            .iter()
-                                            .find(|e| join_remote(&r.cwd, &e.name) == path)
-                                            .map(|e| e.is_dir)
-                                            .unwrap_or(false);
                                         remote_cmds.push(SftpCommand::Delete {
                                             path: path.clone(),
-                                            is_dir,
+                                            is_dir: folder,
                                         });
                                         self.sftp_confirm_delete = None;
                                     }
@@ -5089,6 +5159,7 @@ impl SunApp {
 
     fn modals(&mut self, ctx: &egui::Context) {
         if let Some(sess) = &mut self.sftp_session {
+            sess.tree_modal(ctx);
             sess.advance_transfers(ctx);
         }
         self.launch_modal(ctx);

@@ -70,8 +70,7 @@ impl<'a> Checkpoint<'a> {
             .truncate(false)
             .write(true)
             // 按散列前缀复用少量锁文件，避免每传输一项都遗留一个空文件。
-            .open(
-                path.with_file_name(format!(
+            .open(path.with_file_name(format!(
                     "{}.lock",
                     path.file_stem()
                         .unwrap_or_default()
@@ -79,8 +78,7 @@ impl<'a> Checkpoint<'a> {
                         .chars()
                         .take(2)
                         .collect::<String>()
-                )),
-            )
+                )))
             .map_err(|e| e.to_string())?;
         lock.try_lock().map_err(|_| "断点被占用，请稍后重试")?;
         cp._lock = Some(lock);
