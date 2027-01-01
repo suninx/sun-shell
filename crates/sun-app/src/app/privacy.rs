@@ -64,6 +64,7 @@ impl SunApp {
         self.privacy.notice = None;
         self.toast = None;
         if self.privacy.enabled {
+            self.settings = None;
             self.grants.clear();
             self.deny_pending(|_| true);
             self.pairs.clear_pending();

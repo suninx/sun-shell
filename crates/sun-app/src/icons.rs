@@ -711,3 +711,25 @@ pub fn bot(painter: &Painter, rect: Rect, color: Color32) {
         Stroke::new(1.2, color),
     );
 }
+
+/// 设置：三根带圆形滑块的调节杆。
+pub fn settings(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    for (row, offset) in [(0.2, 0.35), (0.5, 0.68), (0.8, 0.45)] {
+        let center = rect.lerp_inside(Vec2::new(offset, row));
+        let edge = Vec2::new(1.8, 0.);
+        painter.line_segment(
+            [rect.lerp_inside(Vec2::new(0.06, row)), center - edge],
+            stroke,
+        );
+        painter.line_segment(
+            [center + edge, rect.lerp_inside(Vec2::new(0.94, row))],
+            stroke,
+        );
+        painter.circle_stroke(center, 1.7, stroke);
+    }
+}
+
+pub fn sun_icon(painter: &Painter, rect: Rect, color: Color32) {
+    sun(painter, rect.center(), rect.width() * 0.28, color, color);
+}

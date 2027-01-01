@@ -41,6 +41,8 @@ fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Run("SFTP", "2", Visit(View::Sftp)),
                 Run("工作区", "3", Visit(View::Workspace)),
                 Line,
+                Run("设置…", ",", Preferences),
+                Line,
                 Services,
                 Line,
                 System("隐藏 Sun Shell", "h", sel!(hide:)),
@@ -96,6 +98,8 @@ fn menus() -> Vec<(&'static str, Vec<Item>)> {
         (
             "帮助",
             vec![
+                Run("键盘快捷键", "", Shortcuts),
+                Line,
                 Run(
                     "Sun Shell 使用文档",
                     "",
@@ -109,6 +113,34 @@ fn menus() -> Vec<(&'static str, Vec<Item>)> {
             ],
         ),
     ]
+}
+
+/// 设置页直接使用菜单定义，避免修改快捷键时遗漏说明。
+pub(in crate::app) fn shortcuts() -> Vec<super::super::settings::ShortcutGroup> {
+    menus()
+        .into_iter()
+        .filter_map(|(group, items)| {
+            let rows: Vec<_> = items
+                .into_iter()
+                .filter_map(|entry| {
+                    let (title, shortcut) = match entry {
+                        Item::Run(name, key, _) | Item::System(name, key, _) if !key.is_empty() => {
+                            (name, key)
+                        }
+                        _ => return None,
+                    };
+                    let (prefix, key) = shortcut.split_at(shortcut.rfind('+').map_or(0, |i| i + 1));
+                    let key = if key == "Esc" {
+                        key.to_owned()
+                    } else {
+                        key.to_uppercase()
+                    };
+                    Some((title.trim_end_matches('…'), format!("{prefix}Cmd+{key}")))
+                })
+                .collect();
+            (!rows.is_empty()).then_some((group, rows))
+        })
+        .collect()
 }
 
 struct Handler {
@@ -141,7 +173,7 @@ define_class!(
                 let state = handler.state.get();
                 item.setState(state.checked(command) as isize);
                 if command == Command::Close {
-                    let title = if matches!(state.focus, Focus::Detached(_)) {
+                    let title = if matches!(state.focus, Focus::Detached(_) | Focus::Settings) {
                         "关闭当前窗口"
                     } else {
                         "关闭当前标签"

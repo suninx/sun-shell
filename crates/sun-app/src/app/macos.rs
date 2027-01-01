@@ -3,11 +3,13 @@ use super::*;
 use egui::{ViewportCommand, ViewportId};
 
 mod native;
-pub(super) use native::Menu;
+pub(super) use native::{shortcuts, Menu};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Visit(View),
+    Preferences,
+    Shortcuts,
     NewHost,
     Local,
     Close,
@@ -29,6 +31,7 @@ enum Focus {
     None,
     Main(Option<Uuid>),
     Detached(Uuid),
+    Settings,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -50,7 +53,9 @@ impl State {
         match command {
             Privacy | Pause | MainWindow | Url(_) => true,
             Screenshot => !self.modal,
+            Preferences | Shortcuts => !self.modal && !self.privacy,
             Visit(_) | NewHost | Local => can_navigate,
+            Close if self.focus == Focus::Settings => true,
             Close => {
                 !self.privacy
                     && !self.modal
@@ -80,6 +85,9 @@ impl SunApp {
                 .and_then(|i| self.tabs.get(i))
                 .filter(|t| self.view == View::Terminal && !t.detached);
             Focus::Main(tab.map(|t| t.id))
+        } else if self.settings.is_some() && self.ctx.input_for(settings::viewport(), |i| i.focused)
+        {
+            Focus::Settings
         } else {
             self.tabs
                 .iter()
@@ -139,6 +147,8 @@ impl SunApp {
                     _ => {}
                 }
             }
+            Preferences => self.open_settings(None),
+            Shortcuts => self.open_settings(Some(settings::Page::Shortcuts)),
             Privacy => self.toggle_privacy(),
             Pause => self.pause_all(),
             Url(url) => {
@@ -148,7 +158,8 @@ impl SunApp {
             }
             // 原生菜单跟踪期间会话可能已经被关闭。绝不按旧下标操作新标签。
             _ if state.focus != focus => {}
-            Appearance => self.terminal_settings_open = !self.terminal_settings_open,
+            Close if focus == Focus::Settings => self.settings = None,
+            Appearance => self.toggle_appearance(),
             Previous | Next => {
                 let Some(index) = self.active else { return };
                 let n = self.tabs.len();

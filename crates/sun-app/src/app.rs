@@ -53,6 +53,7 @@ mod pairing;
 mod policy;
 mod privacy;
 mod reconnect;
+mod settings;
 mod snippets;
 mod split;
 mod templates;
@@ -507,6 +508,7 @@ pub struct SunApp {
     terminal_font_size: f32,
     terminal_ligatures: bool,
     terminal_settings_open: bool,
+    settings: Option<settings::Page>,
     split: Option<split::Split>,
     known_hosts_cache: Option<std::io::Result<ssh::hosts::HostFile>>,
     host_search: String,
@@ -919,6 +921,7 @@ impl SunApp {
             terminal_font_size: 14.0,
             terminal_ligatures: false,
             terminal_settings_open: false,
+            settings: None,
             split: None,
             known_hosts_cache: None,
             host_search: String::new(),
@@ -1654,7 +1657,7 @@ impl SunApp {
             self.visit(v);
         }
         if toggle_dock {
-            self.terminal_settings_open = !self.terminal_settings_open;
+            self.toggle_appearance();
         }
         if disconnect {
             if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
@@ -1713,37 +1716,18 @@ impl SunApp {
         // 导航项高 36px（与搜索框同高），不做垂直收缩。
         ui.add_space(2.0);
         for (view, label, icon) in NAV_ITEMS {
-            let active = self.view == view;
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
-            let t = theme::anim(ui, ("nav", label), resp.hovered());
-            let painter = ui.painter_at(rect);
-            let bg = if active {
-                Palette::BG_SEARCH
-            } else {
-                Color32::from_white_alpha((t * 14.0) as u8)
-            };
-            if bg.a() > 0 {
-                painter.rect_filled(rect, 8.0, bg);
-            }
-            let k = if active { 1.0 } else { t };
-            let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, k);
-            let icon_rect = Rect::from_center_size(
-                Pos2::new(rect.min.x + 17.0, rect.center().y),
-                Vec2::splat(16.0),
-            );
-            icon(&painter, icon_rect, color);
-            painter.text(
-                Pos2::new(rect.min.x + 34.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                theme::font_medium(13.0),
-                color,
-            );
-            if resp.on_hover_text(label).clicked() {
+            if nav_button(ui, label, icon, self.view == view)
+                .on_hover_text(label)
+                .clicked()
+            {
                 self.visit(view);
             }
         }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            if nav_button(ui, "设置", icons::settings, self.settings.is_some()).clicked() {
+                self.open_settings(None);
+            }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -2297,36 +2281,15 @@ impl SunApp {
         action
     }
 
-    /// 终端外观抽屉：字号、连字和主题列表。
-    fn terminal_settings_ui(&mut self, ui: &mut Ui) {
-        // 标题
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            icons::palette(ui.painter(), rect, Palette::TEXT_DIM);
-            ui.add_space(2.0);
-            ui.label(theme::semibold("终端外观", 13.5, Palette::TEXT));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                let t = theme::anim(ui, "dock_close", resp.hovered());
-                if t > 0.0 {
-                    ui.painter().rect_filled(
-                        rect,
-                        6.0,
-                        Color32::from_white_alpha((t * 18.0) as u8),
-                    );
-                }
-                icons::close(
-                    ui.painter(),
-                    rect.shrink(6.0),
-                    theme::lerp_color(Palette::TEXT_FAINT, Palette::TEXT, t),
-                );
-                if resp.on_hover_text("关闭").clicked() {
-                    self.terminal_settings_open = false;
-                }
-            });
-        });
-        ui.add_space(12.0);
+    fn toggle_appearance(&mut self) {
+        self.terminal_settings_open = !self.terminal_settings_open;
+        // 抽屉的增减会改变 egui 自动生成的控件 ID。保持输入落在当前窗格。
+        if let Some(tab) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+            tab.view.focus_next = true;
+        }
+    }
 
+    fn font_controls(&mut self, ui: &mut Ui) {
         // 字号（− 14 + 步进器）
         ui.horizontal(|ui| {
             ui.label(RichText::new("字号").size(12.5).color(Palette::TEXT_SUB));
@@ -2402,6 +2365,39 @@ impl SunApp {
                 });
             });
         });
+    }
+
+    /// 终端外观抽屉：字号、连字和主题列表。
+    fn terminal_settings_ui(&mut self, ui: &mut Ui) {
+        // 标题
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            icons::palette(ui.painter(), rect, Palette::TEXT_DIM);
+            ui.add_space(2.0);
+            ui.label(theme::semibold("终端外观", 13.5, Palette::TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                let t = theme::anim(ui, "dock_close", resp.hovered());
+                if t > 0.0 {
+                    ui.painter().rect_filled(
+                        rect,
+                        6.0,
+                        Color32::from_white_alpha((t * 18.0) as u8),
+                    );
+                }
+                icons::close(
+                    ui.painter(),
+                    rect.shrink(6.0),
+                    theme::lerp_color(Palette::TEXT_FAINT, Palette::TEXT, t),
+                );
+                if resp.on_hover_text("关闭").clicked() {
+                    self.terminal_settings_open = false;
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        self.font_controls(ui);
         ui.add_space(12.0);
         let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
         ui.painter()
@@ -6434,6 +6430,7 @@ impl eframe::App for SunApp {
             .show(ui, |ui| self.central(ui));
 
         self.desktop_windows(&ctx);
+        self.settings_window(&ctx);
         self.pump_control(&ctx);
         self.pump_waits();
         self.modals(&ctx);
@@ -6453,6 +6450,41 @@ fn text_width_est(s: &str, size: f32) -> f32 {
     s.chars()
         .map(|c| if c.is_ascii() { size * 0.58 } else { size })
         .sum()
+}
+
+fn nav_button(
+    ui: &mut Ui,
+    label: &str,
+    icon: fn(&Painter, Rect, Color32),
+    active: bool,
+) -> Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+    let t = theme::anim(ui, ("nav", label), resp.hovered());
+    let painter = ui.painter_at(rect);
+    let bg = if active {
+        Palette::BG_SEARCH
+    } else {
+        Color32::from_white_alpha((t * 14.0) as u8)
+    };
+    if bg.a() > 0 {
+        painter.rect_filled(rect, 8.0, bg);
+    }
+    let k = if active { 1.0 } else { t };
+    let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, k);
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + 17.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    icon(&painter, icon_rect, color);
+    painter.text(
+        Pos2::new(rect.min.x + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font_medium(13.0),
+        color,
+    );
+    resp
 }
 
 /// 顶栏 pill 按钮（图标 + 文字）。
