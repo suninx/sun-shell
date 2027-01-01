@@ -55,6 +55,7 @@ pub enum SessionCommand {
 
 /// 会话任务发给界面的事件。
 pub enum SessionEvent {
+    LocalReady,
     /// 首次连接该主机，需要用户确认指纹。
     HostKeyUnknown {
         host: String,
@@ -69,7 +70,9 @@ pub enum SessionEvent {
         fingerprint: String,
     },
     /// 用户信任了主机密钥，但写入 known_hosts 失败（连接继续但指纹未持久化）。
-    HostKeyPersistError { message: String },
+    HostKeyPersistError {
+        message: String,
+    },
     /// 认证通过，PTY 与 shell 已就绪。
     Connected {
         handle: Arc<Handle<ClientHandler>>,
@@ -78,7 +81,9 @@ pub enum SessionEvent {
     /// 终端输出（stdout + stderr 合并）。
     Data(Vec<u8>),
     /// 会话结束。
-    Closed { reason: String },
+    Closed {
+        reason: String,
+    },
     /// 连接 / 认证 / 协议错误。
     Error(String),
 }

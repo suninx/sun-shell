@@ -52,7 +52,7 @@ impl Templates {
         t.validate().map_err(|e| e.to_string())?;
         let tab = tabs
             .iter()
-            .find(|tab| tab.id == id && tab.status == TabStatus::Connected)
+            .find(|tab| !tab.local && tab.id == id && tab.status == TabStatus::Connected)
             .ok_or("目标窗口已断开，请重新选择")?;
         if tab.access != Access::Open {
             return Err("目标窗口未允许 AI 操作".into());
@@ -185,11 +185,10 @@ impl SunApp {
                             }
                             if state.run == Some(t.id) {
                                 let mut count = 0;
-                                for (i, tab) in self
-                                    .tabs
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, t)| t.status == TabStatus::Connected)
+                                for (i, tab) in
+                                    self.tabs.iter().enumerate().filter(|(_, t)| {
+                                        !t.local && t.status == TabStatus::Connected
+                                    })
                                 {
                                     count += 1;
                                     let label = format!(

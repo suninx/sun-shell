@@ -143,6 +143,10 @@ impl SunApp {
                                         if ui.button("打开终端").clicked() {
                                             action = Some((tab.id, Action::Focus));
                                         }
+                                        if tab.local {
+                                            ui.weak("本地终端仅限手动操作");
+                                            return;
+                                        }
                                         let (label, next) = match tab.access {
                                             Access::Open => ("暂停 AI", Access::Paused),
                                             Access::Paused => ("恢复 AI", Access::Open),

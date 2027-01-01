@@ -89,6 +89,7 @@ enum Access {
 }
 
 struct Tab {
+    local: bool,
     access: Access,
     id: Uuid,
     profile: Profile,
@@ -1019,6 +1020,19 @@ impl SunApp {
         self.attach_tab(profile, cmd_tx, ev_rx)
     }
 
+    fn open_local(&mut self) {
+        self.editor = None;
+        let (tx, commands) = mpsc::unbounded_channel();
+        let (events, rx) = mpsc::unbounded_channel();
+        let ctx = self.ctx.clone();
+        sun_core::local::start(commands, events, Arc::new(move || ctx.request_repaint()));
+        self.attach_tab(Profile::new("本地终端", "localhost", "local"), tx, rx);
+        let tab = self.tabs.last_mut().unwrap();
+        tab.local = true;
+        tab.access = Access::Revoked;
+        tab.view.focus_next = true;
+    }
+
     fn attach_tab(
         &mut self,
         profile: Profile,
@@ -1027,6 +1041,7 @@ impl SunApp {
     ) -> Uuid {
         let tab_id = Uuid::new_v4();
         self.tabs.push(Tab {
+            local: false,
             access: Access::Open,
             id: tab_id,
             profile,
@@ -1116,7 +1131,9 @@ impl SunApp {
         if self.split.is_some_and(|s| s.contains(tab.id)) {
             self.split = None;
         }
-        self.logs.closed(&tab.profile, "SSH 断开", &tab.status);
+        if !tab.local {
+            self.logs.closed(&tab.profile, "SSH 断开", &tab.status);
+        }
         for j in self.jobs.iter_mut().filter(|j| j.tab == tab.id) {
             j.job.cancel();
         }
@@ -1202,8 +1219,11 @@ impl SunApp {
             }
             let mut got_data = false;
             while let Ok(ev) = tab.events_rx.try_recv() {
-                self.logs.connection(&tab.profile, &ev, false);
+                if !tab.local {
+                    self.logs.connection(&tab.profile, &ev, false);
+                }
                 match ev {
+                    SessionEvent::LocalReady => tab.status = TabStatus::Connected,
                     SessionEvent::HostKeyUnknown {
                         host,
                         port,
@@ -1321,7 +1341,7 @@ impl SunApp {
                             rt.spawn(sftp::run_sftp(handle, cmd_rx, ev_tx, notify));
                         }
                     }
-                    SessionEvent::Data(_) => {}
+                    SessionEvent::LocalReady | SessionEvent::Data(_) => {}
                     SessionEvent::Closed { reason } => {
                         if !matches!(sess.status, TabStatus::Failed(_)) {
                             sess.status = TabStatus::Closed(reason.clone());
@@ -1499,13 +1519,15 @@ impl SunApp {
                         if top_icon_button(ui, icons::refresh, "重新连接", false).clicked() {
                             top_action = TabAction::Reconnect;
                         }
-                        // 编辑主机
-                        if top_icon_button(ui, icons::pencil, "编辑主机", false).clicked() {
-                            top_action = TabAction::EditProfile;
-                        }
-                        // 当前窗口 Brave 模式切换
-                        if window_brave_pill(ui, active_win_brave, global_brave).clicked() {
-                            toggle_window_brave = true;
+                        if !active_tab.is_some_and(|t| t.local) {
+                            // 编辑主机
+                            if top_icon_button(ui, icons::pencil, "编辑主机", false).clicked() {
+                                top_action = TabAction::EditProfile;
+                            }
+                            // 当前窗口 Brave 模式切换
+                            if window_brave_pill(ui, active_win_brave, global_brave).clicked() {
+                                toggle_window_brave = true;
+                            }
                         }
 
                         ui.add_space(6.0);
@@ -1583,6 +1605,11 @@ impl SunApp {
         match top_action {
             TabAction::Reconnect => {
                 if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
+                    if self.tabs[i].local {
+                        self.close_tab(i);
+                        self.open_local();
+                        return;
+                    }
                     let profile = self.latest_profile(&self.tabs[i].profile);
                     self.close_tab(i);
                     self.connect_profile(profile);
@@ -1728,6 +1755,9 @@ impl SunApp {
                 ui.horizontal(|ui| {
                     if new_host_button(ui).clicked() {
                         new_clicked = true;
+                    }
+                    if small_button(ui, "本地终端", true).clicked() {
+                        self.open_local();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // 黄色「＋」新建按钮
@@ -2100,7 +2130,12 @@ impl SunApp {
                 || !tab.mcp_commands.is_empty();
 
             ui.push_id(tab.id, |ui| {
-                if show_mcp_bar {
+                if tab.local {
+                    ui.label("本地终端 · 仅限手动操作");
+                    if let TabStatus::Closed(msg) | TabStatus::Failed(msg) = &tab.status {
+                        ui.weak(msg);
+                    }
+                } else if show_mcp_bar {
                     let bar_bg = if mcp_active {
                         Color32::from_rgb(0x13, 0x1D, 0x33)
                     } else {
@@ -5929,6 +5964,9 @@ impl SunApp {
         }
         if let Some((id, _, _)) = self.resolve_target_tab(cmd, args) {
             if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+                if t.local {
+                    return Err("本地终端仅限手动操作".into());
+                }
                 match t.access {
                     Access::Paused => return Err("此窗口已暂停 AI".into()),
                     Access::Revoked => return Err("此窗口的 AI 权限已收回".into()),
@@ -5954,6 +5992,9 @@ impl SunApp {
 
     fn set_access(&mut self, idx: usize, access: Access) {
         let t = &mut self.tabs[idx];
+        if t.local {
+            return;
+        }
         t.access = access;
         let id = t.id;
         if access != Access::Open {
@@ -8996,6 +9037,35 @@ mod tests {
         assert!(result.is_err());
         assert!(app.store.profiles().is_empty());
         std::fs::remove_dir(app.store.path()).unwrap();
+    }
+
+    #[test]
+    fn local_tabs_cannot_be_granted_mcp_access() {
+        let mut app = test_app();
+        let (tx, _) = mpsc::unbounded_channel();
+        let id = app.attach_tab(
+            Profile::new("本地终端", "localhost", "local"),
+            tx,
+            mpsc::unbounded_channel().1,
+        );
+        app.tabs[0].local = true;
+        app.tabs[0].access = Access::Revoked;
+        app.set_access(0, Access::Open);
+        for cmd in [
+            "input",
+            "send_input",
+            "screen",
+            "get_screen",
+            "exec_command",
+            "screenshot",
+            "close_tab",
+            "sftp_connect",
+        ] {
+            assert!(
+                app.check_access(cmd, &json!({"tab_id":id})).is_err(),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
