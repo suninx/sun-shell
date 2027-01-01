@@ -422,6 +422,59 @@ mod tests {
         )
     }
     #[test]
+    fn sftp_multi_selection_queues_both_directions() {
+        use super::super::tests::{click_at, render_at, test_app, text_rect};
+        let mut app = test_app();
+        app.view = View::Sftp;
+        app.sftp_local_loaded = true;
+        app.sftp_selecting_host = false;
+        let (mut sess, _requests) = session();
+        sess.panel.cwd = "/dst".into();
+        for suffix in ["z", "b", "a"] {
+            app.sftp_local_entries.push(LocalEntry {
+                name: format!("from-{suffix}"),
+                is_dir: false,
+                size: 0,
+                modified: None,
+            });
+            sess.panel.entries.push(sftp::RemoteEntry {
+                name: format!("to-{suffix}"),
+                is_dir: false,
+                is_symlink: false,
+                size: 0,
+                modified: None,
+            });
+        }
+        app.sftp_session = Some(sess);
+        let size = Vec2::new(980., 740.);
+        render_at(&mut app, size, vec![]);
+        let mut click = |label: &str, modifiers| {
+            let shapes = render_at(&mut app, size, vec![]);
+            let rect = text_rect(&shapes, label).unwrap_or_else(|| panic!("missing {label}"));
+            assert!(rect.max.x <= size.x);
+            let mut events = click_at(rect.center());
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            for ev in &mut events {
+                if let egui::Event::PointerButton { modifiers: m, .. } = ev {
+                    *m = modifiers;
+                }
+            }
+            render_at(&mut app, size, events);
+        };
+        use egui::Modifiers as M;
+        click("from-a", M::NONE);
+        click("from-z", M::COMMAND);
+        click("to-a", M::NONE);
+        click("to-z", M::SHIFT);
+        click("上传 (2)", M::NONE);
+        click("下载 (3)", M::NONE);
+        let queue = &app.sftp_session.unwrap().transfers;
+        assert_eq!(queue.0.len(), 5);
+        assert!(queue.0[..2].iter().all(|job| matches!(&job.cmd, SftpCommand::Upload{local, remote_dir, overwrite:false} if remote_dir=="/dst" && !local.ends_with("from-b"))));
+        assert!(queue.0[2..].iter().all(|job| matches!(&job.cmd, SftpCommand::Download{remote, overwrite:false,..} if remote.starts_with("/dst/to-"))));
+    }
+
+    #[test]
     fn resume_identity_includes_both_paths_and_login() {
         let mut p = Profile::new("dev", "host", "u");
         let a = SftpCommand::Download {

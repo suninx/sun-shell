@@ -35,7 +35,7 @@ use uuid::Uuid;
 use crate::control::{self, ControlServer, ControlTelemetry};
 use crate::icons;
 use crate::profile_editor::{EditorAction, ProfileEditor};
-use crate::sftp_panel::SftpPanel;
+use crate::sftp_panel::{Selection, SftpPanel};
 use crate::terminal_view::TerminalView;
 use crate::theme::{self, Palette, TERM_THEMES};
 
@@ -385,7 +385,6 @@ struct RemoteSnapshot {
     session_status: TabStatus,
     cwd: String,
     entries: Vec<sun_core::sftp::RemoteEntry>,
-    selected: Option<usize>,
     loading: bool,
     error: Option<String>,
     status: Option<String>,
@@ -507,7 +506,7 @@ pub struct SunApp {
     keys: keys::KeyPage,
     sftp_local_dir: std::path::PathBuf,
     sftp_local_entries: Vec<LocalEntry>,
-    sftp_local_selected: Option<usize>,
+    sftp_local_selected: Selection,
     sftp_local_loaded: bool,
     sftp_new_folder: bool,
     sftp_new_folder_name: String,
@@ -912,7 +911,7 @@ impl SunApp {
             keys: keys::KeyPage::default(),
             sftp_local_dir: dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
             sftp_local_entries: Vec::new(),
-            sftp_local_selected: None,
+            sftp_local_selected: Selection::default(),
             sftp_local_loaded: false,
             sftp_new_folder: false,
             sftp_new_folder_name: String::new(),
@@ -2448,7 +2447,6 @@ impl SunApp {
             session_status: s.status.clone(),
             cwd: s.panel.cwd.clone(),
             entries: s.panel.entries.clone(),
-            selected: s.panel.selected,
             loading: s.panel.loading,
             error: s.panel.error.clone(),
             status: s.panel.status.clone(),
@@ -2461,7 +2459,14 @@ impl SunApp {
         // 本地快照
         let local_dir = self.sftp_local_dir.clone();
         let local_entries = self.sftp_local_entries.clone();
-        let local_selected = self.sftp_local_selected;
+        let mut local_selected = self.sftp_local_selected.clone();
+        let mut remote_selected = self
+            .sftp_session
+            .as_ref()
+            .map(|s| s.panel.selected.clone())
+            .unwrap_or_default();
+        let can_transfer =
+            connected && !selecting_host && remote.as_ref().is_some_and(|r| !r.loading);
 
         let session_id = self.sftp_session.as_ref().map(|s| s.id);
         let can_edit = connected
@@ -2469,18 +2474,17 @@ impl SunApp {
                 .sftp_session
                 .as_ref()
                 .is_some_and(|s| !s.panel.is_busy());
-        let mut local_select: Option<usize> = None;
         let mut local_enter: Option<String> = None;
         let mut local_goto: Option<std::path::PathBuf> = None;
         let mut local_up = false;
         let mut local_refresh = false;
         let mut remote_cmds: Vec<SftpCommand> = Vec::new();
-        let mut remote_select: Option<usize> = None;
         let mut remote_goto: Option<String> = None;
         let mut toggle_new_folder = false;
         let mut confirm_delete: Option<String> = None;
         let mut rename = None;
-        let mut upload_local: Option<(std::path::PathBuf, String)> = None;
+        let mut upload = false;
+        let mut download = false;
         let mut local_sort_click: Option<SortKey> = None;
         let mut remote_sort_click: Option<SortKey> = None;
         let mut sftp_connect_profile: Option<Profile> = None;
@@ -2520,12 +2524,6 @@ impl SunApp {
                                     icons::monitor(ui.painter(), r, Palette::TEXT_SUB);
                                     ui.add_space(2.0);
                                     ui.label(theme::semibold("本地", 13.0, Palette::TEXT));
-                                    let can_upload = connected
-                                        && !selecting_host
-                                        && local_selected
-                                            .and_then(|i| local_entries.get(i))
-                                            .map(|e| !e.is_dir)
-                                            .unwrap_or(false);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         if pane_icon_button(ui, icons::refresh, "刷新").clicked()
@@ -2536,19 +2534,15 @@ impl SunApp {
                                         {
                                             local_up = true;
                                         }
-                                        if small_button(ui, "上传", can_upload).clicked() {
-                                            if let (Some(sel), Some(r)) = (local_selected, &remote)
-                                            {
-                                                if let Some(e) = local_entries.get(sel) {
-                                                    if !e.is_dir {
-                                                        upload_local = Some((
-                                                            local_dir.join(&e.name),
-                                                            r.cwd.clone(),
-                                                        ));
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        upload = transfer_button(
+                                            ui,
+                                            "上传",
+                                            &local_selected,
+                                            can_transfer
+                                                && local_selected
+                                                    .iter()
+                                                    .all(|i| !local_entries[i].is_dir),
+                                        );
                                     });
                                 },
                             );
@@ -2584,7 +2578,7 @@ impl SunApp {
                                             self.sftp_local_sort,
                                         )
                                     });
-                                    for i in order {
+                                    for &i in &order {
                                         let e = &local_entries[i];
                                         let size_text = if e.is_dir {
                                             "--".to_string()
@@ -2602,11 +2596,9 @@ impl SunApp {
                                             &size_text,
                                             &time_text,
                                             kind_text,
-                                            local_selected == Some(i),
+                                            local_selected.contains(i),
                                         );
-                                        if resp.clicked() || resp.secondary_clicked() {
-                                            local_select = Some(i);
-                                        }
+                                        select_row(&resp, &mut local_selected, i, &order);
                                         // 菜单与文件路径、会话和目标目录绑定，不跟随排序后的行号。
                                         let menu = Id::unique((
                                             "local_menu",
@@ -2624,22 +2616,21 @@ impl SunApp {
                                                 }
                                             } else if ui
                                                 .add_enabled(
-                                                    connected && !selecting_host,
+                                                    can_transfer
+                                                        && local_selected
+                                                            .iter()
+                                                            .all(|i| !local_entries[i].is_dir),
                                                     egui::Button::new("上传到远端"),
                                                 )
                                                 .clicked()
                                             {
-                                                if let Some(r) = &remote {
-                                                    upload_local = Some((
-                                                        local_dir.join(&e.name),
-                                                        r.cwd.clone(),
-                                                    ));
-                                                }
+                                                upload = true;
                                                 ui.close();
                                             }
                                         });
-                                        if resp.double_clicked() {
-                                            local_select = Some(i);
+                                        if resp.double_clicked()
+                                            && local_selected.single() == Some(i)
+                                        {
                                             if e.is_dir {
                                                 local_enter = Some(e.name.clone());
                                             }
@@ -2868,23 +2859,40 @@ impl SunApp {
                                         if small_button(
                                             ui,
                                             "删除",
-                                            connected && r.selected.is_some(),
+                                            can_edit && remote_selected.single().is_some(),
                                         )
                                         .clicked()
                                         {
-                                            if let Some(sel) = r.selected {
+                                            if let Some(sel) = remote_selected.single() {
                                                 if let Some(e) = r.entries.get(sel) {
                                                     confirm_delete =
                                                         Some(join_remote(&r.cwd, &e.name));
                                                 }
                                             }
                                         }
-                                        if pane_icon_button(ui, icons::pencil, "重命名选中条目")
-                                            .clicked()
-                                            && connected
-                                        {
-                                            rename = r.selected;
-                                        }
+                                        ui.add_enabled_ui(
+                                            can_edit && remote_selected.single().is_some(),
+                                            |ui| {
+                                                if pane_icon_button(
+                                                    ui,
+                                                    icons::pencil,
+                                                    "重命名选中条目",
+                                                )
+                                                .clicked()
+                                                {
+                                                    rename = remote_selected.single();
+                                                }
+                                            },
+                                        );
+                                        download = transfer_button(
+                                            ui,
+                                            "下载",
+                                            &remote_selected,
+                                            can_transfer
+                                                && remote_selected
+                                                    .iter()
+                                                    .all(|i| !r.entries[i].is_dir),
+                                        );
                                         if small_button(ui, "新建文件夹", connected).clicked()
                                         {
                                             toggle_new_folder = true;
@@ -3090,7 +3098,7 @@ impl SunApp {
                                             self.sftp_remote_sort,
                                         )
                                     });
-                                    for i in order {
+                                    for &i in &order {
                                         let e = &r.entries[i];
                                         let size_text = if e.is_dir {
                                             "--".to_string()
@@ -3110,12 +3118,11 @@ impl SunApp {
                                             &size_text,
                                             &time_text,
                                             kind_text,
-                                            r.selected == Some(i),
+                                            remote_selected.contains(i),
                                         );
-                                        if resp.clicked() || resp.secondary_clicked() {
-                                            remote_select = Some(i);
-                                        }
-                                        let mut open = resp.double_clicked();
+                                        select_row(&resp, &mut remote_selected, i, &order);
+                                        let mut open = resp.double_clicked()
+                                            && remote_selected.single() == Some(i);
                                         let menu = Id::unique((
                                             "remote_menu",
                                             session_id,
@@ -3126,20 +3133,28 @@ impl SunApp {
                                         ));
                                         egui::Popup::context_menu(&resp).id(menu).show(|ui| {
                                             ui.add_enabled_ui(connected, |ui| {
-                                                if ui
-                                                    .button(if e.is_dir {
-                                                        "打开目录"
-                                                    } else {
-                                                        "下载到本地"
-                                                    })
+                                                if e.is_dir {
+                                                    if ui.button("打开目录").clicked() {
+                                                        open = true;
+                                                        ui.close();
+                                                    }
+                                                } else if ui
+                                                    .add_enabled(
+                                                        can_transfer
+                                                            && remote_selected
+                                                                .iter()
+                                                                .all(|i| !r.entries[i].is_dir),
+                                                        egui::Button::new("下载到本地"),
+                                                    )
                                                     .clicked()
                                                 {
-                                                    open = true;
+                                                    download = true;
                                                     ui.close();
                                                 }
                                                 if ui
                                                     .add_enabled(
-                                                        can_edit,
+                                                        can_edit
+                                                            && remote_selected.single() == Some(i),
                                                         egui::Button::new("重命名"),
                                                     )
                                                     .clicked()
@@ -3150,7 +3165,8 @@ impl SunApp {
                                                 ui.separator();
                                                 if ui
                                                     .add_enabled(
-                                                        can_edit,
+                                                        can_edit
+                                                            && remote_selected.single() == Some(i),
                                                         egui::Button::new(
                                                             RichText::new("删除…")
                                                                 .color(Palette::RED),
@@ -3165,17 +3181,12 @@ impl SunApp {
                                             });
                                         });
                                         if open {
-                                            remote_select = Some(i);
                                             if e.is_dir {
                                                 remote_cmds.push(SftpCommand::List {
                                                     path: join_remote(&r.cwd, &e.name),
                                                 });
                                             } else {
-                                                remote_cmds.push(SftpCommand::Download {
-                                                    remote: join_remote(&r.cwd, &e.name),
-                                                    local: local_dir.join(&e.name),
-                                                    overwrite: false,
-                                                });
+                                                download = true;
                                             }
                                         }
                                     }
@@ -3253,6 +3264,23 @@ impl SunApp {
         if let Some(k) = remote_sort_click {
             self.sftp_remote_sort.toggle(k);
         }
+        if let Some(r) = &remote {
+            if upload {
+                remote_cmds.extend(local_selected.iter().map(|i| SftpCommand::Upload {
+                    local: local_dir.join(&local_entries[i].name),
+                    remote_dir: r.cwd.clone(),
+                    overwrite: false,
+                }));
+            }
+            if download {
+                remote_cmds.extend(remote_selected.iter().map(|i| SftpCommand::Download {
+                    remote: join_remote(&r.cwd, &r.entries[i].name),
+                    local: local_dir.join(&r.entries[i].name),
+                    overwrite: false,
+                }));
+            }
+        }
+        self.sftp_local_selected = local_selected;
         if local_refresh {
             self.refresh_local();
         }
@@ -3274,9 +3302,6 @@ impl SunApp {
                 self.sftp_local_dir = next;
                 self.refresh_local();
             }
-        }
-        if let Some(sel) = local_select {
-            self.sftp_local_selected = Some(sel);
         }
         if toggle_new_folder {
             self.sftp_new_folder = !self.sftp_new_folder;
@@ -3301,17 +3326,11 @@ impl SunApp {
         if let Some(target) = remote_goto {
             remote_cmds.push(SftpCommand::List { path: target });
         }
-        if let Some((local, remote_dir)) = upload_local {
-            remote_cmds.push(SftpCommand::Upload {
-                local,
-                remote_dir,
-                overwrite: false,
-            });
-        }
         if let Some(sess) = &mut self.sftp_session {
-            if let Some(sel) = remote_select {
-                sess.panel.selected = Some(sel);
+            if Some(sess.id) != session_id || !connected {
+                return;
             }
+            sess.panel.selected = remote_selected;
             if let Some(e) = rename.and_then(|i| sess.panel.entries.get(i)) {
                 sess.panel.rename = Some((join_remote(&sess.panel.cwd, &e.name), e.name.clone()));
                 self.sftp_confirm_delete = None;
@@ -3353,9 +3372,6 @@ impl SunApp {
                     }
                 }
             }
-            if Some(sess.id) != session_id || !connected {
-                return;
-            }
             for cmd in remote_cmds {
                 if matches!(
                     &cmd,
@@ -3376,7 +3392,7 @@ impl SunApp {
     fn refresh_local(&mut self) {
         let dir = self.sftp_local_dir.clone();
         self.sftp_local_entries = read_local_dir(&dir);
-        self.sftp_local_selected = None;
+        self.sftp_local_selected.set(None);
         self.sftp_local_loaded = true;
     }
 
@@ -6777,10 +6793,35 @@ fn group_card(
     resp.on_hover_text(full_path)
 }
 
+fn select_row(resp: &Response, selected: &mut Selection, i: usize, order: &[usize]) {
+    if resp.clicked() || resp.secondary_clicked() {
+        let m = resp.ctx.input(|input| input.modifiers);
+        selected.click(
+            i,
+            order,
+            m.command || m.ctrl,
+            m.shift,
+            resp.secondary_clicked(),
+        );
+    }
+}
+
+fn transfer_button(ui: &mut Ui, action: &str, selection: &Selection, enabled: bool) -> bool {
+    let label = if selection.len() > 1 {
+        format!("{action} ({})", selection.len())
+    } else {
+        action.to_owned()
+    };
+    small_button(ui, &label, enabled && selection.len() > 0)
+        .on_hover_text("⌘ / Ctrl 点选多项，Shift 连选")
+        .clicked()
+}
+
 /// SFTP 远端顶部可点击的主机切换按钮。
 fn sftp_host_selector_pill(ui: &mut Ui, name: &str, target: &str) -> Response {
-    let shown = elide(name, 22);
-    let w = (8.0 + 15.0 + 6.0 + text_width_est(&shown, 13.0) + 6.0 + 11.0 + 8.0).min(240.0);
+    let max_width = (ui.available_width() - 316.).clamp(70., 240.);
+    let shown = elide(name, ((max_width - 54.) / 13.).max(2.) as usize);
+    let w = (8.0 + 15.0 + 6.0 + text_width_est(&shown, 13.0) + 6.0 + 11.0 + 8.0).min(max_width);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
     let t = theme::anim(ui, ("sftp_host_pill", target), resp.hovered());
     let painter = ui.painter_at(rect);
@@ -9033,7 +9074,7 @@ mod tests {
                 modified: None,
             });
         }
-        panel.selected = Some(0);
+        panel.selected.set(Some(0));
         app.sftp_session = Some(SftpSession {
             id: Uuid::new_v4(),
             profile: Profile::new("host", "host", "user"),

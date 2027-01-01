@@ -5,6 +5,68 @@ use sun_core::sftp::{
     SftpResponse,
 };
 
+/// 选择保存原始索引，Shift 范围按当前可见排序计算。
+#[derive(Default, Clone)]
+pub struct Selection {
+    indices: std::collections::BTreeSet<usize>,
+    anchor: Option<usize>,
+}
+
+impl Selection {
+    pub fn single(&self) -> Option<usize> {
+        self.indices.first().copied().filter(|_| self.len() == 1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    pub fn contains(&self, row: usize) -> bool {
+        self.indices.contains(&row)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indices.iter().copied()
+    }
+
+    pub fn set(&mut self, row: Option<usize>) {
+        self.indices.clear();
+        self.indices.extend(row);
+        self.anchor = row;
+    }
+
+    pub fn click(&mut self, row: usize, order: &[usize], toggle: bool, range: bool, menu: bool) {
+        if menu {
+            if !self.contains(row) {
+                self.set(Some(row));
+            }
+            return;
+        }
+        if range {
+            if let Some((start, end)) = self.anchor.and_then(|anchor| {
+                Some((
+                    order.iter().position(|&i| i == anchor)?,
+                    order.iter().position(|&i| i == row)?,
+                ))
+            }) {
+                if !toggle {
+                    self.indices.clear();
+                }
+                self.indices.extend(&order[start.min(end)..=start.max(end)]);
+                return;
+            }
+        }
+        if toggle {
+            if !self.indices.insert(row) {
+                self.indices.remove(&row);
+            }
+            self.anchor = Some(row);
+        } else {
+            self.set(Some(row));
+        }
+    }
+}
+
 /// 传输进度。
 #[derive(Clone, Debug)]
 pub struct Progress {
@@ -17,7 +79,7 @@ pub struct Progress {
 pub struct SftpPanel {
     pub cwd: String,
     pub entries: Vec<RemoteEntry>,
-    pub selected: Option<usize>,
+    pub selected: Selection,
     pub rename: Option<(String, String)>,
     pub tree: Option<sun_core::sftp::DeletePlan>,
     pub tree_error: Option<String>,
@@ -47,7 +109,7 @@ impl Default for SftpPanel {
         SftpPanel {
             cwd: "/".into(),
             entries: Vec::new(),
-            selected: None,
+            selected: Selection::default(),
             rename: None,
             tree: None,
             tree_error: None,
@@ -177,11 +239,12 @@ impl SftpPanel {
                 self.cwd = path;
                 self.entries = entries;
                 self.rename = None;
-                self.selected = self.select_after_refresh.take().and_then(|target| {
+                let selected = self.select_after_refresh.take().and_then(|target| {
                     self.entries
                         .iter()
                         .position(|e| join_remote(&self.cwd, &e.name) == target)
                 });
+                self.selected.set(selected);
                 self.loading = false;
                 self.error = None;
                 None
@@ -379,7 +442,7 @@ mod tests {
                 entries: vec![entry("b", false), entry("c", true)],
             },
         });
-        assert_eq!(panel.selected, Some(1));
+        assert_eq!(panel.selected.single(), Some(1));
     }
 
     #[test]
@@ -469,5 +532,24 @@ mod tests {
         assert!(!panel.operation_pending);
         assert!(!panel.is_busy());
         assert_eq!(panel.op_error.as_deref(), Some("通道关闭"));
+    }
+    #[test]
+    fn selection_uses_visible_order_and_keeps_group_for_context_menu() {
+        let mut sel = Selection::default();
+        let order = [4, 1, 3, 0, 2];
+        sel.click(0, &order, false, false, false);
+        sel.click(1, &order, false, true, false);
+        assert_eq!(sel.iter().collect::<Vec<_>>(), [0, 1, 3]);
+        sel.click(3, &order, false, false, true);
+        assert_eq!(sel.len(), 3);
+        sel.click(3, &order, true, false, false);
+        assert_eq!(sel.iter().collect::<Vec<_>>(), [0, 1]);
+        sel.click(2, &order, true, true, false);
+        assert_eq!(sel.iter().collect::<Vec<_>>(), [0, 1, 2, 3]);
+        sel.click(4, &order, false, false, true);
+        assert_eq!(sel.single(), Some(4));
+        sel.set(None);
+        sel.click(1, &order, false, true, false);
+        assert_eq!(sel.single(), Some(1));
     }
 }
