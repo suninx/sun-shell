@@ -35,6 +35,7 @@ pub struct SessionParams {
     pub port: u16,
     pub username: String,
     pub use_agent: bool,
+    pub forward_agent: bool,
     pub jump: Option<Box<SessionParams>>,
     pub password: Option<String>,
     pub key_path: Option<String>,
@@ -128,6 +129,16 @@ pub struct ClientHandler {
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.routes.agent.incoming(channel, reply);
+        Ok(())
+    }
 
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
@@ -379,6 +390,26 @@ async fn connect_one(
     Ok(Some((Arc::new(handle), routes)))
 }
 
+async fn forwarding_reply(
+    channel: &mut russh::Channel<client::Msg>,
+    name: &str,
+) -> Result<(), String> {
+    tokio::time::timeout(CONNECT_TIMEOUT, async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => return Err(format!("服务器拒绝 {name} 转发")),
+                None | Some(ChannelMsg::Close | ChannelMsg::Eof) => {
+                    return Err(format!("{name} 转发通道已关闭"))
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("等待 {name} 转发确认超时"))?
+}
+
 async fn session_inner(
     params: SessionParams,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
@@ -391,10 +422,28 @@ async fn session_inner(
     };
 
     // 打开会话通道并申请 PTY。
-    let channel = handle
+    let mut channel = handle
         .channel_open_session()
         .await
         .map_err(|e| format!("打开会话通道失败: {e}"))?;
+    // 在申请 PTY 之前逐一等待转发请求的应答，避免混淆不同请求的成功事件。
+    let _agent = if params.forward_agent {
+        drop(agent::socket().await?);
+        channel
+            .agent_forward(true)
+            .await
+            .map_err(|e| format!("请求 Agent 转发失败 · {e}"))?;
+        forwarding_reply(&mut channel, "SSH Agent").await?;
+        Some(routes.agent.enable(|(channel, reply)| async move {
+            if let Ok(mut socket) = agent::socket().await {
+                reply.accept().await;
+                let _ =
+                    tokio::io::copy_bidirectional(&mut socket, &mut channel.into_stream()).await;
+            }
+        }))
+    } else {
+        None
+    };
     channel
         .request_pty(
             true,

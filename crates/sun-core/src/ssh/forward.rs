@@ -9,11 +9,59 @@ use tokio::{
 };
 
 const LOCAL: &str = "127.0.0.1";
-type Incoming = (russh::Channel<client::Msg>, client::ChannelOpenHandle);
+pub(super) type Incoming = (russh::Channel<client::Msg>, client::ChannelOpenHandle);
 type Listeners = HashMap<u32, mpsc::Sender<Incoming>>;
 
 #[derive(Default, Clone)]
-pub struct Routes(Arc<Mutex<Listeners>>);
+pub struct Routes {
+    listeners: Arc<Mutex<Listeners>>,
+    pub(super) agent: Service,
+}
+
+/// 只有终端会话拿到服务器确认后才注册服务。守卫销毁会终止正在处理的连接。
+#[derive(Clone, Default)]
+pub(super) struct Service(Arc<Mutex<Option<mpsc::Sender<Incoming>>>>);
+pub(super) struct Lease(Service, tokio::task::JoinHandle<()>);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().take();
+        self.1.abort();
+    }
+}
+impl Service {
+    pub(super) fn incoming(
+        &self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+    ) {
+        if let Some(tx) = self.0.lock().unwrap().as_ref() {
+            let _ = tx.try_send((channel, reply));
+        }
+    }
+    pub(super) fn enable<F: std::future::Future<Output = ()> + Send + 'static>(
+        &self,
+        handle: impl Fn(Incoming) -> F + Send + 'static,
+    ) -> Lease {
+        let (tx, mut rx) = mpsc::channel(16);
+        *self.0.lock().unwrap() = Some(tx);
+        Lease(
+            self.clone(),
+            tokio::spawn(async move {
+                let mut tasks = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        value=rx.recv(),if tasks.len()<32=>match value{
+                            Some(v)=>{tasks.spawn(handle(v));},
+                            None=>break,
+                        },
+                        Some(_)=tasks.join_next()=>{}
+                    }
+                }
+            }),
+        )
+    }
+}
+
 impl Routes {
     pub(super) fn incoming(
         &self,
@@ -25,7 +73,7 @@ impl Routes {
         if address != LOCAL {
             return;
         }
-        if let Some(sender) = self.0.lock().unwrap().get(&port) {
+        if let Some(sender) = self.listeners.lock().unwrap().get(&port) {
             let _ = sender.try_send((channel, reply));
         }
     }
@@ -94,7 +142,7 @@ impl Rule {
             let port = u32::from(self.port);
             let (tx, mut rx) = mpsc::channel(32);
             {
-                let mut map = routes.0.lock().unwrap();
+                let mut map = routes.listeners.lock().unwrap();
                 if map.contains_key(&port) {
                     return Err("该远程端口已在使用".into());
                 }
@@ -120,7 +168,7 @@ impl Rule {
                 }
             }
             connections.shutdown().await;
-            routes.0.lock().unwrap().remove(&port);
+            routes.listeners.lock().unwrap().remove(&port);
             if let Ok(Err(e)) = started {
                 return Err(format!(
                     "远程监听失败，端口可能被占用或服务端禁止转发 · {e}"
@@ -227,6 +275,18 @@ async fn socks_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn service_is_unavailable_outside_its_session() {
+        let routes = Routes::default();
+        assert!(routes.agent.0.lock().unwrap().is_none());
+        let lease = routes.agent.enable(|_| async {});
+        let tx = routes.agent.0.lock().unwrap().clone().unwrap();
+        drop(lease);
+        assert!(routes.agent.0.lock().unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(1), tx.closed())
+            .await
+            .unwrap();
+    }
     #[tokio::test]
     async fn socks_keeps_remote_dns_and_rejects_udp() {
         let (mut client, mut server) = tokio::io::duplex(256);

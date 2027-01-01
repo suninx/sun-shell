@@ -647,6 +647,7 @@ fn build_session_params(profile: &Profile) -> SessionParams {
         port: profile.port,
         username: profile.username.clone(),
         use_agent: matches!(profile.auth, AuthMethod::Agent),
+        forward_agent: profile.forward_agent,
         jump: None,
         password: profile
             .password
@@ -692,12 +693,16 @@ fn build_profile_from_args(existing: Option<Profile>, args: &Value) -> Result<Pr
     if !name.trim().is_empty() {
         profile.name = name;
     }
+    let previous_target = (profile.host.clone(), profile.port, profile.username.clone());
     profile.host = host;
     if let Some(username) = username {
         profile.username = username;
     }
     if let Some(value) = args.get("port") {
         profile.port = validate_ssh_port(value)?;
+    }
+    if previous_target != (profile.host.clone(), profile.port, profile.username.clone()) {
+        profile.forward_agent = false;
     }
     if let Some(group) = args.get("group").and_then(|v| v.as_str()) {
         profile.group = Some(group.to_string()).filter(|g| !g.is_empty());
@@ -2130,6 +2135,9 @@ impl SunApp {
                 || !tab.mcp_commands.is_empty();
 
             ui.push_id(tab.id, |ui| {
+                if connected && tab.profile.forward_agent {
+                    ui.colored_label(Palette::AMBER, "SSH Agent 转发已启用");
+                }
                 if tab.local {
                     ui.label("本地终端 · 仅限手动操作");
                     if let TabStatus::Closed(msg) | TabStatus::Failed(msg) = &tab.status {
@@ -9217,6 +9225,16 @@ mod tests {
         assert!(validate_ssh_port(&json!(0)).is_err());
         assert!(validate_ssh_port(&json!(65536)).is_err());
         assert!(validate_ssh_port(&json!("22")).is_err());
+    }
+
+    #[test]
+    fn agent_forwarding_is_opt_in_for_each_destination() {
+        let mut p = Profile::new("dev", "dev", "user");
+        assert!(!build_session_params(&p).forward_agent);
+        p.forward_agent = true;
+        assert!(build_session_params(&p).forward_agent);
+        let changed = build_profile_from_args(Some(p), &json!({"host":"other"})).unwrap();
+        assert!(!changed.forward_agent);
     }
 
     #[test]

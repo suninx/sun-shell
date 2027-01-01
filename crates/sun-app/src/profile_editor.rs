@@ -503,6 +503,13 @@ impl ProfileEditor {
                                 }
                             }
                             ui.add_space(12.0);
+                            ui.checkbox(&mut self.working.forward_agent, "转发本机 SSH Agent");
+                            if self.working.forward_agent {
+                                ui.colored_label(
+                                    Palette::AMBER,
+                                    "仅对可信主机启用。连接期间，远端可以请求本机 Agent 签名。",
+                                );
+                            }
                             if self.auth_kind != AuthKind::Agent {
                                 ui.checkbox(
                                     &mut self.working.save_secret,
