@@ -44,6 +44,7 @@ mod diagnostics;
 mod file_actions;
 mod jobs;
 mod keys;
+mod local_files;
 mod logs;
 mod management;
 mod pairing;
@@ -509,6 +510,7 @@ pub struct SunApp {
     keys: keys::KeyPage,
     sftp_local_dir: std::path::PathBuf,
     sftp_local_entries: Vec<LocalEntry>,
+    sftp_local_error: Option<std::io::Error>,
     sftp_local_selected: Selection,
     sftp_local_loaded: bool,
     sftp_new_folder: bool,
@@ -914,6 +916,7 @@ impl SunApp {
             keys: keys::KeyPage::default(),
             sftp_local_dir: dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
             sftp_local_entries: Vec::new(),
+            sftp_local_error: None,
             sftp_local_selected: Selection::default(),
             sftp_local_loaded: false,
             sftp_new_folder: false,
@@ -2460,6 +2463,7 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn sftp_page(&mut self, ui: &mut Ui) {
+        use local_files::Action;
         if !self.sftp_local_loaded {
             self.refresh_local();
         }
@@ -2493,8 +2497,14 @@ impl SunApp {
             .as_ref()
             .map(|s| s.panel.selected.clone())
             .unwrap_or_default();
-        let can_transfer =
-            connected && !selecting_host && remote.as_ref().is_some_and(|r| !r.loading);
+        let blocked = if !connected || selecting_host || remote.as_ref().is_none_or(|r| r.loading) {
+            Some("请先连接 SFTP 并等候目录加载")
+        } else if self.local_unavailable() {
+            Some(local_files::UNAVAILABLE)
+        } else {
+            None
+        };
+        let can_transfer = blocked.is_none();
 
         let session_id = self.sftp_session.as_ref().map(|s| s.id);
         let can_edit = connected
@@ -2502,10 +2512,7 @@ impl SunApp {
                 .sftp_session
                 .as_ref()
                 .is_some_and(|s| !s.panel.is_busy());
-        let mut local_enter: Option<String> = None;
-        let mut local_goto: Option<std::path::PathBuf> = None;
-        let mut local_up = false;
-        let mut local_refresh = false;
+        let mut local_action = None;
         let mut remote_cmds: Vec<SftpCommand> = Vec::new();
         let mut remote_goto: Option<String> = None;
         let mut toggle_new_folder = false;
@@ -2585,11 +2592,13 @@ impl SunApp {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         if pane_icon_button(ui, icons::refresh, "刷新").clicked()
                                         {
-                                            local_refresh = true;
+                                            local_action = Some(Action::Refresh);
                                         }
                                         if pane_icon_button(ui, icons::arrow_up, "上一级").clicked()
                                         {
-                                            local_up = true;
+                                            local_action = local_dir
+                                                .parent()
+                                                .map(|p| Action::Open(p.to_owned()));
                                         }
                                         if transfer_button(
                                             ui,
@@ -2605,7 +2614,7 @@ impl SunApp {
                             if let Some(target) =
                                 breadcrumb(ui, &local_dir.to_string_lossy(), icons::folder)
                             {
-                                local_goto = Some(std::path::PathBuf::from(target));
+                                local_action = Some(Action::Open(target.into()));
                             }
                         });
 
@@ -2621,10 +2630,25 @@ impl SunApp {
                         .show(ui, |ui| {
                             ui.set_min_size(Vec2::new(pane_w - 28.0, list_h - 8.0));
                             ui.set_max_height(list_h - 8.0);
+                            if local_entries.is_empty() {
+                                if let Some(action) =
+                                    local_files::empty_view(ui, self.sftp_local_error.as_ref())
+                                {
+                                    local_action = Some(action);
+                                }
+                                return;
+                            }
                             egui::ScrollArea::vertical()
                                 .id_salt("sftp_local_list")
                                 .auto_shrink([false; 2])
                                 .show(ui, |ui| {
+                                    if let Some(err) = &self.sftp_local_error {
+                                        ui.label(theme::medium(
+                                            format!("部分条目读取失败 · {err}"),
+                                            12.,
+                                            Palette::AMBER,
+                                        ));
+                                    }
                                     for &i in &panes.local_order {
                                         let e = &local_entries[i];
                                         let size_text = if e.is_dir {
@@ -2656,13 +2680,14 @@ impl SunApp {
                                         panes.row(&resp, menu, true, &mut local_selected, i);
                                         egui::Popup::context_menu(&resp).id(menu).show(|ui| {
                                             if e.is_dir && ui.button("打开目录").clicked() {
-                                                local_enter = Some(e.name.clone());
+                                                local_action =
+                                                    Some(Action::Open(local_dir.join(&e.name)));
                                                 ui.close();
                                             }
                                             if let Some(batch) = file_actions::menu_transfer(
                                                 ui,
                                                 menu,
-                                                can_transfer,
+                                                blocked,
                                                 if local_selected.len() == 1 && e.is_dir {
                                                     "上传目录到远端"
                                                 } else {
@@ -2676,7 +2701,8 @@ impl SunApp {
                                             && local_selected.single() == Some(i)
                                             && e.is_dir
                                         {
-                                            local_enter = Some(e.name.clone());
+                                            local_action =
+                                                Some(Action::Open(local_dir.join(&e.name)));
                                         }
                                     }
                                 });
@@ -3169,7 +3195,7 @@ impl SunApp {
                                                 if let Some(batch) = file_actions::menu_transfer(
                                                     ui,
                                                     menu,
-                                                    can_transfer,
+                                                    blocked,
                                                     if remote_selected.len() == 1 && e.is_dir {
                                                         "下载目录到本地"
                                                     } else {
@@ -3225,7 +3251,7 @@ impl SunApp {
 
         self.file_drop(ui, remote_rect);
         if let Some(batch) =
-            file_actions::drop_between_panes(ui, &panes, local_rect, remote_rect, can_transfer)
+            file_actions::drop_between_panes(ui, &panes, local_rect, remote_rect, blocked)
         {
             pending = Some(batch);
         }
@@ -3238,27 +3264,8 @@ impl SunApp {
             self.sftp_remote_sort.toggle(k);
         }
         self.sftp_local_selected = local_selected;
-        if local_refresh {
-            self.refresh_local();
-        }
-        if local_up {
-            if let Some(parent) = self.sftp_local_dir.parent() {
-                self.sftp_local_dir = parent.to_path_buf();
-                self.refresh_local();
-            }
-        }
-        if let Some(path) = local_goto {
-            if path.is_dir() {
-                self.sftp_local_dir = path;
-                self.refresh_local();
-            }
-        }
-        if let Some(name) = local_enter {
-            let next = self.sftp_local_dir.join(name);
-            if next.is_dir() {
-                self.sftp_local_dir = next;
-                self.refresh_local();
-            }
+        if let Some(action) = local_action {
+            self.local_action(action);
         }
         if toggle_new_folder {
             self.sftp_new_folder = !self.sftp_new_folder;
@@ -3340,14 +3347,6 @@ impl SunApp {
                 }
             }
         }
-    }
-
-    /// 重新读取本地目录列表。
-    fn refresh_local(&mut self) {
-        let dir = self.sftp_local_dir.clone();
-        self.sftp_local_entries = read_local_dir(&dir);
-        self.sftp_local_selected.set(None);
-        self.sftp_local_loaded = true;
     }
 
     // ------------------------------------------------------------------
@@ -7311,32 +7310,6 @@ fn file_table_row(
 fn format_system_time(t: std::time::SystemTime) -> String {
     let dt: chrono::DateTime<chrono::Local> = t.into();
     dt.format("%Y/%m/%d %H:%M").to_string()
-}
-
-/// 读取本地目录（目录在前，按名称排序）。
-fn read_local_dir(dir: &std::path::Path) -> Vec<LocalEntry> {
-    let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Ok(meta) = entry.metadata() else { continue };
-            let is_dir = meta.is_dir();
-            out.push(LocalEntry {
-                transferable: (meta.is_file() || is_dir)
-                    && entry.file_name().to_str().is_some_and(sftp::transfer_name),
-                name,
-                is_dir,
-                size: if is_dir { 0 } else { meta.len() },
-                modified: meta.modified().ok(),
-            });
-        }
-    }
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    out
 }
 
 fn tab_title(tab: &Tab) -> String {

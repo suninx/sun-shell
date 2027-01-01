@@ -132,7 +132,12 @@ fn menu_key() -> Id {
     Id::unique("sftp_file_menu_batch")
 }
 
-pub(super) fn menu_transfer(ui: &mut Ui, id: Id, enabled: bool, label: &str) -> Option<Batch> {
+pub(super) fn menu_transfer(
+    ui: &mut Ui,
+    id: Id,
+    blocked: Option<&str>,
+    label: &str,
+) -> Option<Batch> {
     let batch = ui
         .ctx()
         .data(|d| d.get_temp::<(Id, Option<Batch>)>(menu_key()))
@@ -145,8 +150,8 @@ pub(super) fn menu_transfer(ui: &mut Ui, id: Id, enabled: bool, label: &str) -> 
         label.into()
     };
     if ui
-        .add_enabled(enabled && count > 0, egui::Button::new(text))
-        .on_disabled_hover_text("请先连接 SFTP 并等候目录加载")
+        .add_enabled(blocked.is_none() && count > 0, egui::Button::new(text))
+        .on_disabled_hover_text(blocked.unwrap_or("请重新选择要传输的条目"))
         .clicked()
     {
         ui.close();
@@ -166,6 +171,10 @@ impl Batch {
     pub fn enqueue(&self, app: &mut SunApp, panes: &Panes<'_>) {
         if !self.matches(panes) || app.sftp_selecting_host || app.sftp_local_dir != self.local {
             app.toast("传输目录已变化，请重新选择", true);
+            return;
+        }
+        if app.local_unavailable() {
+            app.toast(local_files::UNAVAILABLE, true);
             return;
         }
         let Some(sess) = app.sftp_session.as_mut().filter(|s| {
@@ -236,7 +245,7 @@ pub(super) fn drop_between_panes(
     panes: &Panes<'_>,
     local: Rect,
     remote: Rect,
-    can_transfer: bool,
+    blocked: Option<&str>,
 ) -> Option<Batch> {
     let payload = egui::DragAndDrop::payload::<Batch>(ui.ctx())?;
     if ui.ctx().memory(|m| m.top_modal_layer().is_some()) || !payload.matches(panes) {
@@ -258,7 +267,7 @@ pub(super) fn drop_between_panes(
     }
     let inside = ui.rect_contains_pointer(target);
     let pos = ui.input(|i| i.pointer.hover_pos())?;
-    let active = inside && can_transfer;
+    let active = inside && blocked.is_none();
     ui.ctx().set_cursor_icon(if active {
         egui::CursorIcon::Copy
     } else {
@@ -279,8 +288,8 @@ pub(super) fn drop_between_panes(
         Stroke::new(2., color),
         StrokeKind::Inside,
     );
-    let hint = if !can_transfer {
-        "请先连接 SFTP 并等候目录加载".into()
+    let hint = if let Some(reason) = blocked {
+        reason.to_owned()
     } else if inside {
         format!(
             "释放以{action} {} 项到 {}",

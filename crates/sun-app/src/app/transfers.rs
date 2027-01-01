@@ -563,6 +563,73 @@ mod tests {
     }
 
     #[test]
+    fn double_clicking_a_local_folder_loads_its_contents() {
+        let (mut app, _requests) = file_app();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let downloads = dir.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("安装包.txt"), b"sample").unwrap();
+        app.local_action(local_files::Action::Open(dir.clone()));
+        let pos = point(&mut app, "Downloads");
+        let mut events = click_at(pos);
+        events.extend(click_at(pos));
+        render_at(&mut app, SIZE, events);
+        assert_eq!(app.sftp_local_dir, downloads);
+        assert!(app.sftp_local_error.is_none());
+        point(&mut app, "安装包.txt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_folder_error_is_distinct_from_empty_and_retry_reloads_the_same_path() {
+        let (mut app, _requests) = file_app();
+        click(&mut app, "from-a", M::NONE, PointerButton::Primary);
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        app.local_action(local_files::Action::Open(dir.clone()));
+        assert!(app.local_unavailable());
+        assert_eq!(app.sftp_local_selected.len(), 0);
+        let shapes = render_at(&mut app, SIZE, vec![]);
+        assert!(text_rect(&shapes, "无法读取本地文件夹").is_some());
+        assert!(text_rect(&shapes, "空目录").is_none());
+        assert!(text_rect(&shapes, "from-a").is_none());
+
+        std::fs::create_dir(&dir).unwrap();
+        click(&mut app, "重试", M::NONE, PointerButton::Primary);
+        assert_eq!(app.sftp_local_dir, dir);
+        assert!(app.sftp_local_error.is_none());
+        point(&mut app, "空目录");
+        std::fs::write(dir.join("测试.txt"), b"test").unwrap();
+        std::fs::write(dir.join(".hidden"), b"test").unwrap();
+        app.local_action(local_files::Action::Open(dir.clone()));
+        point(&mut app, "测试.txt");
+        point(&mut app, ".hidden");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_permission_denied_shows_recovery_actions_and_blocks_downloads() {
+        let (mut app, mut requests) = file_app();
+        app.sftp_local_error = Some(std::io::ErrorKind::PermissionDenied.into());
+        // 个别条目失败时，其余条目仍可见。
+        point(&mut app, "部分条目读取失败");
+        point(&mut app, "from-b");
+        app.sftp_local_entries.clear();
+        let remote = point(&mut app, "to-z");
+        for label in ["无权读取此文件夹", "选择文件夹", "重试"] {
+            assert!(point(&mut app, label).x < SIZE.x / 2.);
+        }
+        click(&mut app, "to-z", M::NONE, PointerButton::Primary);
+        click(&mut app, "下载", M::NONE, PointerButton::Primary);
+        let target = Pos2::new(90., 460.);
+        let shapes = drag_to(&mut app, "to-z", target);
+        assert!(text_rect(&shapes, local_files::UNAVAILABLE).is_some());
+        release(&mut app, target);
+        assert!(app.sftp_session.as_ref().unwrap().transfers.jobs.is_empty());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(point(&mut app, "to-z"), remote);
+    }
+
+    #[test]
     fn sftp_transfer_bar_stays_put_through_progress_and_expansion() {
         let (mut app, mut requests) = file_app();
         let positions =
