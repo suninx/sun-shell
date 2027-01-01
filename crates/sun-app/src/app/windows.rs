@@ -60,7 +60,7 @@ impl SunApp {
                 continue;
             }
             let id = self.tabs[i].id;
-            let title = if self.privacy.enabled {
+            let title = if self.screen_lock.visible() {
                 "Sun Shell".into()
             } else {
                 format!("{} · Sun Shell", tab_title(&self.tabs[i]))
@@ -75,7 +75,12 @@ impl SunApp {
                 if class != egui::ViewportClass::EmbeddedWindow
                     && child.input(|i| i.viewport().close_requested())
                 {
-                    action = terminal_bar::PaneAction::Close;
+                    if self.screen_lock.visible() {
+                        child.send_viewport_cmd(ViewportCommand::CancelClose);
+                        child.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    } else {
+                        action = terminal_bar::PaneAction::Close;
+                    }
                     return;
                 }
                 let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
@@ -83,12 +88,11 @@ impl SunApp {
                     self.pause_all();
                 }
                 if child.input_mut(|i| i.consume_key(mods, egui::Key::P)) {
-                    self.toggle_privacy();
+                    self.lock_app();
+                    child.send_viewport_cmd(ViewportCommand::Title("Sun Shell".into()));
                 }
-                if self.privacy.enabled {
-                    egui::CentralPanel::no_frame().show(ui, |ui| {
-                        ui.heading("隐私模式 · 已隐藏终端");
-                    });
+                if self.screen_lock.visible() {
+                    lock_screen::locked_window(ui, self.screen_lock.setting_up());
                     return;
                 }
                 self.mcp_pause_banner(ui);

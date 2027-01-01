@@ -49,7 +49,7 @@ impl SunApp {
             .check(tool, chrono::Utc::now().timestamp())
     }
     pub(super) fn route_client(&mut self, ctx: &egui::Context, call: control::ControlCall) {
-        if self.mcp_paused || self.privacy.enabled {
+        if self.mcp_paused || self.screen_lock.visible() {
             let _ = call.reply.send(Err("MCP 已全局暂停".into()));
             return;
         }

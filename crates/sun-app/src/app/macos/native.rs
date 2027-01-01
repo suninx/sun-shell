@@ -46,6 +46,7 @@ fn symbol(command: Command) -> Option<Retained<NSImage>> {
         NewHost => "plus.rectangle",
         Local => "terminal",
         Preferences => "gearshape",
+        Lock => "lock",
         Shortcuts => "keyboard",
         Detach => "arrow.up.right.square",
         Reattach => "arrow.down.left.square",
@@ -121,7 +122,7 @@ fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Run("MCP", "", Visit(View::Mcp)),
                 Line,
                 Run("终端外观面板", ".", Appearance),
-                Run("隐私模式", "Shift+p", Privacy),
+                Run("锁定 Sun Shell", "Shift+p", Lock),
                 Run("截图预览…", "Shift+s", Screenshot),
                 Run("全局暂停 MCP", "Shift+Esc", Pause),
                 Line,
@@ -222,7 +223,7 @@ define_class!(
                 let state = handler.state.get();
                 item.setState(state.checked(command) as isize);
                 if command == Command::Close {
-                    let title = if matches!(state.focus, Focus::Detached(_) | Focus::Settings) {
+                    let title = if matches!(state.focus, Focus::Detached(_) | Focus::Settings(_)) {
                         "关闭当前窗口"
                     } else {
                         "关闭当前标签"
@@ -256,6 +257,7 @@ define_class!(
 pub(in crate::app) struct Menu {
     target: Retained<SunShellMenuTarget>,
     pub(super) paste_to: Option<super::Uuid>,
+    pub(super) settings_edit: Option<(egui::Id, Edit)>,
 }
 
 impl Menu {
@@ -332,6 +334,7 @@ impl Menu {
         Self {
             target,
             paste_to: None,
+            settings_edit: None,
         }
     }
 

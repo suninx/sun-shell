@@ -15,7 +15,7 @@ enum Command {
     Local,
     Close,
     Appearance,
-    Privacy,
+    Lock,
     Screenshot,
     Pause,
     MainWindow,
@@ -33,7 +33,7 @@ enum Focus {
     Main(Option<Uuid>),
     Text(Id),
     Detached(Uuid),
-    Settings,
+    Settings(Option<Id>),
 }
 
 impl Focus {
@@ -87,7 +87,7 @@ impl Edit {
 struct State {
     focus: Focus,
     view: Option<View>,
-    privacy: bool,
+    locked: bool,
     modal: bool,
     editing_host: bool,
     selected: bool,
@@ -100,14 +100,22 @@ impl State {
     fn enabled(self, command: Command) -> bool {
         use Command::*;
         let main_terminal = matches!(self.focus, Focus::Main(Some(_)));
-        let can_navigate = !self.privacy && !self.modal && !self.editing_host;
+        let can_navigate = !self.locked && !self.modal && !self.editing_host;
         match command {
-            Privacy | Pause | MainWindow | Url(_) => true,
-            Editing(edit) if !self.privacy && matches!(self.focus, Focus::Text(_)) => match edit {
+            Lock | Pause | MainWindow | Url(_) => true,
+            Editing(edit)
+                if matches!(
+                    (self.locked, self.focus),
+                    (true, Focus::Text(_)) | (false, Focus::Settings(Some(_)))
+                ) =>
+            {
+                matches!(edit, Edit::Paste | Edit::SelectAll)
+            }
+            Editing(edit) if !self.locked && matches!(self.focus, Focus::Text(_)) => match edit {
                 Edit::Copy | Edit::Cut | Edit::Delete => self.selected,
                 _ => true,
             },
-            Editing(edit) if !self.privacy && !self.modal && self.focus.terminal().is_some() => {
+            Editing(edit) if !self.locked && !self.modal && self.focus.terminal().is_some() => {
                 match edit {
                     Edit::Copy => self.selected,
                     Edit::SelectAll => true,
@@ -116,12 +124,12 @@ impl State {
                 }
             }
             Editing(_) => false,
-            Screenshot => !self.modal,
-            Preferences | Shortcuts => !self.modal && !self.privacy,
+            Screenshot => !self.modal && !self.locked,
+            Preferences | Shortcuts => !self.modal && !self.locked,
             Visit(_) | NewHost | Local => can_navigate,
-            Close if self.focus == Focus::Settings => true,
+            Close if matches!(self.focus, Focus::Settings(_)) => true,
             Close => {
-                !self.privacy
+                !self.locked
                     && !self.modal
                     && (main_terminal || matches!(self.focus, Focus::Detached(_)))
             }
@@ -133,9 +141,9 @@ impl State {
 
     fn checked(self, command: Command) -> bool {
         match command {
-            Command::Visit(view) => !self.privacy && self.view == Some(view),
-            Command::Privacy => self.privacy,
-            Command::Appearance => self.appearance && !self.privacy,
+            Command::Visit(view) => !self.locked && self.view == Some(view),
+            Command::Lock => self.locked,
+            Command::Appearance => self.appearance && !self.locked,
             _ => false,
         }
     }
@@ -161,7 +169,7 @@ impl SunApp {
             }
         } else if self.settings.is_some() && self.ctx.input_for(settings::viewport(), |i| i.focused)
         {
-            Focus::Settings
+            Focus::Settings(self.screen_lock.settings_field())
         } else {
             self.tabs
                 .iter()
@@ -180,7 +188,7 @@ impl SunApp {
             terminal_input,
             focus,
             view: Some(self.view),
-            privacy: self.privacy.enabled,
+            locked: self.screen_lock.visible(),
             modal: self.ctx.memory(|m| m.top_modal_layer().is_some())
                 || self.password_prompt.is_some()
                 || self.host_key_prompt.is_some()
@@ -201,12 +209,19 @@ impl SunApp {
         let Some(menu) = &mut self.menu else { return };
         // 上一帧没有绘制目标窗格时丢弃请求，不能把粘贴延迟到重连或下一次切换。
         menu.paste_to = None;
+        menu.settings_edit = None;
         for (command, focus) in menu.take() {
             self.run_command(command, focus);
         }
     }
 
     fn edit_focused(&mut self, focus: Focus, edit: Edit) {
+        if let Focus::Settings(Some(id)) = focus {
+            if let Some(menu) = &mut self.menu {
+                menu.settings_edit = Some((id, edit));
+            }
+            return;
+        }
         if let Focus::Text(_) = focus {
             if let Some(event) = edit.text_event() {
                 self.ctx.input_mut(|i| i.events.push(event));
@@ -231,6 +246,21 @@ impl SunApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    // 设置窗口有独立的输入队列。在该窗口绘制时再次检查目标，避免密码进入主窗口。
+    pub(super) fn edit_settings(&mut self, ctx: &egui::Context) {
+        let Some((id, edit)) = self.menu.as_mut().and_then(|m| m.settings_edit.take()) else {
+            return;
+        };
+        if self.settings == Some(settings::Page::Lock)
+            && ctx.input(|i| i.focused)
+            && ctx.memory(|m| m.has_focus(id))
+        {
+            if let Some(event) = edit.text_event() {
+                ctx.input_mut(|i| i.events.push(event));
+            }
         }
     }
 
@@ -281,7 +311,7 @@ impl SunApp {
             }
             Preferences => self.open_settings(None),
             Shortcuts => self.open_settings(Some(settings::Page::Shortcuts)),
-            Privacy => self.toggle_privacy(),
+            Lock => self.lock_app(),
             Pause => self.pause_all(),
             Url(url) => {
                 if !native::open_url(url) {
@@ -291,7 +321,10 @@ impl SunApp {
             // 原生菜单跟踪期间会话可能已经被关闭。绝不按旧下标操作新标签。
             _ if state.focus != focus => {}
             Editing(edit) => self.edit_focused(focus, edit),
-            Close if focus == Focus::Settings => self.settings = None,
+            Close if matches!(focus, Focus::Settings(_)) => {
+                self.settings = None;
+                self.screen_lock.clear_form();
+            }
             Appearance => self.toggle_appearance(),
             Previous | Next => {
                 let Some(index) = self.active else { return };
@@ -354,14 +387,14 @@ mod tests {
     }
 
     #[test]
-    fn modal_and_privacy_protect_sessions_but_keep_emergency_actions() {
+    fn modal_and_locked_protect_sessions_but_keep_emergency_actions() {
         for state in [
             State {
                 modal: true,
                 ..Default::default()
             },
             State {
-                privacy: true,
+                locked: true,
                 ..Default::default()
             },
         ] {
@@ -379,7 +412,35 @@ mod tests {
             ] {
                 assert!(!state.enabled(command));
             }
-            assert!(state.enabled(Pause) && state.enabled(Privacy));
+            assert!(!state.enabled(Screenshot));
+            assert!(state.enabled(Pause) && state.enabled(Lock));
+        }
+    }
+
+    #[test]
+    fn password_edit_commands_only_allow_paste_and_select_all_in_the_focused_field() {
+        let id = Id::unique("password");
+        for (focus, locked, editable) in [
+            (Focus::Text(id), true, true),
+            (Focus::Settings(Some(id)), false, true),
+            (Focus::Settings(None), false, false),
+            (Focus::Settings(Some(id)), true, false),
+            (Focus::Main(Some(Uuid::new_v4())), true, false),
+            (Focus::Detached(Uuid::new_v4()), true, false),
+        ] {
+            let state = State {
+                focus,
+                locked,
+                selected: true,
+                terminal_input: true,
+                ..Default::default()
+            };
+            for edit in [Edit::Paste, Edit::SelectAll] {
+                assert_eq!(state.enabled(Editing(edit)), editable);
+            }
+            for edit in [Edit::Undo, Edit::Redo, Edit::Cut, Edit::Copy, Edit::Delete] {
+                assert!(!state.enabled(Editing(edit)));
+            }
         }
     }
 
@@ -483,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn main_terminal_recovers_focus_after_detach_and_privacy() {
+    fn main_terminal_recovers_focus_after_detach_and_cancelling_lock_setup() {
         use super::super::tests::render;
         let mut app = test_app();
         for name in ["one", "two"] {
@@ -500,11 +561,21 @@ mod tests {
         app.close_tab(1);
         render(&mut app, vec![]);
         assert!(app.tabs[0].view.focused);
-        for _ in 0..2 {
-            app.run_command(Privacy, app.menu_state().focus);
-            render(&mut app, vec![]);
-        }
-        assert!(!app.privacy.enabled && app.tabs[0].view.focused);
+        app.run_command(Lock, app.menu_state().focus);
+        render(&mut app, vec![]);
+        assert!(app.screen_lock.visible());
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        render(&mut app, vec![]);
+        assert!(!app.screen_lock.visible() && app.tabs[0].view.focused);
     }
 
     #[test]

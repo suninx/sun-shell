@@ -45,6 +45,7 @@ mod file_actions;
 mod jobs;
 mod keys;
 mod local_files;
+mod lock_screen;
 mod logs;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -490,7 +491,8 @@ pub struct SunApp {
     pairs: pairing::Pairings,
     launch: Option<timeline::Launch>,
     diagnostics: diagnostics::Diagnostics,
-    privacy: privacy::Privacy,
+    screenshots: privacy::Screenshots,
+    screen_lock: lock_screen::LockScreen,
     workspace: workspace::Workspace,
     templates: templates::Templates,
     snippets: snippets::Snippets,
@@ -854,6 +856,10 @@ impl SunApp {
             }
         }
 
+        if app.screen_lock.visible() {
+            return app;
+        }
+
         // 测试钩子：启动时自动连接指定主机（按 id / 名称 / 主机地址匹配）。
         if let Ok(target) = std::env::var("SUN_SHELL_AUTOCONNECT") {
             let target = target.trim().to_string();
@@ -890,6 +896,7 @@ impl SunApp {
             #[cfg(target_os = "macos")]
             menu: None,
             rt,
+            screen_lock: lock_screen::LockScreen::new(&store),
             store,
             tabs: Vec::new(),
             active: None,
@@ -903,7 +910,7 @@ impl SunApp {
             pairs: Default::default(),
             launch: None,
             diagnostics: Default::default(),
-            privacy: Default::default(),
+            screenshots: Default::default(),
             workspace: Default::default(),
             templates: Default::default(),
             snippets: Default::default(),
@@ -1466,7 +1473,7 @@ impl SunApp {
         let mut top_action = TabAction::None;
         let mut disconnect = false;
         let mut toggle_dock = false;
-        let mut privacy = false;
+        let mut lock = false;
         let mut screenshot = false;
 
         // 空白区域可拖动窗口、双击切换最大化（macOS 全尺寸内容视图下的自绘顶栏）。
@@ -1511,8 +1518,13 @@ impl SunApp {
                 goto_view = Some(View::Workspace);
             }
 
-            privacy = top_icon_button(ui, icons::shield, "隐私模式 · Ctrl/⌘ + Shift + P", false)
-                .clicked();
+            lock = top_icon_button(
+                ui,
+                icons::lock,
+                "锁定 Sun Shell · Ctrl/⌘ + Shift + P",
+                false,
+            )
+            .clicked();
             screenshot =
                 top_icon_button(ui, icons::grid, "截图预览 · Ctrl/⌘ + Shift + S", false).clicked();
             // 分隔线
@@ -1647,8 +1659,10 @@ impl SunApp {
             });
         });
 
-        if privacy {
-            self.toggle_privacy();
+        if lock {
+            self.lock_app();
+            ui.ctx().request_discard("切换到锁屏");
+            return;
         }
         if screenshot {
             self.request_shot(None);
@@ -5876,8 +5890,8 @@ impl SunApp {
     }
 
     fn check_access(&self, cmd: &str, args: &Value) -> Result<(), String> {
-        if self.privacy.enabled {
-            return Err("隐私模式已暂停 MCP 请求".into());
+        if self.screen_lock.visible() {
+            return Err("Sun Shell 已锁定，MCP 请求已暂停".into());
         }
         if self.mcp_paused {
             return Err("MCP 已全局暂停".into());
@@ -5958,7 +5972,7 @@ impl SunApp {
         self.ctx.request_repaint();
     }
 
-    /// 普通和隐私视图都先布局标题栏，避免占用 macOS 原生窗口按钮的位置。
+    /// 主窗口先布局标题栏，避免横幅占用 macOS 原生窗口按钮的位置。
     fn mcp_pause_banner(&mut self, ui: &mut Ui) {
         if !self.mcp_paused {
             return;
@@ -6322,20 +6336,19 @@ impl eframe::App for SunApp {
 
         let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
         if ctx.input_mut(|i| i.consume_key(mods, egui::Key::P)) {
-            self.toggle_privacy();
+            self.lock_app();
         }
-        if ctx.input_mut(|i| i.consume_key(mods, egui::Key::S)) {
-            self.request_shot(None);
-        }
-        if self.privacy.enabled {
+        if self.screen_lock.visible() {
             self.desktop_windows(&ctx);
-            self.private_page(ui);
             self.pump_control(&ctx);
             self.pump_waits();
-            self.screenshot_ui(&ctx);
+            self.lock_page(ui);
             #[cfg(target_os = "macos")]
             self.update_menu();
             return;
+        }
+        if ctx.input_mut(|i| i.consume_key(mods, egui::Key::S)) {
+            self.request_shot(None);
         }
         // 深色终端与顶栏同色，浅色终端沿用状态栏底色，保证按钮对比度。
         let top_fill = if self.view == View::Terminal {
@@ -6358,6 +6371,9 @@ impl eframe::App for SunApp {
                     .inner_margin(Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| self.top_bar(ui));
+        if self.screen_lock.visible() {
+            return;
+        }
         // 非终端视图：顶栏底部 1px 分隔线（终端视图下顶栏与终端融为一体）
         if self.view != View::Terminal {
             let r = top_resp.response.rect;
@@ -6435,6 +6451,10 @@ impl eframe::App for SunApp {
 
         self.desktop_windows(&ctx);
         self.settings_window(&ctx);
+        if self.screen_lock.visible() {
+            ctx.request_discard("子窗口发起锁屏");
+            return;
+        }
         self.pump_control(&ctx);
         self.pump_waits();
         self.modals(&ctx);
@@ -8826,10 +8846,10 @@ mod tests {
     fn global_pause_keeps_titlebar_clear_and_resume_clickable() {
         let render =
             |app: &mut SunApp, width, events| render_at(app, Vec2::new(width, 640.), events);
-        for (view, private, width) in [
-            (View::Mcp, false, 1280.),
-            (View::Terminal, false, 980.),
-            (View::Hosts, true, 980.),
+        for (view, width) in [
+            (View::Mcp, 1280.),
+            (View::Terminal, 980.),
+            (View::Hosts, 980.),
         ] {
             let mut app = test_app();
             app.mcp_client_statuses = Some(Vec::new());
@@ -8841,8 +8861,7 @@ mod tests {
                 );
             }
             app.view = view;
-            app.privacy.enabled = private;
-            let title = if private { "Sun Shell" } else { "工作区" };
+            let title = "工作区";
             let before = text_rect(&render(&mut app, width, vec![]), title).unwrap();
             app.pause_all();
             let shapes = render(&mut app, width, vec![]);
@@ -8869,7 +8888,7 @@ mod tests {
             let restored = render(&mut app, width, vec![]);
             assert!(text_rect(&restored, "恢复全局 MCP").is_none());
             assert_eq!(text_rect(&restored, title), Some(before));
-            assert_eq!(app.privacy.enabled, private);
+            assert!(!app.screen_lock.visible());
         }
     }
 

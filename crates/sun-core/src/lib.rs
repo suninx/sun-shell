@@ -3,6 +3,7 @@ pub mod control;
 pub mod local;
 pub mod mcp;
 pub mod mcp_rpc;
+pub mod screen_lock;
 pub mod secret;
 pub mod sftp;
 pub mod snippets;

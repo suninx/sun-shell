@@ -1,20 +1,12 @@
-//! 演示视图只绘制允许显示的字段，不把原始界面盖在半透明遮罩下。
+//! 本地和远程截图都需要用户预览和确认。
 use super::*;
 use std::sync::mpsc::{Receiver, Sender};
 
 #[derive(Default)]
-pub(super) struct Privacy {
-    pub enabled: bool,
-    aliases: std::collections::BTreeMap<String, usize>,
+pub(super) struct Screenshots {
     shot: Option<Shot>,
-    notice: Option<&'static str>,
 }
-impl Privacy {
-    fn alias(&mut self, id: &str) -> String {
-        let index = self.aliases.len() + 1;
-        let n = self.aliases.entry(id.to_owned()).or_insert(index);
-        format!("主机 {n:02}")
-    }
+impl Screenshots {
     pub fn cancel(&mut self) {
         if let Some(Shot {
             remote: Some(req), ..
@@ -58,88 +50,14 @@ fn masked(source: &egui::ColorImage, masks: &[Rect]) -> egui::ColorImage {
     image
 }
 impl SunApp {
-    pub(super) fn toggle_privacy(&mut self) {
-        self.privacy.cancel();
-        self.privacy.enabled = !self.privacy.enabled;
-        self.privacy.notice = None;
-        self.toast = None;
-        if self.privacy.enabled {
-            self.settings = None;
-            self.grants.clear();
-            self.deny_pending(|_| true);
-            self.pairs.clear_pending();
-            self.launch = None;
-        } else {
-            // 隐私页替换了原有的终端控件。仅在回到对应窗口时恢复活动窗格的焦点。
-            for (i, tab) in self.tabs.iter_mut().enumerate() {
-                if tab.detached || (self.view == View::Terminal && self.active == Some(i)) {
-                    tab.view.focus_next = true;
-                }
-            }
-        }
-        self.ctx.request_repaint();
-    }
-    pub(super) fn private_page(&mut self, ui: &mut Ui) {
-        let mut exit = false;
-        egui::Panel::top("private_bar")
-            .exact_size(TOP_BAR_H)
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    #[cfg(target_os = "macos")]
-                    ui.add_space(MAC_TRAFFIC_LIGHTS_W);
-                    ui.colored_label(Palette::CYAN, "Sun Shell   /   隐私模式");
-                    if ui.button("截图预览").clicked() {
-                        self.request_shot(None);
-                    }
-                    exit = ui.button("退出隐私模式").clicked();
-                    if let Some(msg) = self.privacy.notice {
-                        ui.label(msg);
-                    }
-                });
-            });
-        self.mcp_pause_banner(ui);
-        egui::CentralPanel::no_frame().frame(Frame::new().fill(Palette::BG_WINDOW).inner_margin(24.)).show(ui,|ui|{
-            ui.heading("会话概览");
-            ui.label("已隐藏账号、路径、指纹、终端内容和审计详情。已暂停新的 MCP 请求，正在运行的任务仍可继续。");
-            let active=self.telemetry.active_conn_ids().len();
-            let running=self.jobs.iter().filter(|j|j.job.running()).count();
-            ui.add_space(16.);
-            ui.strong(format!("{} 个窗口    /    {active} 个客户端    /    {running} 项运行中",self.tabs.len()));
-            egui::ScrollArea::vertical().show(ui,|ui|{
-                for (i,t) in self.tabs.iter().enumerate(){
-                    let alias=self.privacy.alias(&t.profile.id);
-                    let state=match t.status{TabStatus::Connected=>"已连接",TabStatus::Connecting=>"连接中",TabStatus::Closed(_)=>"已结束",TabStatus::Failed(_)=>"连接失败"};
-                    let control=match t.access{Access::Open if t.is_mcp_controlled()=>"AI 操作过",Access::Open=>"空闲",Access::Paused=>"AI 暂停",Access::Revoked=>"已收回"};
-                    ui.add_space(8.);
-                    Frame::new().fill(Palette::BG_CARD).inner_margin(14.).corner_radius(8.).show(ui,|ui|{
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui|{
-                            ui.label(format!("窗口 {:02}",i+1));ui.strong(alias);
-                            ui.colored_label(Palette::CYAN,state);ui.weak(control);
-                        });
-                    });
-                }
-                if let Some(sess)=&self.sftp_session{ui.label(format!("SFTP · {} · 路径已隐藏",self.privacy.alias(&sess.profile.id)));}
-                ui.separator();
-                ui.label("已保存主机");
-                ui.horizontal_wrapped(|ui|{
-                    for p in self.store.profiles(){ui.label(self.privacy.alias(&p.id));}
-                });
-            });
-        });
-        if exit {
-            self.toggle_privacy();
-        }
-    }
-
     pub(super) fn request_shot(&mut self, remote: Option<Remote>) {
-        if self.privacy.shot.is_some() {
+        if self.screen_lock.visible() || self.screenshots.shot.is_some() {
             if let Some(r) = remote {
-                let _ = r.reply.send(Err("已有截图等待预览".into()));
+                let _ = r.reply.send(Err("当前无法截图".into()));
             }
             return;
         }
-        self.privacy.shot = Some(Shot {
+        self.screenshots.shot = Some(Shot {
             remote,
             started: Instant::now(),
             width: 1.,
@@ -152,7 +70,7 @@ impl SunApp {
     }
 
     pub(super) fn screenshot_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut shot) = self.privacy.shot.take() else {
+        let Some(mut shot) = self.screenshots.shot.take() else {
             return;
         };
         if shot.started.elapsed().as_secs() >= 55 {
@@ -194,7 +112,7 @@ impl SunApp {
             }
         }
         let Some((source, tex)) = &shot.preview else {
-            self.privacy.shot = Some(shot);
+            self.screenshots.shot = Some(shot);
             return;
         };
         let mut cancel = false;
@@ -262,7 +180,7 @@ impl SunApp {
                     .set_file_name("sun-shell.png")
                     .save_file()
                 else {
-                    self.privacy.shot = Some(shot);
+                    self.screenshots.shot = Some(shot);
                     return;
                 };
                 path.to_string_lossy().to_string()
@@ -273,16 +191,12 @@ impl SunApp {
             } else {
                 "截图保存失败"
             };
-            if self.privacy.enabled {
-                self.privacy.notice = Some(msg);
-            } else {
-                self.toast(msg, result.is_err());
-            }
+            self.toast(msg, result.is_err());
             if let Some(req) = shot.remote {
                 let _ = req.reply.send(result);
             }
         } else {
-            self.privacy.shot = Some(shot);
+            self.screenshots.shot = Some(shot);
         }
     }
 }
@@ -316,7 +230,7 @@ mod tests {
             reply: tx,
             path: path.to_string_lossy().to_string(),
         }));
-        app.toggle_privacy();
+        app.lock_app();
         assert!(rx.try_recv().unwrap().is_err());
         assert!(!path.exists());
     }
@@ -331,7 +245,7 @@ mod tests {
             mpsc::unbounded_channel().1,
         );
         app.tabs[0].term.process(b"sensitive-output");
-        app.toggle_privacy();
+        app.lock_app();
         app.toast("sensitive-path", false);
         let mut output = app.ctx.clone().run_ui(
             egui::RawInput {
@@ -343,9 +257,7 @@ mod tests {
         output.textures_delta.clear();
         let debug = format!("{:?}", output.shapes);
         assert!(!debug.contains("sensitive-"));
-        assert!(debug.contains("主机 01"));
-        let id = &app.tabs[0].profile.id;
-        assert_eq!(app.privacy.alias(id), "主机 01");
-        assert_ne!(app.privacy.alias("different"), app.privacy.alias(id));
+        assert!(debug.contains("设置锁屏密码"));
+        assert!(!debug.contains("主机 01"));
     }
 }

@@ -5,6 +5,7 @@ use egui::{ViewportCommand, ViewportId};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Page {
     Terminal,
+    Lock,
     Shortcuts,
     About,
 }
@@ -13,6 +14,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::Terminal => "终端",
+            Self::Lock => "锁屏密码",
             Self::Shortcuts => "键盘快捷键",
             Self::About => "关于 Sun Shell",
         }
@@ -25,6 +27,12 @@ pub(super) fn viewport() -> ViewportId {
 
 impl SunApp {
     pub(super) fn open_settings(&mut self, page: Option<Page>) {
+        if self.screen_lock.visible() {
+            return;
+        }
+        if page.is_some_and(|page| page != Page::Lock) {
+            self.screen_lock.clear_form();
+        }
         if self.settings.is_some() {
             self.ctx
                 .send_viewport_cmd_to(viewport(), ViewportCommand::Minimized(false));
@@ -43,16 +51,31 @@ impl SunApp {
             .with_title("设置 · Sun Shell")
             .with_inner_size([864., 600.])
             .with_min_inner_size([680., 440.]);
+        let mut lock = false;
         let close = ctx.show_viewport_immediate(viewport(), builder, |ui, class| {
             if class != egui::ViewportClass::EmbeddedWindow
                 && ui.input(|i| i.viewport().close_requested())
             {
                 return true;
             }
+            let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+            if ui.input_mut(|i| i.consume_key(mods, egui::Key::P)) {
+                lock = true;
+                return true;
+            }
             let popup = egui::Popup::is_any_open(ui.ctx());
+            #[cfg(target_os = "macos")]
+            self.edit_settings(ui.ctx());
             self.settings_ui(ui, &mut page);
             !popup && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         });
+        if lock {
+            self.lock_app();
+            return;
+        }
+        if close || (self.settings == Some(Page::Lock) && page != Page::Lock) {
+            self.screen_lock.clear_form();
+        }
         self.settings = (!close).then_some(page);
         if close {
             ctx.request_repaint();
@@ -80,6 +103,7 @@ impl SunApp {
                         Page::Terminal,
                         icons::monitor as fn(&Painter, Rect, Color32),
                     ),
+                    (Page::Lock, icons::lock),
                     (Page::Shortcuts, icons::grid),
                     (Page::About, icons::sun_icon),
                 ] {
@@ -105,6 +129,7 @@ impl SunApp {
                                 ui.add_space(6.);
                                 match page {
                                     Page::Terminal => self.terminal_preferences(ui),
+                                    Page::Lock => self.screen_lock.preferences(ui),
                                     Page::Shortcuts => shortcuts_ui(ui),
                                     Page::About => about_ui(ui),
                                 }
@@ -232,7 +257,7 @@ fn shortcuts_ui(ui: &mut Ui) {
     let groups: Vec<ShortcutGroup> = vec![(
         "应用",
         vec![
-            ("隐私模式", "Ctrl+Shift+P".into()),
+            ("锁定 Sun Shell", "Ctrl+Shift+P".into()),
             ("截图预览", "Ctrl+Shift+S".into()),
             ("全局暂停 MCP", "Ctrl+Shift+Esc".into()),
         ],
@@ -321,12 +346,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opening_again_preserves_the_page_and_privacy_closes_it() {
+    fn opening_again_preserves_the_page_and_lock_closes_it() {
         let mut app = test_app();
         app.open_settings(Some(Page::Shortcuts));
         app.open_settings(None);
         assert_eq!(app.settings, Some(Page::Shortcuts));
-        app.toggle_privacy();
+        app.lock_app();
         assert_eq!(app.settings, None);
     }
 
