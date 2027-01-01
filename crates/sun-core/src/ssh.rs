@@ -71,7 +71,10 @@ pub enum SessionEvent {
     /// 用户信任了主机密钥，但写入 known_hosts 失败（连接继续但指纹未持久化）。
     HostKeyPersistError { message: String },
     /// 认证通过，PTY 与 shell 已就绪。
-    Connected { handle: Arc<Handle<ClientHandler>> },
+    Connected {
+        handle: Arc<Handle<ClientHandler>>,
+        routes: forward::Routes,
+    },
     /// 终端输出（stdout + stderr 合并）。
     Data(Vec<u8>),
     /// 会话结束。
@@ -100,6 +103,7 @@ pub fn persist_known_host_key(
 pub type ClientHandle = Handle<ClientHandler>;
 
 mod agent;
+pub mod forward;
 pub mod hosts;
 #[cfg(test)]
 mod jump_tests;
@@ -114,10 +118,25 @@ pub struct ClientHandler {
     notify: Arc<dyn Fn() + Send + Sync>,
     confirmation_pending: Arc<AtomicBool>,
     _jump: Option<Arc<ClientHandle>>,
+    routes: forward::Routes,
 }
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        address: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.routes.incoming(channel, address, port, reply);
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -203,11 +222,14 @@ pub async fn run_sftp_session(
     notify: Arc<dyn Fn() + Send + Sync>,
 ) {
     let result: Result<String, String> = async {
-        let Some(handle) = establish_handle(&params, &mut commands, &events, &notify).await? else {
+        let Some((handle, routes)) =
+            establish_handle(&params, &mut commands, &events, &notify).await?
+        else {
             return Ok("连接已取消".to_string());
         };
         let _ = events.send(SessionEvent::Connected {
             handle: handle.clone(),
+            routes,
         });
         notify();
 
@@ -241,14 +263,14 @@ async fn establish_handle(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
     events: &mpsc::UnboundedSender<SessionEvent>,
     notify: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<Option<Arc<Handle<ClientHandler>>>, String> {
+) -> Result<Option<(Arc<ClientHandle>, forward::Routes)>, String> {
     let Some(jump) = params.jump.as_deref() else {
         return connect_one(params, None, commands, events, notify).await;
     };
     if jump.jump.is_some() {
         return Err("不支持多级跳板机".into());
     }
-    let Some(handle) = connect_one(jump, None, commands, events, notify)
+    let Some((handle, _)) = connect_one(jump, None, commands, events, notify)
         .await
         .map_err(|e| format!("跳板机 {} · {e}", jump.host))?
     else {
@@ -268,7 +290,7 @@ async fn connect_one(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
     events: &mpsc::UnboundedSender<SessionEvent>,
     notify: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<Option<Arc<ClientHandle>>, String> {
+) -> Result<Option<(Arc<ClientHandle>, forward::Routes)>, String> {
     let mut cfg = client::Config::default();
     cfg.keepalive_interval = Some(Duration::from_secs(30));
     cfg.keepalive_max = 3;
@@ -278,7 +300,9 @@ async fn connect_one(
     let config = Arc::new(cfg);
 
     let confirmation_pending = Arc::new(AtomicBool::new(false));
+    let routes = forward::Routes::default();
     let handler = ClientHandler {
+        routes: routes.clone(),
         host: params.host.clone(),
         port: params.port,
         known_hosts: params.known_hosts.clone(),
@@ -347,7 +371,7 @@ async fn connect_one(
     })?;
 
     authenticate(&mut handle, params).await?;
-    Ok(Some(Arc::new(handle)))
+    Ok(Some((Arc::new(handle), routes)))
 }
 
 async fn session_inner(
@@ -356,7 +380,8 @@ async fn session_inner(
     events: &mpsc::UnboundedSender<SessionEvent>,
     notify: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<String, String> {
-    let Some(handle) = establish_handle(&params, &mut commands, events, notify).await? else {
+    let Some((handle, routes)) = establish_handle(&params, &mut commands, events, notify).await?
+    else {
         return Ok("连接已取消".to_string());
     };
 
@@ -384,6 +409,7 @@ async fn session_inner(
 
     let _ = events.send(SessionEvent::Connected {
         handle: handle.clone(),
+        routes,
     });
     notify();
 

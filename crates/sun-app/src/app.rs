@@ -51,6 +51,7 @@ mod snippets;
 mod templates;
 mod timeline;
 mod transfers;
+mod tunnels;
 mod workspace;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -96,6 +97,7 @@ struct Tab {
     status: TabStatus,
     host_key_warning: Option<String>,
     handle: Option<Arc<ClientHandle>>,
+    forwards: tunnels::Forwards,
     view: TerminalView,
     mcp_controlled_by: BTreeSet<u64>,
     mcp_last_client: Option<String>,
@@ -1031,6 +1033,7 @@ impl SunApp {
             status: TabStatus::Connecting,
             host_key_warning: None,
             handle: None,
+            forwards: Default::default(),
             view: TerminalView::default(),
             mcp_controlled_by: BTreeSet::new(),
             mcp_last_client: None,
@@ -1229,7 +1232,8 @@ impl SunApp {
                         tab.host_key_warning = Some(message.clone());
                         warnings.push(message);
                     }
-                    SessionEvent::Connected { handle } => {
+                    SessionEvent::Connected { handle, routes } => {
+                        tab.forwards.routes = routes;
                         tab.status = TabStatus::Connected;
                         tab.handle = Some(handle);
                     }
@@ -1240,10 +1244,12 @@ impl SunApp {
                     SessionEvent::Closed { reason } => {
                         tab.status = TabStatus::Closed(reason);
                         tab.handle = None;
+                        tab.forwards.stop_all();
                     }
                     SessionEvent::Error(msg) => {
                         tab.status = TabStatus::Failed(msg);
                         tab.handle = None;
+                        tab.forwards.stop_all();
                     }
                 }
             }
@@ -1293,7 +1299,7 @@ impl SunApp {
                         sess.host_key_warning = Some(message.clone());
                         warnings.push(message);
                     }
-                    SessionEvent::Connected { handle } => {
+                    SessionEvent::Connected { handle, .. } => {
                         // SSH 认证成功后仍需等待 SFTP 初始化及首次目录读取。
                         if let (Some(cmd_rx), Some(ev_tx)) = (sess.cmd_rx.take(), sess.ev_tx.take())
                         {
@@ -1640,12 +1646,7 @@ impl SunApp {
             View::Keychain => self.keychain_page(ui),
             View::KnownHosts => self.known_hosts_page(ui),
             View::Mcp => self.mcp_page(ui),
-            View::PortForwarding => placeholder_page(
-                ui,
-                "端口转发",
-                "本地 / 远程 / 动态端口转发与隧道管理",
-                icons::port_forward,
-            ),
+            View::PortForwarding => self.tunnels_page(ui),
             View::Snippets => self.snippets_page(ui),
             View::Logs => self.logs.ui(ui),
             View::Workspace if self.templates.open => self.templates_ui(ui),
@@ -7045,37 +7046,6 @@ fn host_grid_card(ui: &mut Ui, profile: &Profile, size: Vec2) -> CardAction {
     } else {
         CardAction::None
     }
-}
-
-/// 尚未实现的模块页面。
-fn placeholder_page(ui: &mut Ui, title: &str, desc: &str, icon: fn(&Painter, Rect, Color32)) {
-    Frame::new()
-        .inner_margin(Margin::symmetric(24, 18))
-        .show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.26).max(40.0));
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-                ui.painter().rect_filled(rect, 14.0, Palette::BG_CARD);
-                icon(ui.painter(), rect.shrink(16.0), Palette::TEXT_SUB);
-                ui.add_space(14.0);
-                ui.label(theme::semibold(title, 16.0, Palette::TEXT));
-                ui.add_space(4.0);
-                ui.label(RichText::new(desc).size(12.5).color(Palette::TEXT_SUB));
-                ui.add_space(12.0);
-                let label = "即将推出";
-                let w = text_width_est(label, 11.0) + 24.0;
-                let (r, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(r, 12.0, Color32::from_white_alpha(14));
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    theme::font_medium(11.0),
-                    Palette::TEXT_SUB,
-                );
-            });
-        });
 }
 
 /// 解析 known_hosts 路径（支持环境变量覆盖）。
