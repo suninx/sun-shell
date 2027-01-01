@@ -1,5 +1,5 @@
 //! AppKit 在主线程上持有菜单，NSMenuItem 的 target 是弱引用。
-use super::{Command, Edit, Focus, State, View};
+use super::{AppTheme, Command, Edit, Focus, State, View};
 use eframe::egui;
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
@@ -30,6 +30,7 @@ enum Item {
     Run(&'static str, &'static str, Command),
     System(&'static str, &'static str, Sel),
     Services,
+    Themes,
     Line,
 }
 
@@ -121,6 +122,7 @@ fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Run("日志", "", Visit(View::Logs)),
                 Run("MCP", "", Visit(View::Mcp)),
                 Line,
+                Themes,
                 Run("终端外观面板", ".", Appearance),
                 Run("锁定 Sun Shell", "Shift+p", Lock),
                 Run("截图预览…", "Shift+s", Screenshot),
@@ -279,6 +281,27 @@ impl Menu {
                 let (title, key, action) = match entry {
                     Item::Line => {
                         menu.addItem(&NSMenuItem::separatorItem(mtm));
+                        continue;
+                    }
+                    Item::Themes => {
+                        let themes = NSMenu::new(mtm);
+                        let item = NSMenuItem::new(mtm);
+                        item.setTitle(&NSString::from_str("软件主题"));
+                        item.setSubmenu(Some(&themes));
+                        menu.addItem(&item);
+                        for theme in AppTheme::ALL {
+                            // SAFETY: 与其他 Run 项共用同一个单参数 action 和菜单目标。
+                            let choice = unsafe {
+                                themes.addItemWithTitle_action_keyEquivalent(
+                                    &NSString::from_str(theme.name()),
+                                    Some(sel!(sunShellAction:)),
+                                    &NSString::from_str(""),
+                                )
+                            };
+                            choice.setTag(commands.len() as isize);
+                            commands.push(Command::SetTheme(theme));
+                            items.push(choice);
+                        }
                         continue;
                     }
                     Item::Services => {

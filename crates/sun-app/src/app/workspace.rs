@@ -29,6 +29,7 @@ impl SunApp {
     }
 
     pub(super) fn workspace_ui(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let (clients, _, _) = self.telemetry.snapshot();
         let running = self.jobs.iter().filter(|j| j.job.running()).count();
         let mut action = None;
@@ -104,7 +105,7 @@ impl SunApp {
                             Frame::new()
                                 .inner_margin(12.)
                                 .corner_radius(8.)
-                                .fill(Palette::BG_CARD)
+                                .fill(colors.bg_card)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal_wrapped(|ui| {
@@ -117,15 +118,15 @@ impl SunApp {
                                         };
                                         ui.weak(state);
                                         let (label, color) = match tab.access {
-                                            Access::Revoked => ("人工接管", Palette::AMBER),
-                                            Access::Paused => ("窗口暂停", Palette::AMBER),
+                                            Access::Revoked => ("人工接管", colors.amber),
+                                            Access::Paused => ("窗口暂停", colors.amber),
                                             Access::Open if self.mcp_paused => {
-                                                ("全局暂停", Palette::AMBER)
+                                                ("全局暂停", colors.amber)
                                             }
                                             Access::Open if tab.is_mcp_controlled() => {
-                                                ("AI 控制中", Palette::CYAN)
+                                                ("AI 控制中", colors.cyan)
                                             }
-                                            Access::Open => ("待命", Palette::TEXT_SUB),
+                                            Access::Open => ("待命", colors.text_sub),
                                         };
                                         ui.colored_label(color, label);
                                         if count > 0 {

@@ -17,11 +17,12 @@ pub(super) enum PaneAction {
 }
 
 pub(super) fn separator(ui: &mut Ui) {
+    let colors = theme::palette(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(13., 15.), Sense::hover());
     ui.painter().vline(
         rect.center().x,
         rect.y_range(),
-        Stroke::new(1., Palette::BORDER_STRONG),
+        Stroke::new(1., colors.border_strong),
     );
 }
 
@@ -32,6 +33,7 @@ pub(super) fn tab_menu<'a>(
     tabs: impl Iterator<Item = (usize, &'a Tab)>,
     selected: Option<usize>,
 ) -> Option<usize> {
+    let colors = theme::palette(&response.ctx);
     let mut chosen = None;
     egui::Popup::menu(response)
         .id(response.id.with(title))
@@ -39,13 +41,13 @@ pub(super) fn tab_menu<'a>(
         .gap(8.)
         .show(|ui| {
             ui.set_width(222.);
-            ui.label(theme::semibold(title, 12., Palette::TEXT_DIM));
+            ui.label(theme::semibold(title, 12., colors.text_dim));
             let mut tabs = tabs.peekable();
             if tabs.peek().is_none() {
                 ui.label(theme::medium(
                     "请先打开第二个终端标签",
                     12.,
-                    Palette::TEXT_SUB,
+                    colors.text_sub,
                 ));
                 return;
             }
@@ -58,7 +60,7 @@ pub(super) fn tab_menu<'a>(
                         let label = format!("{}  ·  {}", i + 1, tab_title(tab));
                         let target = tab.profile.display_target();
                         let item = egui::Button::selectable(selected == Some(i), label)
-                            .right_text(theme::medium(elide(&target, 18), 11., Palette::TEXT_SUB))
+                            .right_text(theme::medium(elide(&target, 18), 11., colors.text_sub))
                             .truncate();
                         if ui
                             .add(item)
@@ -82,6 +84,7 @@ pub(super) fn tool(
     tip: &str,
     accent: Option<Color32>,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let w = if label.is_empty() {
         26.
     } else {
@@ -89,7 +92,7 @@ pub(super) fn tool(
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.), Sense::click());
     let t = theme::anim(ui, ("terminal_tool", tip), resp.hovered());
-    let color = accent.unwrap_or(Palette::TEXT_DIM);
+    let color = accent.unwrap_or(colors.text_dim);
     let painter = ui.painter_at(rect);
     if accent.is_some() || t > 0. {
         painter.rect_filled(
@@ -102,7 +105,7 @@ pub(super) fn tool(
             }),
         );
     }
-    let fg = theme::lerp_color(color, Palette::TEXT, t);
+    let fg = theme::lerp_color(color, colors.text, t);
     let center = rect.left_center() + Vec2::new(if label.is_empty() { 13. } else { 14. }, 0.);
     icon(
         &painter,
@@ -123,15 +126,16 @@ pub(super) fn tool(
 
 impl SunApp {
     pub(super) fn terminal_bar(&mut self, ui: &mut Ui, idx: usize, focused: bool) -> PaneAction {
+        let colors = theme::palette(ui.ctx());
         let tab = &self.tabs[idx];
         let split = self.split.is_some_and(|s| s.contains(tab.id));
         let mut action = PaneAction::None;
         let mut focus = false;
         let width = ui.available_width();
         let bg = if split && focused {
-            theme::lerp_color(Palette::BG_PANEL, Palette::ACCENT, 0.10)
+            theme::lerp_color(colors.bg_panel, colors.accent, 0.10)
         } else {
-            Palette::BG_PANEL
+            colors.bg_panel
         };
         egui::Panel::bottom(("terminal_status", tab.id))
             .exact_size(BAR_HEIGHT)
@@ -147,7 +151,7 @@ impl SunApp {
                 ui.painter().hline(
                     ui.clip_rect().x_range(),
                     r.top(),
-                    Stroke::new(1., Palette::BORDER),
+                    Stroke::new(1., colors.border),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
@@ -161,14 +165,14 @@ impl SunApp {
                             icons::stop,
                             if width >= 360. { "取消重连" } else { "" },
                             "取消自动重连",
-                            Some(Palette::AMBER),
+                            Some(colors.amber),
                         )
                         .clicked()
                         {
                             action = PaneAction::CancelReconnect;
                         }
                         ui.add_space(5.);
-                        ui.label(theme::medium(label, 12., Palette::AMBER));
+                        ui.label(theme::medium(label, 12., colors.amber));
                         ui.add_space(6.);
                     } else if !tab.local {
                         action = self.ai_controls(ui, tab);
@@ -237,6 +241,7 @@ impl SunApp {
     }
 
     fn ai_controls(&self, ui: &mut Ui, tab: &Tab) -> PaneAction {
+        let colors = theme::palette(ui.ctx());
         let mut action = PaneAction::None;
         let width = ui.available_width();
         let live = self.control.is_some()
@@ -279,23 +284,23 @@ impl SunApp {
         }
         let brave = tab.mcp_brave || self.mcp_settings.brave_mode;
         let (label, color) = if self.mcp_paused {
-            ("AI 全局已暂停", Palette::AMBER)
+            ("AI 全局已暂停", colors.amber)
         } else if tab.access == Access::Revoked {
-            ("AI 权限已收回", Palette::TEXT_SUB)
+            ("AI 权限已收回", colors.text_sub)
         } else if tab.access == Access::Paused {
-            ("AI 已暂停", Palette::AMBER)
+            ("AI 已暂停", colors.amber)
         } else if tab.is_mcp_controlled() {
             if brave {
-                ("AI 控制中 · Brave", Palette::AMBER)
+                ("AI 控制中 · Brave", colors.amber)
             } else {
-                ("AI 控制中", Palette::CYAN)
+                ("AI 控制中", colors.cyan)
             }
         } else if brave {
-            ("Brave 已开", Palette::AMBER)
+            ("Brave 已开", colors.amber)
         } else if live {
-            ("AI 待命", Palette::PURPLE)
+            ("AI 待命", colors.purple)
         } else {
-            ("AI 未启用", Palette::TEXT_SUB)
+            ("AI 未启用", colors.text_sub)
         };
         let response = ai_pill(ui, label, color, width < 290.);
         egui::Popup::menu(&response)
@@ -309,7 +314,7 @@ impl SunApp {
                     egui::Label::new(theme::medium(
                         tab.profile.display_target(),
                         11.5,
-                        Palette::TEXT_SUB,
+                        colors.text_sub,
                     ))
                     .truncate(),
                 );
@@ -318,7 +323,7 @@ impl SunApp {
                         egui::Label::new(theme::medium(
                             format!("最近客户端 · {client}"),
                             11.5,
-                            Palette::TEXT_DIM,
+                            colors.text_dim,
                         ))
                         .truncate(),
                     );
@@ -341,7 +346,7 @@ impl SunApp {
                 icons::logs,
                 &label,
                 "AI 命令流",
-                tab.mcp_history_open.then_some(Palette::CYAN),
+                tab.mcp_history_open.then_some(colors.cyan),
             )
             .clicked()
             {
@@ -352,18 +357,19 @@ impl SunApp {
     }
 
     fn ai_menu(&self, ui: &mut Ui, tab: &Tab, live: bool) -> PaneAction {
+        let colors = theme::palette(ui.ctx());
         if !tab.mcp_commands.is_empty() && ui.button(history_label(tab)).clicked() {
             return PaneAction::History;
         }
         if self.mcp_paused {
-            ui.label(theme::medium("请先恢复全局 MCP", 12., Palette::TEXT_DIM));
+            ui.label(theme::medium("请先恢复全局 MCP", 12., colors.text_dim));
             return PaneAction::None;
         }
         if tab.access == Access::Open {
             let (state, color) = if tab.mcp_brave {
-                ("已开启", Palette::AMBER)
+                ("已开启", colors.amber)
             } else {
-                ("已关闭", Palette::TEXT_SUB)
+                ("已关闭", colors.text_sub)
             };
             if ui
                 .add(egui::Button::new("窗口 Brave").right_text(theme::medium(state, 12., color)))
@@ -373,14 +379,14 @@ impl SunApp {
                 return PaneAction::Brave;
             }
             if self.mcp_settings.brave_mode {
-                ui.label(theme::medium("全局 Brave 已开启", 11.5, Palette::AMBER));
+                ui.label(theme::medium("全局 Brave 已开启", 11.5, colors.amber));
             }
         }
         if !live {
             ui.label(theme::medium(
                 "在 MCP 设置中启用服务",
                 11.5,
-                Palette::TEXT_SUB,
+                colors.text_sub,
             ));
             return PaneAction::None;
         }
@@ -459,6 +465,7 @@ fn history_label(tab: &Tab) -> String {
 }
 
 fn session_label(ui: &mut Ui, tab: &Tab, split: bool, focused: bool) -> bool {
+    let colors = theme::palette(ui.ctx());
     let (color, status) = match tab.status {
         TabStatus::Connecting
             if tab
@@ -466,12 +473,12 @@ fn session_label(ui: &mut Ui, tab: &Tab, split: bool, focused: bool) -> bool {
                 .as_ref()
                 .is_some_and(reconnect::Reconnect::active) =>
         {
-            (Palette::AMBER, "网络中断")
+            (colors.amber, "网络中断")
         }
-        TabStatus::Connecting => (Palette::AMBER, "连接中…"),
-        TabStatus::Connected => (Palette::GREEN, "已连接"),
-        TabStatus::Closed(_) => (Palette::TEXT_FAINT, "已结束"),
-        TabStatus::Failed(_) => (Palette::RED, "连接失败"),
+        TabStatus::Connecting => (colors.amber, "连接中…"),
+        TabStatus::Connected => (colors.green, "已连接"),
+        TabStatus::Closed(_) => (colors.text_faint, "已结束"),
+        TabStatus::Failed(_) => (colors.red, "连接失败"),
     };
     let width = ui.available_width();
     let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.), Sense::hover());
@@ -496,9 +503,9 @@ fn session_label(ui: &mut Ui, tab: &Tab, split: bool, focused: bool) -> bool {
     }
     ui.spacing_mut().item_spacing.x = 8.;
     let fg = if focused {
-        Palette::TEXT
+        colors.text
     } else {
-        Palette::TEXT_DIM
+        colors.text_dim
     };
     let max_w = (ui.available_width() * 0.55).max(ui.available_width().min(130.));
     let name = ui
@@ -516,7 +523,7 @@ fn session_label(ui: &mut Ui, tab: &Tab, split: bool, focused: bool) -> bool {
         )
         .inner;
     if ui.available_width() > 95. {
-        ui.label(theme::medium(status, 11.5, Palette::TEXT_SUB));
+        ui.label(theme::medium(status, 11.5, colors.text_sub));
     }
     if ui.available_width() > 110. && tab.is_mcp_controlled() {
         separator(ui);
@@ -535,7 +542,7 @@ fn session_label(ui: &mut Ui, tab: &Tab, split: bool, focused: bool) -> bool {
             egui::Label::new(
                 RichText::new(preview)
                     .font(FontId::monospace(11.5))
-                    .color(Palette::TEXT_DIM),
+                    .color(colors.text_dim),
             )
             .truncate(),
         );
@@ -544,13 +551,14 @@ fn session_label(ui: &mut Ui, tab: &Tab, split: bool, focused: bool) -> bool {
 }
 
 fn command_history(ui: &mut Ui, tab: &Tab) {
+    let colors = theme::palette(ui.ctx());
     let height = (ui.available_height() * 0.40).min(140.);
     egui::Panel::bottom(("ai_history", tab.id))
         .resizable(false)
         .exact_size(height)
         .frame(
             Frame::new()
-                .fill(Palette::BG_PANEL)
+                .fill(colors.bg_panel)
                 .inner_margin(Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
@@ -562,16 +570,16 @@ fn command_history(ui: &mut Ui, tab: &Tab) {
                         for (text, color) in [
                             (
                                 rec.time.format("%H:%M:%S%.3f  ").to_string(),
-                                Palette::TEXT_SUB,
+                                colors.text_sub,
                             ),
-                            (format!("{}  ", rec.client_label), Palette::CYAN),
+                            (format!("{}  ", rec.client_label), colors.cyan),
                             (
                                 format!(
                                     "> {}{}",
                                     rec.command,
                                     if rec.enter { "" } else { " (无回车)" }
                                 ),
-                                Palette::TEXT,
+                                colors.text,
                             ),
                         ] {
                             row.append(

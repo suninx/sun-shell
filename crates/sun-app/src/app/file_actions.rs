@@ -247,6 +247,7 @@ pub(super) fn drop_between_panes(
     remote: Rect,
     blocked: Option<&str>,
 ) -> Option<Batch> {
+    let colors = theme::palette(ui.ctx());
     let payload = egui::DragAndDrop::payload::<Batch>(ui.ctx())?;
     if ui.ctx().memory(|m| m.top_modal_layer().is_some()) || !payload.matches(panes) {
         egui::DragAndDrop::clear_payload(ui.ctx());
@@ -275,12 +276,12 @@ pub(super) fn drop_between_panes(
     });
     let paint = ui.painter_at(target);
     let color = if active {
-        Palette::FOCUS
+        colors.focus
     } else {
-        Palette::BORDER_STRONG
+        colors.border_strong
     };
     if active {
-        paint.rect_filled(target, 0., Palette::ACCENT.gamma_multiply(0.08));
+        paint.rect_filled(target, 0., colors.accent.gamma_multiply(0.08));
     }
     paint.rect_stroke(
         target.shrink(2.),
@@ -300,7 +301,7 @@ pub(super) fn drop_between_panes(
         let side = if payload.upload { "右" } else { "左" };
         format!("拖到{side}侧{action} · {} 项", payload.items.len())
     };
-    let galley = paint.layout_no_wrap(hint, theme::font_medium(12.), Palette::TEXT);
+    let galley = paint.layout_no_wrap(hint, theme::font_medium(12.), colors.text);
     let bounds = ui.clip_rect().shrink(6.);
     let size = galley.size() + Vec2::new(26., 16.);
     let mut origin = pos + Vec2::new(14., 16.);
@@ -309,8 +310,8 @@ pub(super) fn drop_between_panes(
     }
     let rect = Rect::from_min_size(origin.min(bounds.max - size).max(bounds.min), size);
     let p = ui.painter();
-    p.rect_filled(rect, 7., Palette::BG_TOP);
+    p.rect_filled(rect, 7., colors.bg_top);
     p.rect_stroke(rect, 7., Stroke::new(1., color), StrokeKind::Inside);
-    p.galley(rect.min + Vec2::new(13., 8.), galley, Palette::TEXT);
+    p.galley(rect.min + Vec2::new(13., 8.), galley, colors.text);
     None
 }

@@ -26,6 +26,7 @@ impl Snippets {
 }
 
 fn snippet_editor(ui: &mut Ui, edit: &mut Snippet, is_new: bool) -> (bool, bool) {
+    let colors = theme::palette(ui.ctx());
     let mut actions = (false, false);
     management::body(ui, "snippet_editor", |ui| {
         management::heading(
@@ -38,12 +39,12 @@ fn snippet_editor(ui: &mut Ui, edit: &mut Snippet, is_new: bool) -> (bool, bool)
             "片段加密保存在本机，请勿保存凭据。",
         );
         management::card(ui, |ui| {
-            ui.label(theme::medium("片段名称", 12.5, Palette::TEXT_DIM));
+            ui.label(theme::medium("片段名称", 12.5, colors.text_dim));
             let input = Frame::new()
-                .fill(Palette::BG_INPUT)
+                .fill(colors.bg_input)
                 .corner_radius(8.0)
                 .inner_margin(Margin::symmetric(10, 8));
-            ui.visuals_mut().weak_text_color = Some(Palette::TEXT_SUB);
+            ui.visuals_mut().weak_text_color = Some(colors.text_sub);
             ui.add(
                 egui::TextEdit::singleline(&mut edit.name)
                     .char_limit(80)
@@ -52,7 +53,7 @@ fn snippet_editor(ui: &mut Ui, edit: &mut Snippet, is_new: bool) -> (bool, bool)
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(4.0);
-            ui.label(theme::medium("终端输入", 12.5, Palette::TEXT_DIM));
+            ui.label(theme::medium("终端输入", 12.5, colors.text_dim));
             input.show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(200.0)
@@ -99,6 +100,7 @@ impl SunApp {
     }
 
     pub(super) fn snippets_page(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let state = &mut self.snippets;
         if !state.loaded {
             state.load(&self.store);
@@ -122,7 +124,7 @@ impl SunApp {
         let mut send = None;
         management::toolbar(ui, |ui| {
             if state.edit.is_some() {
-                ui.label(theme::semibold("代码片段", 13.0, Palette::TEXT));
+                ui.label(theme::semibold("代码片段", 13.0, colors.text));
             } else {
                 management::search(ui, &mut state.query, "搜索名称或内容");
                 if small_button(ui, "重新加载", true).clicked() {
@@ -155,7 +157,7 @@ impl SunApp {
         } else {
             management::body(ui, "snippets", |ui| {
                 if let Some(e) = &state.error {
-                    ui.colored_label(Palette::RED, e);
+                    ui.colored_label(colors.red, e);
                     return;
                 }
                 if state.items.is_empty() {
@@ -172,13 +174,13 @@ impl SunApp {
                 }
                 let q = state.query.trim().to_lowercase();
                 let mut found = false;
-                ui.label(theme::semibold("代码片段", 13.0, Palette::TEXT));
+                ui.label(theme::semibold("代码片段", 13.0, colors.text));
                 if let Some((_, label)) = &target {
                     ui.add(
                         egui::Label::new(theme::medium(
                             format!("当前终端 · {label}"),
                             12.0,
-                            Palette::TEXT_DIM,
+                            colors.text_dim,
                         ))
                         .truncate(),
                     );
@@ -208,11 +210,11 @@ impl SunApp {
                         management::entry(
                             ui,
                             icons::snippets,
-                            Palette::ACCENT,
+                            colors.accent,
                             &s.name,
                             RichText::new(preview)
                                 .font(FontId::monospace(12.0))
-                                .color(Palette::TEXT_DIM),
+                                .color(colors.text_dim),
                             None,
                             |ui| {
                                 if state.remove == Some(s.id) {
@@ -289,7 +291,7 @@ impl SunApp {
                 let modal = management::dialog(ui, "confirm_snippet").show(ui.ctx(), |ui| {
                     ui.set_width(480.0);
                     management::dialog_title(ui, icons::snippets, "在交互终端执行片段？");
-                    ui.label(theme::medium(label, 13.0, Palette::TEXT_DIM));
+                    ui.label(theme::medium(label, 13.0, colors.text_dim));
                     management::caption(ui, "片段会接在当前输入之后发送，并按下回车。");
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()

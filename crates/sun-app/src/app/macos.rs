@@ -15,6 +15,7 @@ enum Command {
     Local,
     Close,
     Appearance,
+    SetTheme(AppTheme),
     Lock,
     Screenshot,
     Pause,
@@ -94,6 +95,7 @@ struct State {
     terminal_input: bool,
     multiple_tabs: bool,
     appearance: bool,
+    theme: AppTheme,
 }
 
 impl State {
@@ -125,7 +127,7 @@ impl State {
             }
             Editing(_) => false,
             Screenshot => !self.modal && !self.locked,
-            Preferences | Shortcuts => !self.modal && !self.locked,
+            Preferences | Shortcuts | SetTheme(_) => !self.modal && !self.locked,
             Visit(_) | NewHost | Local => can_navigate,
             Close if matches!(self.focus, Focus::Settings(_)) => true,
             Close => {
@@ -143,6 +145,7 @@ impl State {
         match command {
             Command::Visit(view) => !self.locked && self.view == Some(view),
             Command::Lock => self.locked,
+            Command::SetTheme(theme) => self.theme == theme,
             Command::Appearance => self.appearance && !self.locked,
             _ => false,
         }
@@ -196,6 +199,7 @@ impl SunApp {
             editing_host: self.editor.is_some(),
             multiple_tabs: self.tabs.iter().filter(|t| !t.detached).nth(1).is_some(),
             appearance: self.terminal_settings_open,
+            theme: self.app_theme,
         }
     }
 
@@ -309,6 +313,7 @@ impl SunApp {
                     _ => {}
                 }
             }
+            SetTheme(theme) => self.app_theme = theme,
             Preferences => self.open_settings(None),
             Shortcuts => self.open_settings(Some(settings::Page::Shortcuts)),
             Lock => self.lock_app(),
@@ -387,6 +392,21 @@ mod tests {
     }
 
     #[test]
+    fn software_theme_menu_checks_only_the_current_choice_and_respects_lock() {
+        let mut app = test_app();
+        for theme in AppTheme::ALL {
+            app.run_command(SetTheme(theme), Focus::None);
+            let state = app.menu_state();
+            for choice in AppTheme::ALL {
+                assert_eq!(state.checked(SetTheme(choice)), choice == theme);
+            }
+        }
+        app.lock_app();
+        app.run_command(SetTheme(AppTheme::ModernDark), Focus::None);
+        assert_eq!(app.app_theme, AppTheme::GlassLight);
+    }
+
+    #[test]
     fn modal_and_locked_protect_sessions_but_keep_emergency_actions() {
         for state in [
             State {
@@ -407,6 +427,7 @@ mod tests {
                 Detach,
                 Local,
                 Visit(View::Logs),
+                SetTheme(AppTheme::GlassLight),
                 Editing(Edit::SelectAll),
                 Editing(Edit::Paste),
             ] {

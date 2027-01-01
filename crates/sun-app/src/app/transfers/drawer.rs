@@ -8,6 +8,7 @@ const SPEED_WIDTH: f32 = 104.;
 
 impl SftpSession {
     pub(in crate::app) fn transfer_panel(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let speed = self.panel.bytes_per_second(Instant::now()).map(|rate| {
             // 网络停顿时不会有新进度事件，仍要把过期读数更新为零。
             if rate > 0 {
@@ -25,7 +26,7 @@ impl SftpSession {
             .resizable(false)
             .exact_size(BAR + extra)
             .show_separator_line(false)
-            .frame(Frame::new().fill(Palette::BG_PANEL))
+            .frame(Frame::new().fill(colors.bg_panel))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 if expanded {
@@ -66,24 +67,26 @@ fn span(r: Rect, start: f32, end: f32) -> Rect {
 }
 
 fn draw_speed(p: &Painter, right: f32, y: f32, speed: Option<&str>) {
+    let colors = theme::palette(p.ctx());
     p.text(
         Pos2::new(right, y),
         Align2::RIGHT_CENTER,
         speed.unwrap_or("—"),
         theme::font_medium(12.),
         if speed.is_some() {
-            Palette::CYAN
+            colors.cyan
         } else {
-            Palette::TEXT_SUB
+            colors.text_sub
         },
     );
 }
 
 fn divider(p: &Painter, rect: Rect) {
+    let colors = theme::palette(p.ctx());
     p.hline(
         rect.x_range(),
         rect.top() + 0.5,
-        Stroke::new(1., Palette::BORDER),
+        Stroke::new(1., colors.border),
     );
 }
 
@@ -128,6 +131,7 @@ impl Meter {
     }
 
     fn draw(&self, ui: &Ui, area: Rect, compact: bool) {
+        let colors = theme::palette(ui.ctx());
         let p = ui.painter_at(area);
         let right = area.right() - if compact { 0. } else { 150. };
         let width = (right - 54. - area.left()).max(1.);
@@ -135,13 +139,13 @@ impl Meter {
             Pos2::new(area.left(), area.center().y - 3.),
             Vec2::new(width, 6.),
         );
-        p.rect_filled(track, 3., Palette::BORDER_STRONG);
+        p.rect_filled(track, 3., colors.border_strong);
         if let Some(frac) = self.fraction {
             if frac > 0. {
                 p.rect_filled(
                     span(track, track.left(), track.left() + width * frac),
                     3.,
-                    Palette::ACCENT,
+                    colors.accent,
                 );
             }
             let percent = (frac * 100.).floor() as u32;
@@ -150,12 +154,12 @@ impl Meter {
                 Align2::RIGHT_CENTER,
                 format!("{percent}%"),
                 theme::font_semibold(12.),
-                Palette::TEXT,
+                colors.text,
             );
         } else {
             let t = ui.input(|i| (i.time * 3.).sin() as f32);
             let x = track.left() + (t + 1.) * width * 0.34;
-            p.rect_filled(span(track, x, x + width * 0.32), 3., Palette::ACCENT);
+            p.rect_filled(span(track, x, x + width * 0.32), 3., colors.accent);
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
         if !compact {
@@ -163,25 +167,25 @@ impl Meter {
                 &p,
                 span(area, right + 18., area.right()),
                 &self.detail,
-                Palette::TEXT_DIM,
+                colors.text_dim,
             );
         }
     }
 }
 
 impl Job {
-    fn status(&self) -> (&'static str, Color32) {
+    fn status(&self, colors: &theme::Palette) -> (&'static str, Color32) {
         match &self.state {
-            State::Waiting => ("等待中", Palette::TEXT_SUB),
-            State::Scanned(_) => ("待确认", Palette::AMBER),
+            State::Waiting => ("等待中", colors.text_sub),
+            State::Scanned(_) => ("待确认", colors.amber),
             State::Running(_, flag, _) if flag.load(Ordering::Relaxed) => {
-                ("正在取消", Palette::AMBER)
+                ("正在取消", colors.amber)
             }
-            State::Running(_, _, true) => ("扫描中", Palette::CYAN),
-            State::Running(..) => ("传输中", Palette::CYAN),
-            State::Finished => ("已完成", Palette::GREEN),
-            State::Cancelled => ("已取消", Palette::TEXT_SUB),
-            State::Failed(_) => ("失败", Palette::RED),
+            State::Running(_, _, true) => ("扫描中", colors.cyan),
+            State::Running(..) => ("传输中", colors.cyan),
+            State::Finished => ("已完成", colors.green),
+            State::Cancelled => ("已取消", colors.text_sub),
+            State::Failed(_) => ("失败", colors.red),
         }
     }
 
@@ -252,6 +256,7 @@ impl Job {
 
 impl Queue {
     fn bar(&mut self, ui: &mut Ui, panel: &SftpPanel, speed: Option<&str>) {
+        let colors = theme::palette(ui.ctx());
         let (r, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), BAR), Sense::click());
         let p = ui.painter_at(r);
@@ -259,7 +264,7 @@ impl Queue {
         let x = r.left() + 18.;
         let end = r.right() - 18.;
         if response.hovered() {
-            p.rect_filled(r, 0., Color32::from_white_alpha(5));
+            p.rect_filled(r, 0., colors.overlay(5));
         }
         divider(&p, r);
         let running = self
@@ -285,9 +290,9 @@ impl Queue {
             .filter(|j| matches!(j.state, State::Finished))
             .count();
         let accent = if active.is_some() {
-            Palette::ACCENT_HOVER
+            colors.accent_hover
         } else {
-            Palette::TEXT_SUB
+            colors.text_sub
         };
         for (dx, dir) in [(4., -1.), (12., 1.)] {
             p.arrow(
@@ -301,11 +306,11 @@ impl Queue {
             Align2::LEFT_CENTER,
             "传输队列",
             theme::font_semibold(13.),
-            Palette::TEXT,
+            colors.text,
         );
         if n > 0 {
             let badge = Rect::from_center_size(Pos2::new(x + 101., y), Vec2::new(32., 19.));
-            p.rect_filled(badge, 6., Palette::BG_BTN_MUTED);
+            p.rect_filled(badge, 6., colors.bg_btn_muted);
             p.text(
                 badge.center(),
                 Align2::CENTER_CENTER,
@@ -315,13 +320,13 @@ impl Queue {
                     n.to_string()
                 },
                 theme::font_semibold(11.),
-                Palette::TEXT_DIM,
+                colors.text_dim,
             );
         }
         p.vline(
             x + 130.,
             y - 8. ..=y + 8.,
-            Stroke::new(1., Palette::BORDER_STRONG),
+            Stroke::new(1., colors.border_strong),
         );
         let start = x + 148.;
         let right = end - 76.;
@@ -330,7 +335,7 @@ impl Queue {
         if active.is_some() || panel.progress.is_some() {
             let (title, color) = if let Some(j) = active {
                 let (action, name, _) = j.info();
-                let (state, color) = j.status();
+                let (state, color) = j.status(colors);
                 let verb = match &j.state {
                     State::Running(_, cancel, false) if !cancel.load(Ordering::Relaxed) => {
                         if panel.progress.as_ref().is_some_and(|p| p.verifying) {
@@ -343,10 +348,7 @@ impl Queue {
                 };
                 (format!("{verb}  ·  {name}"), color)
             } else {
-                (
-                    panel.progress.as_ref().unwrap().label.clone(),
-                    Palette::CYAN,
-                )
+                (panel.progress.as_ref().unwrap().label.clone(), colors.cyan)
             };
             let meter = Meter::current(
                 panel.progress.as_ref(),
@@ -374,9 +376,9 @@ impl Queue {
                 stats,
                 &count,
                 if failed > 0 {
-                    Palette::RED
+                    colors.red
                 } else {
-                    Palette::TEXT_DIM
+                    colors.text_dim
                 },
             );
         } else {
@@ -388,11 +390,11 @@ impl Queue {
                 .as_deref()
                 .filter(|e| !cleared || Some(*e) != panel.op_error.as_deref());
             let (msg, color) = match (error, panel.status.as_deref()) {
-                (Some(sftp::CANCELLED), _) => ("传输已取消", Palette::TEXT_DIM),
-                (Some(e), _) => (e, Palette::RED),
-                (_, Some(s)) if !cleared => (s, Palette::TEXT_DIM),
-                _ if n == 0 => ("拖到另一侧上传或下载", Palette::TEXT_SUB),
-                _ => ("传输已结束", Palette::TEXT_DIM),
+                (Some(sftp::CANCELLED), _) => ("传输已取消", colors.text_dim),
+                (Some(e), _) => (e, colors.red),
+                (_, Some(s)) if !cleared => (s, colors.text_dim),
+                _ if n == 0 => ("拖到另一侧上传或下载", colors.text_sub),
+                _ => ("传输已结束", colors.text_dim),
             };
             cell(
                 &p,
@@ -417,20 +419,20 @@ impl Queue {
                     counts.join("    "),
                     theme::font_medium(12.),
                     if failed > 0 {
-                        Palette::RED
+                        colors.red
                     } else if done == n {
-                        Palette::GREEN
+                        colors.green
                     } else {
-                        Palette::TEXT_DIM
+                        colors.text_dim
                     },
                 );
             }
         }
         let action = if self.expanded { "收起" } else { "展开" };
         let color = if response.hovered() {
-            Palette::TEXT
+            colors.text
         } else {
-            Palette::TEXT_DIM
+            colors.text_dim
         };
         p.text(
             Pos2::new(end - 22., y),
@@ -466,10 +468,11 @@ impl Queue {
         connected: bool,
         speed: Option<&str>,
     ) {
+        let colors = theme::palette(ui.ctx());
         let (head, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::hover());
         let p = ui.painter_at(head);
-        p.rect_filled(head, 0., Palette::BG_SIDEBAR);
+        p.rect_filled(head, 0., colors.bg_sidebar);
         divider(&p, head);
         let x = head.left() + 18.;
         let end = head.right() - 18.;
@@ -482,7 +485,7 @@ impl Queue {
             Align2::RIGHT_CENTER,
             "实时速度",
             theme::font_medium(11.5),
-            Palette::TEXT_DIM,
+            colors.text_dim,
         );
         for (label, left) in [
             ("文件", x),
@@ -495,7 +498,7 @@ impl Queue {
                 Align2::LEFT_CENTER,
                 label,
                 theme::font_medium(11.5),
-                Palette::TEXT_DIM,
+                colors.text_dim,
             );
         }
         let buttons = |r| {
@@ -524,7 +527,7 @@ impl Queue {
                 Align2::CENTER_CENTER,
                 "暂无传输任务",
                 theme::font_medium(12.),
-                Palette::TEXT_SUB,
+                colors.text_sub,
             );
             return;
         }
@@ -550,29 +553,29 @@ impl Queue {
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::hover());
                 let p = ui.painter_at(r);
                 if resp.hovered() {
-                    p.rect_filled(r, 0., Color32::from_white_alpha(6));
+                    p.rect_filled(r, 0., colors.overlay(6));
                 }
                 let (action, name, dir) = j.info();
                 let y = r.center().y;
                 let icon = Rect::from_center_size(Pos2::new(x + 7., y), Vec2::splat(15.));
                 if matches!(j.cmd, SftpCommand::ScanFolder(_)) {
-                    icons::folder(&p, icon, Palette::ACCENT);
+                    icons::folder(&p, icon, colors.accent);
                 } else {
-                    icons::file(&p, icon, Palette::TEXT_SUB);
+                    icons::file(&p, icon, colors.text_sub);
                 }
                 cell(
                     &p,
                     span(r, x + 24., destination - 15.),
                     &format!("{action}  ·  {name}"),
-                    Palette::TEXT,
+                    colors.text,
                 );
                 cell(
                     &p,
                     span(r, destination, progress - 14.),
                     &dir,
-                    Palette::TEXT_DIM,
+                    colors.text_dim,
                 );
-                let (label, color) = j.status();
+                let (label, color) = j.status(colors);
                 p.circle_filled(Pos2::new(state + 3., y), 3., color);
                 cell(&p, span(r, state + 13., state + 76.), label, color);
                 let result = span(r, progress, speed_left - 16.);
@@ -588,10 +591,10 @@ impl Queue {
                     }
                 } else if let Some(report) = &j.report {
                     let summary = report.summary();
-                    cell(&p, result, &summary, Palette::TEXT_DIM);
+                    cell(&p, result, &summary, colors.text_dim);
                     hover.push_str(&format!("\n{summary}"));
                 } else if let State::Failed(err) = &j.state {
-                    cell(&p, result, err, Palette::RED);
+                    cell(&p, result, err, colors.red);
                     hover.push_str(&format!("\n{err}"));
                 } else {
                     cell(
@@ -602,7 +605,7 @@ impl Queue {
                         } else {
                             "—"
                         },
-                        Palette::TEXT_SUB,
+                        colors.text_sub,
                     );
                 }
                 resp.on_hover_text(hover);

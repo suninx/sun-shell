@@ -1,4 +1,4 @@
-//! 主题：深色暗蓝灰风格，以及中文字体与终端调色板。
+//! 软件主题、中文字体与独立的终端调色板。
 
 use std::sync::Arc;
 
@@ -6,57 +6,290 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals,
 };
 
-/// 界面配色。
-pub struct Palette;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AppTheme {
+    ModernDark,
+    ModernLight,
+    #[default]
+    GlassDark,
+    GlassLight,
+}
+
+impl AppTheme {
+    pub const ALL: [Self; 4] = [
+        Self::ModernDark,
+        Self::ModernLight,
+        Self::GlassDark,
+        Self::GlassLight,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ModernDark => "现代黑",
+            Self::ModernLight => "现代白",
+            Self::GlassDark => "暮蓝玻璃",
+            Self::GlassLight => "晨光玻璃",
+        }
+    }
+
+    pub fn palette(self) -> &'static Palette {
+        match self {
+            Self::ModernDark => &MODERN_DARK,
+            Self::ModernLight => &MODERN_LIGHT,
+            Self::GlassDark => &GLASS_DARK,
+            Self::GlassLight => &GLASS_LIGHT,
+        }
+    }
+}
+
+/// 各窗口共用当前 Context 的调色板，预览和测试实例互不影响。
+pub fn palette(ctx: &egui::Context) -> &'static Palette {
+    ctx.data(|data| data.get_temp(egui::Id::unique("app_palette")))
+        .unwrap_or_else(|| AppTheme::default().palette())
+}
+
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Palette {
+    pub dark: bool,
+    pub bg_top: Color32,
+    pub bg_window: Color32,
+    pub bg_sidebar: Color32,
+    pub bg_panel: Color32,
+    pub bg_card: Color32,
+    pub bg_card_hover: Color32,
+    pub bg_input: Color32,
+    pub bg_search: Color32,
+    pub bg_btn_muted: Color32,
+    pub border: Color32,
+    pub border_strong: Color32,
+    pub border_input: Color32,
+    pub focus: Color32,
+    pub placeholder: Color32,
+    pub search_placeholder: Color32,
+    pub text: Color32,
+    pub text_dim: Color32,
+    pub text_sub: Color32,
+    pub text_faint: Color32,
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    pub button_hover: Color32,
+    pub selected: Color32,
+    pub green: Color32,
+    pub red: Color32,
+    pub amber: Color32,
+    pub purple: Color32,
+    pub cyan: Color32,
+}
 
 impl Palette {
-    /// 顶栏（非终端视图）。
-    pub const BG_TOP: Color32 = Color32::from_rgb(0x10, 0x12, 0x21);
-    /// 内容区底色。
-    pub const BG_WINDOW: Color32 = Color32::from_rgb(0x1D, 0x20, 0x33);
-    /// 左侧导航 / 主机页头部色带 / 卡片。
-    pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x27, 0x2B, 0x3D);
-    /// 抽屉 / 终端外观面板。
-    pub const BG_PANEL: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x2F);
-    pub const BG_CARD: Color32 = Color32::from_rgb(0x27, 0x2B, 0x3D);
-    pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x31, 0x36, 0x4D);
-    /// 输入框底色（位于卡片上）。
-    pub const BG_INPUT: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x2F);
-    /// 主机页搜索框（位于头部色带上）。
-    pub const BG_SEARCH: Color32 = Color32::from_rgb(0x3E, 0x42, 0x57);
-    /// 次级按钮 / 禁用按钮底色。
-    pub const BG_BTN_MUTED: Color32 = Color32::from_rgb(0x33, 0x36, 0x4A);
-    /// 细分隔线。
-    pub const BORDER: Color32 = Color32::from_rgb(0x32, 0x36, 0x4A);
-    /// 输入框描边。
-    pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x46, 0x4A, 0x60);
-    /// 输入框默认描边（#424558）。
-    pub const BORDER_INPUT: Color32 = Color32::from_rgb(0x42, 0x45, 0x58);
-    /// 输入框聚焦描边（#2192F7）。
-    pub const FOCUS: Color32 = Color32::from_rgb(0x21, 0x92, 0xF7);
-    /// 占位符 / 禁用文字（卡片、抽屉内输入框）。
-    pub const PLACEHOLDER: Color32 = Color32::from_rgb(0x5B, 0x5E, 0x73);
-    /// 占位符（浅色搜索框上）。
-    pub const PLACEHOLDER_LIGHT: Color32 = Color32::from_rgb(0x8E, 0x91, 0xA5);
-    pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xF6, 0xFB);
-    pub const TEXT_DIM: Color32 = Color32::from_rgb(0xA4, 0xA9, 0xBE);
-    /// 卡片副标题（比 TEXT_DIM 略暗）。
-    pub const TEXT_SUB: Color32 = Color32::from_rgb(0x8F, 0x93, 0xA8);
-    pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x70, 0x75, 0x8A);
-    pub const ACCENT: Color32 = Color32::from_rgb(0x4C, 0x7D, 0xF7);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x6B, 0x94, 0xFF);
-    /// 黄色强调（新建按钮）。
-    pub const YELLOW: Color32 = Color32::from_rgb(0xFF, 0xCB, 0x00);
-    pub const GREEN: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
-    pub const RED: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
-    pub const AMBER: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
-    pub const PURPLE: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
-    pub const CYAN: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
-    pub const PINK: Color32 = Color32::from_rgb(0xF4, 0x72, 0xB6);
-    pub const ORANGE: Color32 = Color32::from_rgb(0xFB, 0x92, 0x3C);
+    /// 只在切换时同步 egui 控件与自绘控件，已创建的主视口也在当前帧生效。
+    pub fn apply(&'static self, ui: &mut egui::Ui) {
+        if palette(ui.ctx()) != self {
+            set_palette(ui.ctx(), self);
+            ui.set_style(ui.ctx().global_style());
+        }
+    }
 
-    /// 半透明强调色（选中背景，预乘 alpha）。
-    pub const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(22, 37, 74, 76);
+    pub fn overlay(&self, alpha: u8) -> Color32 {
+        if self.dark {
+            Color32::from_white_alpha(alpha)
+        } else {
+            Color32::from_black_alpha(alpha)
+        }
+    }
+
+    pub fn error_bg(&self) -> Color32 {
+        lerp_color(self.bg_panel, self.red, 0.10)
+    }
+}
+
+// 现代黑与现代白使用中性的工具栏和编辑区，蓝色表示选中或可交互状态。
+const MODERN_DARK: Palette = Palette {
+    dark: true,
+    bg_top: rgb(0x2B2D30),
+    bg_window: rgb(0x1E1F22),
+    bg_sidebar: rgb(0x2B2D30),
+    bg_panel: rgb(0x2B2D30),
+    bg_card: rgb(0x2B2D30),
+    bg_card_hover: rgb(0x393B40),
+    bg_input: rgb(0x1E1F22),
+    bg_search: rgb(0x393B40),
+    bg_btn_muted: rgb(0x43454A),
+    border: rgb(0x393B40),
+    border_strong: rgb(0x6F737A),
+    border_input: rgb(0x54575C),
+    focus: rgb(0x548AF7),
+    placeholder: rgb(0x989DA5),
+    search_placeholder: rgb(0xA8ADB5),
+    text: rgb(0xDFE1E5),
+    text_dim: rgb(0xBEC0C5),
+    text_sub: rgb(0xA8ADBD),
+    text_faint: rgb(0x969CA6),
+    accent: rgb(0x326EE6),
+    accent_hover: rgb(0x80AFFF),
+    button_hover: rgb(0x2F65CA),
+    selected: rgb(0x2E436E),
+    green: rgb(0x73C991),
+    red: rgb(0xFF8985),
+    amber: rgb(0xF2B65A),
+    purple: rgb(0xC8A8FF),
+    cyan: rgb(0x6ED5EC),
+};
+
+const MODERN_LIGHT: Palette = Palette {
+    dark: false,
+    bg_top: rgb(0xF7F8FA),
+    bg_window: rgb(0xF0F1F3),
+    bg_sidebar: rgb(0xF7F8FA),
+    bg_panel: rgb(0xFFFFFF),
+    bg_card: rgb(0xFFFFFF),
+    bg_card_hover: rgb(0xE4EDFF),
+    bg_input: rgb(0xFFFFFF),
+    bg_search: rgb(0xE9EBEF),
+    bg_btn_muted: rgb(0xDFE2E8),
+    border: rgb(0xD8DADE),
+    border_strong: rgb(0x979DA8),
+    border_input: rgb(0xB8BCC5),
+    focus: rgb(0x3574F0),
+    placeholder: rgb(0x666D79),
+    search_placeholder: rgb(0x5E6572),
+    text: rgb(0x1F2329),
+    text_dim: rgb(0x464B54),
+    text_sub: rgb(0x565C67),
+    text_faint: rgb(0x666D78),
+    accent: rgb(0x316BD8),
+    accent_hover: rgb(0x215CC5),
+    button_hover: rgb(0x255DBE),
+    selected: rgb(0xD4E2FF),
+    green: rgb(0x146B40),
+    red: rgb(0xB42931),
+    amber: rgb(0x884600),
+    purple: rgb(0x7043B0),
+    cyan: rgb(0x006B83),
+};
+
+// 蓝、青、紫三处光色沿用锁屏的方向，面板和弹窗使用不透明底色。
+const GLASS_DARK: Palette = Palette {
+    dark: true,
+    bg_top: rgb(0x151B34),
+    bg_window: rgb(0x14192F),
+    bg_sidebar: Color32::from_rgba_premultiplied(22, 29, 55, 166),
+    bg_panel: rgb(0x212944),
+    bg_card: Color32::from_rgba_premultiplied(42, 50, 77, 195),
+    bg_card_hover: rgb(0x3D4D78),
+    bg_input: rgb(0x171E36),
+    bg_search: rgb(0x364467),
+    bg_btn_muted: rgb(0x404F75),
+    border: rgb(0x384569),
+    border_strong: rgb(0x667AA4),
+    border_input: rgb(0x4D5D85),
+    focus: rgb(0x76AEFF),
+    placeholder: rgb(0xA0AEC9),
+    search_placeholder: rgb(0xBECBE6),
+    text: rgb(0xF4F6FB),
+    text_dim: rgb(0xC6D2EF),
+    text_sub: rgb(0xB5C3E2),
+    text_faint: rgb(0xA6B4D4),
+    accent: rgb(0x406FE6),
+    accent_hover: rgb(0x96BEFF),
+    button_hover: rgb(0x345FCF),
+    selected: rgb(0x3B5286),
+    green: rgb(0x64E4B6),
+    red: rgb(0xFF999E),
+    amber: rgb(0xFFD078),
+    purple: rgb(0xCFB4FF),
+    cyan: rgb(0x72E2FF),
+};
+
+const GLASS_LIGHT: Palette = Palette {
+    bg_top: rgb(0xE5EDFF),
+    bg_window: rgb(0xEBF2FF),
+    bg_sidebar: Color32::from_rgba_premultiplied(155, 160, 166, 166),
+    bg_panel: rgb(0xF5F8FF),
+    bg_card: Color32::from_rgba_premultiplied(195, 198, 201, 201),
+    bg_card_hover: rgb(0xE4ECFF),
+    bg_input: rgb(0xFFFFFF),
+    bg_search: rgb(0xFFFFFF),
+    bg_btn_muted: rgb(0xD4E0F7),
+    border: rgb(0xC4D2EA),
+    border_strong: rgb(0x8496BB),
+    border_input: rgb(0xA2B4D6),
+    focus: rgb(0x406FE6),
+    placeholder: rgb(0x627293),
+    search_placeholder: rgb(0x607090),
+    text: rgb(0x192743),
+    text_dim: rgb(0x3B4E72),
+    text_sub: rgb(0x4E6185),
+    text_faint: rgb(0x566786),
+    accent: rgb(0x435DD6),
+    accent_hover: rgb(0x334DC3),
+    button_hover: rgb(0x344DBF),
+    selected: rgb(0xC5D6FF),
+    ..MODERN_LIGHT
+};
+
+/// 锁屏始终使用原有的深色表单和按钮，解锁后继续使用用户选择的软件主题。
+pub const LOCK_SCREEN: Palette = Palette {
+    text_dim: rgb(0xA4A9BE),
+    text_faint: rgb(0x70758A),
+    accent: rgb(0x4C7DF7),
+    accent_hover: rgb(0x6B94FF),
+    button_hover: rgb(0x6B94FF),
+    border_input: rgb(0x424558),
+    border_strong: rgb(0x5C617C),
+    bg_btn_muted: rgb(0x33364A),
+    placeholder: rgb(0x5B5E73),
+    green: rgb(0x4ADE80),
+    amber: rgb(0xFBBF24),
+    red: rgb(0xF87171),
+    ..GLASS_DARK
+};
+
+pub fn background(ui: &egui::Ui, theme: AppTheme) {
+    paint_background(ui.painter(), ui.max_rect(), 0., theme);
+}
+
+/// 窗口和主题预览共用同一张渐变纹理，不读取窗口内容。
+pub fn paint_background(painter: &egui::Painter, rect: egui::Rect, radius: f32, theme: AppTheme) {
+    let ctx = painter.ctx();
+    let lights = match theme {
+        AppTheme::GlassDark => [0x294475, 0x403464, 0x1E394E],
+        AppTheme::GlassLight => [0xCEDFFF, 0xE0D7FB, 0xCBECEF],
+        _ => {
+            painter.rect_filled(rect, radius, theme.palette().bg_window);
+            return;
+        }
+    };
+    let key = egui::Id::unique("app_backdrop").with(theme);
+    let texture = ctx
+        .data(|data| data.get_temp::<egui::TextureHandle>(key))
+        .unwrap_or_else(|| {
+            let mut image = egui::ColorImage::filled([128, 80], theme.palette().bg_window);
+            for (i, pixel) in image.pixels_mut().iter_mut().enumerate() {
+                let x = (i % 128) as f32 / 127.;
+                let y = (i / 128) as f32 / 79.;
+                for ((cx, cy), color) in [(0.22, 0.12), (0.81, 0.87), (0.02, 0.93)]
+                    .into_iter()
+                    .zip(lights)
+                {
+                    let weight = (-6. * ((x - cx).powi(2) + (y - cy).powi(2))).exp();
+                    *pixel = lerp_color(*pixel, rgb(color), weight);
+                }
+            }
+            let texture = ctx.load_texture("app_backdrop", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
+            texture
+        });
+    painter.add(
+        egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(
+            texture.id(),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+        ),
+    );
 }
 
 /// 在两种颜色间线性插值（用于悬停过渡动画）。
@@ -285,17 +518,20 @@ pub const TERM_THEMES: [TermTheme; 6] = [
     },
 ];
 
-/// 头像可选颜色。
+/// 主机的标识色与软件主题独立，包括未显式指定颜色的既有配置。
 pub const AVATAR_COLORS: [Color32; 8] = [
-    Palette::ACCENT,
-    Palette::PURPLE,
-    Palette::GREEN,
-    Palette::AMBER,
-    Palette::CYAN,
-    Palette::PINK,
-    Palette::ORANGE,
-    Palette::RED,
+    rgb(0x4C7DF7),
+    rgb(0xA78BFA),
+    rgb(0x4ADE80),
+    rgb(0xFBBF24),
+    rgb(0x22D3EE),
+    rgb(0xF472B6),
+    rgb(0xFB923C),
+    rgb(0xF87171),
 ];
+
+pub const SUN_YELLOW: Color32 = rgb(0xFFCB00);
+pub const SUN_ORANGE: Color32 = rgb(0xFB923C);
 
 /// 根据字符串稳定地挑选一个头像色。
 pub fn avatar_color(seed: &str) -> Color32 {
@@ -322,10 +558,22 @@ pub fn parse_hex(s: &str) -> Option<Color32> {
 /// 安装字体与全局样式。
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
+    ctx.all_styles_mut(install_layout);
+    set_palette(ctx, AppTheme::default().palette());
+}
 
-    ctx.set_theme(egui::ThemePreference::Dark);
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals = make_visuals();
+fn set_palette(ctx: &egui::Context, colors: &'static Palette) {
+    let mode = if colors.dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("app_palette"), colors));
+    ctx.set_theme(mode);
+    ctx.style_mut_of(mode, |style| style.visuals = make_visuals(colors));
+}
+
+fn install_layout(style: &mut egui::Style) {
     style.text_styles = [
         (
             egui::TextStyle::Heading,
@@ -357,56 +605,61 @@ pub fn install(ctx: &egui::Context) {
     let mut scroll = egui::style::ScrollStyle::thin();
     scroll.floating = true;
     style.spacing.scroll = scroll;
-    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
-fn make_visuals() -> Visuals {
-    let mut v = Visuals::dark();
-    v.panel_fill = Palette::BG_WINDOW;
-    v.window_fill = Palette::BG_WINDOW;
-    v.window_stroke = Stroke::new(1.0, Palette::BORDER);
+fn make_visuals(colors: &Palette) -> Visuals {
+    let mut v = if colors.dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    v.panel_fill = colors.bg_window;
+    v.window_fill = colors.bg_panel;
+    v.window_stroke = Stroke::new(1.0, colors.border);
     v.window_corner_radius = CornerRadius::same(14);
     v.menu_corner_radius = CornerRadius::same(8);
-    v.extreme_bg_color = Palette::BG_INPUT;
-    v.faint_bg_color = Palette::BG_CARD;
-    v.override_text_color = Some(Palette::TEXT);
+    v.extreme_bg_color = colors.bg_input;
+    v.faint_bg_color = colors.bg_card;
+    v.override_text_color = Some(colors.text);
     // egui 的 TextEdit 占位符固定取 weak_text_color（会忽略 hint_text 自带颜色）。
-    v.weak_text_color = Some(Palette::PLACEHOLDER);
-    v.hyperlink_color = Palette::ACCENT_HOVER;
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(0x4C, 0x7D, 0xF7, 120);
-    v.selection.stroke = Stroke::new(1.0, Palette::ACCENT_HOVER);
-    v.error_fg_color = Palette::RED;
-    v.warn_fg_color = Palette::AMBER;
+    v.weak_text_color = Some(colors.placeholder);
+    v.hyperlink_color = colors.accent_hover;
+    v.selection.bg_fill = colors
+        .accent
+        .gamma_multiply(if colors.dark { 0.47 } else { 0.23 });
+    v.selection.stroke = Stroke::new(1.0, colors.accent_hover);
+    v.error_fg_color = colors.red;
+    v.warn_fg_color = colors.amber;
 
     let r = CornerRadius::same(8);
-    v.widgets.noninteractive.bg_fill = Palette::BG_WINDOW;
-    v.widgets.noninteractive.weak_bg_fill = Palette::BG_WINDOW;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Palette::TEXT_DIM);
+    v.widgets.noninteractive.bg_fill = colors.bg_window;
+    v.widgets.noninteractive.weak_bg_fill = colors.bg_window;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, colors.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, colors.text_dim);
     v.widgets.noninteractive.corner_radius = r;
 
-    v.widgets.inactive.bg_fill = Palette::BG_CARD;
-    v.widgets.inactive.weak_bg_fill = Palette::BG_CARD;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, Palette::TEXT);
+    v.widgets.inactive.bg_fill = colors.bg_card;
+    v.widgets.inactive.weak_bg_fill = colors.bg_card;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, colors.border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, colors.text);
     v.widgets.inactive.corner_radius = r;
 
-    v.widgets.hovered.bg_fill = Palette::BG_CARD_HOVER;
-    v.widgets.hovered.weak_bg_fill = Palette::BG_CARD_HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x55, 0x5B, 0x77));
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, Palette::TEXT);
+    v.widgets.hovered.bg_fill = colors.bg_card_hover;
+    v.widgets.hovered.weak_bg_fill = colors.bg_card_hover;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, colors.border_strong);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, colors.text);
     v.widgets.hovered.corner_radius = r;
 
-    v.widgets.active.bg_fill = Palette::ACCENT;
-    v.widgets.active.weak_bg_fill = Palette::ACCENT;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, Palette::ACCENT_HOVER);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.active.bg_fill = colors.selected;
+    v.widgets.active.weak_bg_fill = colors.selected;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, colors.accent_hover);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, colors.text);
     v.widgets.active.corner_radius = r;
 
-    v.widgets.open.bg_fill = Palette::BG_CARD_HOVER;
-    v.widgets.open.weak_bg_fill = Palette::BG_CARD_HOVER;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, Palette::BORDER_STRONG);
-    v.widgets.open.fg_stroke = Stroke::new(1.0, Palette::TEXT);
+    v.widgets.open.bg_fill = colors.bg_card_hover;
+    v.widgets.open.weak_bg_fill = colors.bg_card_hover;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, colors.border_strong);
+    v.widgets.open.fg_stroke = Stroke::new(1.0, colors.text);
     v.widgets.open.corner_radius = r;
     v
 }
@@ -632,4 +885,40 @@ fn install_fonts(ctx: &egui::Context) {
     );
 
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_theme_text_contrasts_with_its_background() {
+        let luminance = |color: Color32| {
+            let c = egui::Rgba::from(color);
+            0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+        };
+        for theme in AppTheme::ALL {
+            let p = theme.palette();
+            for (fg, bg) in [
+                (p.text, p.bg_top),
+                (p.text, p.selected),
+                (p.text_dim, p.bg_window.blend(p.bg_sidebar)),
+                (p.text_sub, p.bg_window.blend(p.bg_card)),
+                (p.placeholder, p.bg_input),
+                (p.search_placeholder, p.bg_search),
+                (Color32::WHITE, p.accent),
+                (Color32::WHITE, p.button_hover),
+                (p.green, p.bg_panel),
+                (p.amber, p.bg_panel),
+                (p.red, p.bg_panel),
+            ] {
+                let (a, b) = (luminance(fg), luminance(bg));
+                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(
+                    contrast >= 4.5,
+                    "{theme:?} {fg:?} on {bg:?} = {contrast:.2}"
+                );
+            }
+        }
+    }
 }

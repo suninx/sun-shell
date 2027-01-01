@@ -1,8 +1,8 @@
 //! 连接配置编辑：右侧抽屉面板（分区卡片 + 底部连接按钮）。
 //!
 //! 标题栏 64px 高（卡片色 + 1px 底线）、卡片 12px 圆角、
-//! 内边距 20/16、输入框 36px 高 / 10px 圆角 / 1px #424558 描边 / 聚焦 #2192F7、
-//! 占位符 13px #5B5E73（垂直居中、左内边距 10px）、底部按钮 36px 高 / 10px 圆角。
+//! 内边距 20/16、输入框 36px 高 / 10px 圆角 / 1px 描边、
+//! 占位符 13px（垂直居中、左内边距 10px）、底部按钮 36px 高 / 10px 圆角。
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Frame, Layout, Margin, Painter, Pos2, Rect,
@@ -12,7 +12,7 @@ use sun_core::config::{AuthMethod, Profile};
 
 use crate::app::{action_button_radius, ActionKind};
 use crate::icons;
-use crate::theme::{self, Palette};
+use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind {
@@ -186,6 +186,7 @@ impl ProfileEditor {
 
     /// 在右侧抽屉面板中渲染表单。
     pub fn show_panel(&mut self, ui: &mut Ui) -> EditorAction {
+        let colors = theme::palette(ui.ctx());
         let mut action = EditorAction::None;
         let title = if self.is_new {
             "新建主机"
@@ -195,7 +196,7 @@ impl ProfileEditor {
 
         // ---------- 标题栏：卡片色 + 底部 1px 分隔线（64px 高） ----------
         let header = Frame::new()
-            .fill(Palette::BG_CARD)
+            .fill(colors.bg_card)
             .inner_margin(Margin::symmetric(16, 0))
             .show(ui, |ui| {
                 let w = ui.available_width();
@@ -203,7 +204,7 @@ impl ProfileEditor {
                     Vec2::new(w, 64.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.label(theme::semibold(title, 14.0, Palette::TEXT));
+                        ui.label(theme::semibold(title, 14.0, colors.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
@@ -212,13 +213,13 @@ impl ProfileEditor {
                                 ui.painter().rect_filled(
                                     rect,
                                     6.0,
-                                    Color32::from_white_alpha((t * 18.0) as u8),
+                                    colors.overlay((t * 18.0) as u8),
                                 );
                             }
                             icons::close(
                                 ui.painter(),
                                 rect.shrink(6.0),
-                                theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t),
+                                theme::lerp_color(colors.text_sub, colors.text, t),
                             );
                             if resp.on_hover_text("关闭").clicked() {
                                 action = EditorAction::Cancel;
@@ -233,7 +234,7 @@ impl ProfileEditor {
                 Pos2::new(hr.min.x, hr.max.y - 0.5),
                 Pos2::new(hr.max.x, hr.max.y - 0.5),
             ],
-            Stroke::new(1.0, Palette::BORDER),
+            Stroke::new(1.0, colors.border),
         );
 
         // ---------- 表单主体 ----------
@@ -255,13 +256,13 @@ impl ProfileEditor {
                                 |ui| {
                                     let (r, _) =
                                         ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                                    icons::folder(ui.painter(), r.shrink(2.0), Palette::TEXT);
+                                    icons::folder(ui.painter(), r.shrink(2.0), colors.text);
                                     ui.add_space(10.0);
-                                    ui.label(theme::medium("本地配置", 13.5, Palette::TEXT));
+                                    ui.label(theme::medium("本地配置", 13.5, colors.text));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let (r, _) = ui
                                             .allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                                        icons::chevron_down(ui.painter(), r, Palette::TEXT_DIM);
+                                        icons::chevron_down(ui.painter(), r, colors.text_dim);
                                     });
                                 },
                             );
@@ -280,11 +281,7 @@ impl ProfileEditor {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 let (rect, _) =
                                     ui.allocate_exact_size(Vec2::splat(tile), Sense::hover());
-                                ui.painter().rect_filled(
-                                    rect,
-                                    8.0,
-                                    Color32::from_rgb(0x01, 0x48, 0x78),
-                                );
+                                ui.painter().rect_filled(rect, 8.0, colors.accent);
                                 icons::hosts(ui.painter(), rect.shrink(9.0), Color32::WHITE);
                                 let resp = text_field(
                                     ui,
@@ -326,7 +323,7 @@ impl ProfileEditor {
                                 w,
                             );
                             ui.add_space(14.0);
-                            ui.label(RichText::new("标识色").size(12.0).color(Palette::TEXT_SUB));
+                            ui.label(RichText::new("标识色").size(12.0).color(colors.text_sub));
                             ui.add_space(8.0);
                             color_row(ui, &mut self.color_index);
                         });
@@ -337,18 +334,17 @@ impl ProfileEditor {
                             // SSH 在 [22] 端口
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                ui.label(theme::medium("SSH 在", 13.5, Palette::TEXT));
+                                ui.label(theme::medium("SSH 在", 13.5, colors.text));
                                 let is_default = self.port_text.trim() == "22";
                                 port_field(ui, &mut self.port_text, is_default);
-                                ui.label(theme::medium("端口", 13.5, Palette::TEXT));
+                                ui.label(theme::medium("端口", 13.5, colors.text));
                             });
                             ui.add_space(5.0);
                             let (sep, _) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), 1.0),
                                 Sense::hover(),
                             );
-                            ui.painter()
-                                .rect_filled(sep, 0.0, Color32::from_rgb(0x3F, 0x42, 0x57));
+                            ui.painter().rect_filled(sep, 0.0, colors.border);
                             ui.add_space(9.0);
 
                             ui.label("跳板机 · ProxyJump");
@@ -378,7 +374,7 @@ impl ProfileEditor {
                             // 认证方式分段切换（密码 / 私钥）
                             let (seg_rect, _) =
                                 ui.allocate_exact_size(Vec2::new(216.0, 30.0), Sense::hover());
-                            ui.painter().rect_filled(seg_rect, 8.0, Palette::BG_PANEL);
+                            ui.painter().rect_filled(seg_rect, 8.0, colors.bg_panel);
                             let seg_w = (seg_rect.width() - 6.0) / 3.0;
                             for (i, (label, kind)) in [
                                 ("密码", AuthKind::Password),
@@ -403,18 +399,18 @@ impl ProfileEditor {
                                 let selected = self.auth_kind == kind;
                                 let t = theme::anim(ui, ("auth_chip", label), resp.hovered());
                                 if selected {
-                                    ui.painter().rect_filled(r, 6.0, Palette::BG_SEARCH);
+                                    ui.painter().rect_filled(r, 6.0, colors.selected);
                                 } else if t > 0.0 {
                                     ui.painter().rect_filled(
                                         r,
                                         6.0,
-                                        Color32::from_white_alpha((t * 12.0) as u8),
+                                        colors.overlay((t * 12.0) as u8),
                                     );
                                 }
                                 let color = if selected {
-                                    Palette::TEXT
+                                    colors.text
                                 } else {
-                                    theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t)
+                                    theme::lerp_color(colors.text_sub, colors.text, t)
                                 };
                                 ui.painter().text(
                                     r.center(),
@@ -506,14 +502,14 @@ impl ProfileEditor {
                             ui.checkbox(&mut self.working.forward_agent, "转发本机 SSH Agent");
                             if self.working.forward_agent {
                                 ui.colored_label(
-                                    Palette::AMBER,
+                                    colors.amber,
                                     "仅对可信主机启用。连接期间，远端可以请求本机 Agent 签名。",
                                 );
                             }
                             ui.checkbox(&mut self.working.forward_x11, "转发本机 X11 显示");
                             if self.working.forward_x11 {
                                 ui.colored_label(
-                                    Palette::AMBER,
+                                    colors.amber,
                                     "仅对可信主机启用。需要本地 X Server 和 Xauthority 授权。",
                                 );
                             }
@@ -522,7 +518,7 @@ impl ProfileEditor {
                                     &mut self.working.save_secret,
                                     RichText::new("保存凭据（本机加密存储）")
                                         .size(12.0)
-                                        .color(Palette::TEXT_SUB),
+                                        .color(colors.text_sub),
                                 );
                                 ui.add_space(6.0);
                                 // 加密存储说明
@@ -530,11 +526,11 @@ impl ProfileEditor {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let (r, _) =
                                         ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                                    icons::lock(ui.painter(), r, Palette::TEXT_FAINT);
+                                    icons::lock(ui.painter(), r, colors.text_faint);
                                     ui.label(
                                         RichText::new("凭据加密后保存，不以明文写入配置文件")
                                             .size(11.0)
-                                            .color(Palette::TEXT_FAINT),
+                                            .color(colors.text_faint),
                                     );
                                 });
                             }
@@ -544,12 +540,12 @@ impl ProfileEditor {
                         if let Some(err) = &self.error {
                             ui.add_space(10.0);
                             Frame::new()
-                                .fill(Color32::from_rgb(0x3A, 0x1E, 0x26))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(0x6E, 0x3A, 0x44)))
+                                .fill(colors.error_bg())
+                                .stroke(Stroke::new(1.0, colors.red.gamma_multiply(0.45)))
                                 .corner_radius(8.0)
                                 .inner_margin(Margin::symmetric(12, 9))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(err).size(12.0).color(Palette::RED));
+                                    ui.label(RichText::new(err).size(12.0).color(colors.red));
                                 });
                         }
                         ui.add_space(10.0);
@@ -596,8 +592,9 @@ impl ProfileEditor {
 
 /// 分区卡片：12px 圆角、卡片底色、左右 20px / 上下 `vpad` 内边距（0 表示由内容自定高度）。
 fn section_card(ui: &mut Ui, vpad: i8, add: impl FnOnce(&mut Ui)) {
+    let colors = theme::palette(ui.ctx());
     Frame::new()
-        .fill(Palette::BG_CARD)
+        .fill(colors.bg_card)
         .corner_radius(12.0)
         .inner_margin(Margin {
             left: 20,
@@ -611,13 +608,14 @@ fn section_card(ui: &mut Ui, vpad: i8, add: impl FnOnce(&mut Ui)) {
         });
 }
 
-/// 分区标题（白色 SemiBold 13.5）。
+/// 分区标题（SemiBold 13.5）。
 fn section_title(ui: &mut Ui, text: &str) {
-    ui.label(theme::semibold(text, 13.5, Palette::TEXT));
+    let colors = theme::palette(ui.ctx());
+    ui.label(theme::semibold(text, 13.5, colors.text));
 }
 
-/// 表单输入框：36px 高、10px 圆角、与卡片同底、1px #424558 描边、聚焦变 #2192F7。
-/// 占位符颜色来自全局 `weak_text_color`（#5B5E73），垂直居中、左内边距 10px。
+/// 表单输入框：36px 高、10px 圆角、与卡片同底、1px 描边、聚焦使用主题强调色。
+/// 占位符颜色来自全局 `weak_text_color`，垂直居中、左内边距 10px。
 pub(crate) fn text_field(
     ui: &mut Ui,
     icon: Option<fn(&Painter, Rect, Color32)>,
@@ -627,10 +625,11 @@ pub(crate) fn text_field(
     width: f32,
     height: f32,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let width = width.max(40.0);
     let vpad = ((height - 28.0) / 2.0).max(0.0) as i8;
     let frame = Frame::new()
-        .fill(Palette::BG_CARD)
+        .fill(colors.bg_card)
         .corner_radius(10.0)
         .inner_margin(Margin::symmetric(10, 0))
         .show(ui, |ui| {
@@ -641,7 +640,7 @@ pub(crate) fn text_field(
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if let Some(icon) = icon {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        icon(ui.painter(), r, Palette::TEXT_SUB);
+                        icon(ui.painter(), r, colors.text_sub);
                     }
                     ui.add(
                         TextEdit::singleline(value)
@@ -650,7 +649,7 @@ pub(crate) fn text_field(
                             .password(password)
                             .hint_text(RichText::new(hint).font(FontId::proportional(13.0)))
                             .font(FontId::proportional(13.0))
-                            .text_color(Palette::TEXT)
+                            .text_color(colors.text)
                             .desired_width(f32::INFINITY),
                     )
                 },
@@ -660,11 +659,11 @@ pub(crate) fn text_field(
     let rect = frame.response.rect;
     let edit_resp = frame.inner;
     let border = if edit_resp.has_focus() {
-        Palette::FOCUS
+        colors.focus
     } else if frame.response.hovered() {
-        Color32::from_rgb(0x56, 0x5A, 0x70)
+        colors.border_strong
     } else {
-        Palette::BORDER_INPUT
+        colors.border_input
     };
     ui.painter()
         .rect_stroke(rect, 10.0, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -680,11 +679,12 @@ fn group_field(
     existing: &[String],
     width: f32,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let width = width.max(40.0);
     let height: f32 = 36.0;
     let vpad = ((height - 28.0) / 2.0).max(0.0) as i8;
     let frame = Frame::new()
-        .fill(Palette::BG_CARD)
+        .fill(colors.bg_card)
         .corner_radius(10.0)
         .inner_margin(Margin::symmetric(10, 0))
         .show(ui, |ui| {
@@ -694,7 +694,7 @@ fn group_field(
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    icons::folder(ui.painter(), r, Palette::TEXT_SUB);
+                    icons::folder(ui.painter(), r, colors.text_sub);
                     let edit_w = (width - 20.0 - 14.0 - 8.0 - 16.0 - 8.0).max(20.0);
                     let edit = ui.add(
                         TextEdit::singleline(value)
@@ -705,23 +705,20 @@ fn group_field(
                                     .font(FontId::proportional(13.0)),
                             )
                             .font(FontId::proportional(13.0))
-                            .text_color(Palette::TEXT)
+                            .text_color(colors.text)
                             .desired_width(edit_w),
                     );
                     let (chev_rect, chev_resp) =
                         ui.allocate_exact_size(Vec2::new(16.0, 24.0), Sense::click());
                     let t = theme::anim(ui, "group_chev", chev_resp.hovered() || *open);
                     if t > 0.0 {
-                        ui.painter().rect_filled(
-                            chev_rect,
-                            5.0,
-                            Color32::from_white_alpha((t * 16.0) as u8),
-                        );
+                        ui.painter()
+                            .rect_filled(chev_rect, 5.0, colors.overlay((t * 16.0) as u8));
                     }
                     icons::chevron_down(
                         ui.painter(),
                         chev_rect.shrink(2.0),
-                        theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t),
+                        theme::lerp_color(colors.text_sub, colors.text, t),
                     );
                     if chev_resp.on_hover_text("选择已有分组").clicked() {
                         *open = !*open;
@@ -734,11 +731,11 @@ fn group_field(
     let rect = frame.response.rect;
     let edit_resp = frame.inner;
     let border = if edit_resp.has_focus() || *open {
-        Palette::FOCUS
+        colors.focus
     } else if frame.response.hovered() {
-        Color32::from_rgb(0x56, 0x5A, 0x70)
+        colors.border_strong
     } else {
-        Palette::BORDER_INPUT
+        colors.border_input
     };
     ui.painter()
         .rect_stroke(rect, 10.0, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -760,8 +757,8 @@ fn group_field(
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .frame(
             Frame::new()
-                .fill(Palette::BG_CARD)
-                .stroke(Stroke::new(1.0, Palette::BORDER_STRONG))
+                .fill(colors.bg_panel)
+                .stroke(Stroke::new(1.0, colors.border_strong))
                 .corner_radius(10.0)
                 .inner_margin(Margin::symmetric(6, 6)),
         )
@@ -793,7 +790,7 @@ fn group_field(
                 } else {
                     "没有匹配的分组，直接输入即可创建"
                 };
-                ui.label(RichText::new(hint).size(11.5).color(Palette::TEXT_SUB));
+                ui.label(RichText::new(hint).size(11.5).color(colors.text_sub));
                 ui.add_space(4.0);
             } else {
                 // 分组很多时限制列表高度并可滚动
@@ -819,12 +816,12 @@ fn group_field(
             ui.add_space(4.0);
             let (sep, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(sep, 0.0, Palette::BORDER);
+            ui.painter().rect_filled(sep, 0.0, colors.border);
             ui.add_space(4.0);
             ui.label(
                 RichText::new("输入 父/子 可创建嵌套分组")
                     .size(11.0)
-                    .color(Palette::TEXT_FAINT),
+                    .color(colors.text_faint),
             );
         });
     if close_after {
@@ -843,14 +840,15 @@ fn group_field(
 
 /// 分组下拉列表的一行：按层级缩进 + 文件夹图标 + 名称。
 fn group_row(ui: &mut Ui, depth: usize, label: &str, selected: bool, key: &str) -> Response {
+    let colors = theme::palette(ui.ctx());
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
     let t = theme::anim(ui, ("group_row", key), resp.hovered());
     let painter = ui.painter_at(rect);
     if selected {
-        painter.rect_filled(rect, 6.0, Palette::ACCENT_SOFT);
+        painter.rect_filled(rect, 6.0, colors.accent.gamma_multiply(0.20));
     } else if t > 0.0 {
-        painter.rect_filled(rect, 6.0, Color32::from_white_alpha((t * 12.0) as u8));
+        painter.rect_filled(rect, 6.0, colors.overlay((t * 12.0) as u8));
     }
     let indent = 8.0 + depth as f32 * 14.0;
     let icon_rect = Rect::from_center_size(
@@ -861,15 +859,15 @@ fn group_row(ui: &mut Ui, depth: usize, label: &str, selected: bool, key: &str) 
         &painter,
         icon_rect,
         if selected {
-            Palette::ACCENT_HOVER
+            colors.accent_hover
         } else {
-            Palette::TEXT_SUB
+            colors.text_sub
         },
     );
     let color = if selected {
-        Palette::ACCENT_HOVER
+        colors.accent_hover
     } else {
-        theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t)
+        theme::lerp_color(colors.text_dim, colors.text, t)
     };
     painter.text(
         Pos2::new(rect.min.x + indent + 14.0 + 8.0, rect.center().y),
@@ -895,9 +893,10 @@ fn elide_label(s: &str, max_chars: usize) -> String {
 
 /// SSH 端口输入框：80x28、8px 圆角，默认值 22 以占位符灰显示。
 fn port_field(ui: &mut Ui, value: &mut String, is_default: bool) -> Response {
+    let colors = theme::palette(ui.ctx());
     let width = 80.0;
     let frame = Frame::new()
-        .fill(Palette::BG_CARD)
+        .fill(colors.bg_card)
         .corner_radius(8.0)
         .inner_margin(Margin::symmetric(10, 0))
         .show(ui, |ui| {
@@ -911,9 +910,9 @@ fn port_field(ui: &mut Ui, value: &mut String, is_default: bool) -> Response {
                             .align(Align2::LEFT_CENTER)
                             .font(FontId::new(13.0, FontFamily::Monospace))
                             .text_color(if is_default {
-                                Palette::PLACEHOLDER
+                                colors.placeholder
                             } else {
-                                Palette::TEXT
+                                colors.text
                             })
                             .desired_width(f32::INFINITY),
                     )
@@ -924,11 +923,11 @@ fn port_field(ui: &mut Ui, value: &mut String, is_default: bool) -> Response {
     let rect = frame.response.rect;
     let edit_resp = frame.inner;
     let border = if edit_resp.has_focus() {
-        Palette::FOCUS
+        colors.focus
     } else if frame.response.hovered() {
-        Color32::from_rgb(0x56, 0x5A, 0x70)
+        colors.border_strong
     } else {
-        Palette::BORDER_INPUT
+        colors.border_input
     };
     ui.painter()
         .rect_stroke(rect, 8.0, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -936,22 +935,23 @@ fn port_field(ui: &mut Ui, value: &mut String, is_default: bool) -> Response {
 }
 
 fn color_row(ui: &mut Ui, color_index: &mut usize) {
+    let colors = theme::palette(ui.ctx());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         // 自动
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
         let selected = *color_index == 0;
         let painter = ui.painter();
-        painter.circle_filled(rect.center(), 9.0, Palette::BG_BTN_MUTED);
+        painter.circle_filled(rect.center(), 9.0, colors.bg_btn_muted);
         painter.circle_stroke(
             rect.center(),
             9.0,
             Stroke::new(
                 1.0,
                 if selected {
-                    Palette::TEXT
+                    colors.text
                 } else {
-                    Palette::BORDER_STRONG
+                    colors.border_strong
                 },
             ),
         );
@@ -960,7 +960,7 @@ fn color_row(ui: &mut Ui, color_index: &mut usize) {
             Align2::CENTER_CENTER,
             "A",
             theme::font_medium(9.0),
-            Palette::TEXT_DIM,
+            colors.text_dim,
         );
         if resp.on_hover_text("自动").clicked() {
             *color_index = 0;
@@ -970,7 +970,7 @@ fn color_row(ui: &mut Ui, color_index: &mut usize) {
             let sel = *color_index == i + 1;
             let p = ui.painter();
             if sel {
-                p.circle_stroke(r.center(), 10.5, Stroke::new(1.6, Palette::TEXT));
+                p.circle_stroke(r.center(), 10.5, Stroke::new(1.6, colors.text));
             }
             p.circle_filled(r.center(), 8.0, *color);
             if resp.clicked() {

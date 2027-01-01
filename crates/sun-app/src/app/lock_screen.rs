@@ -103,22 +103,23 @@ impl LockScreen {
         }
     }
 
-    fn notice(&self) -> (&'static str, Color32) {
+    fn notice(&self, colors: &theme::Palette) -> (&'static str, Color32) {
         if let Some(error) = self.form.error {
-            (error, Palette::RED)
+            (error, colors.red)
         } else if self.lock.temporary() {
-            ("锁定状态未能保存，仅本次运行有效", Palette::AMBER)
+            ("锁定状态未能保存，仅本次运行有效", colors.amber)
         } else if self.form.saved {
-            ("锁屏密码已保存", Palette::GREEN)
+            ("锁屏密码已保存", colors.green)
         } else if !self.lock.locked() {
-            ("密码仅用于本机，忘记后无法在应用内找回", Palette::TEXT_DIM)
+            ("密码仅用于本机，忘记后无法在应用内找回", colors.text_dim)
         } else {
-            ("", Palette::TEXT_DIM)
+            ("", colors.text_dim)
         }
     }
 
     fn fields(&mut self, ui: &mut Ui, preferences: bool) -> bool {
-        ui.visuals_mut().weak_text_color = Some(Palette::TEXT_DIM);
+        let colors = theme::palette(ui.ctx());
+        ui.visuals_mut().weak_text_color = Some(colors.text_dim);
         let changing = preferences && self.lock.configured();
         let unlock = self.lock.locked();
         let mut focus = std::mem::take(&mut self.form.focus);
@@ -168,6 +169,7 @@ impl LockScreen {
     }
 
     pub(super) fn preferences(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         management::caption(
             ui,
             "点击顶栏的锁或使用快捷键锁定所有窗口。锁定后重新启动仍需验证密码。",
@@ -179,7 +181,7 @@ impl LockScreen {
             } else {
                 "设置密码"
             };
-            ui.label(theme::semibold(label, 13., Palette::TEXT));
+            ui.label(theme::semibold(label, 13., colors.text));
             let enter = self.fields(ui, true);
             #[cfg(target_os = "macos")]
             {
@@ -191,7 +193,7 @@ impl LockScreen {
             let save = ui
                 .horizontal_wrapped(|ui| {
                     let save = self.submit_button(ui, label, 120.);
-                    let (notice, color) = self.notice();
+                    let (notice, color) = self.notice(colors);
                     ui.label(theme::medium(notice, 12., color));
                     save
                 })
@@ -205,18 +207,23 @@ impl LockScreen {
 }
 
 fn password_field(ui: &mut Ui, hint: &'static str, value: &mut String, focus: bool) -> Response {
+    let colors = theme::palette(ui.ctx());
     let id = ui.make_persistent_id(hint);
     let mut output = egui::TextEdit::singleline(value)
         .id(id)
         .frame(
             Frame::new()
-                .fill(Color32::from_black_alpha(68))
+                .fill(if colors.dark {
+                    Color32::from_black_alpha(68)
+                } else {
+                    colors.bg_input
+                })
                 .corner_radius(9.)
                 .inner_margin(Margin::symmetric(13, 10)),
         )
         .align(Align2::LEFT_CENTER)
         .password(true)
-        .hint_text(theme::medium(hint, 13., Palette::TEXT_DIM))
+        .hint_text(theme::medium(hint, 13., colors.text_dim))
         .font(FontId::proportional(14.))
         .desired_width(f32::INFINITY)
         .show(ui);
@@ -227,9 +234,9 @@ fn password_field(ui: &mut Ui, hint: &'static str, value: &mut String, focus: bo
         response.request_focus();
     }
     let stroke = if response.has_focus() {
-        Palette::ACCENT_HOVER
+        colors.accent_hover
     } else {
-        Color32::from_white_alpha(38)
+        colors.overlay(38)
     };
     ui.painter().rect_stroke(
         response.rect,
@@ -339,7 +346,7 @@ impl LockScreen {
                 self.fields(ui, false)
             })
             .inner;
-        let (notice, color) = self.notice();
+        let (notice, color) = self.notice(&theme::LOCK_SCREEN);
         ui.painter().text(
             Pos2::new(rect.center().x, inner.bottom() - 59.),
             Align2::CENTER_CENTER,
@@ -380,6 +387,8 @@ impl LockScreen {
 }
 
 pub(super) fn locked_window(ui: &mut Ui, setup: bool) {
+    // 独立终端也可以在主窗口开始绘制之后发起锁屏。
+    theme::LOCK_SCREEN.apply(ui);
     egui::CentralPanel::no_frame().show(ui, |ui| {
         glass::background(ui, View::Terminal);
         let card = Rect::from_center_size(ui.max_rect().center(), Vec2::new(308., 218.));
@@ -413,6 +422,26 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn lock_screen_stays_dark_and_restores_the_selected_light_theme() {
+        let mut app = test_app();
+        app.app_theme = AppTheme::ModernLight;
+        render(&mut app, vec![]);
+        assert!(!app.ctx.global_style().visuals.dark_mode);
+        app.lock_app();
+        render(&mut app, vec![]);
+        assert!(app.ctx.global_style().visuals.dark_mode);
+        assert_eq!(theme::palette(&app.ctx).accent, theme::LOCK_SCREEN.accent);
+        render(&mut app, vec![press(Key::Escape)]);
+        render(&mut app, vec![]);
+        assert_eq!(app.app_theme, AppTheme::ModernLight);
+        assert!(!app.ctx.global_style().visuals.dark_mode);
+        assert_eq!(
+            theme::palette(&app.ctx).bg_window,
+            app.app_theme.palette().bg_window
+        );
     }
 
     #[test]

@@ -47,6 +47,7 @@ impl SunApp {
     }
 
     pub(super) fn desktop_windows(&mut self, ctx: &egui::Context) {
+        let colors = theme::palette(ctx);
         if !self.tabs.iter().any(|t| t.detached) {
             return;
         }
@@ -97,7 +98,7 @@ impl SunApp {
                 }
                 self.mcp_pause_banner(ui);
                 egui::CentralPanel::no_frame()
-                    .frame(Frame::new().fill(Palette::BG_WINDOW))
+                    .frame(Frame::new().fill(colors.bg_window))
                     .show(ui, |ui| {
                         action = self.terminal_pane(ui, i, child.input(|i| i.focused));
                     });

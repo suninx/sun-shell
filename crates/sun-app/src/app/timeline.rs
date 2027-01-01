@@ -96,6 +96,7 @@ fn report(conn: u64, name: &str, steps: &[Step]) -> Value {
 
 impl SunApp {
     pub(super) fn timeline_ui(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         mcp_tab_content(ui, "timeline_scroll", |ui| {
             mcp_section_header(ui, "任务时间线");
             ui.add_space(12.0);
@@ -107,7 +108,7 @@ impl SunApp {
             let groups = group_entries(&self.telemetry.snapshot().2, &self.jobs);
             if groups.is_empty() {
                 Frame::new()
-                    .fill(Palette::BG_CARD)
+                    .fill(colors.bg_card)
                     .corner_radius(8.0)
                     .inner_margin(Margin::symmetric(14, 12))
                     .show(ui, |ui| {
@@ -117,7 +118,7 @@ impl SunApp {
                             ui.label(
                                 RichText::new("尚无任务")
                                     .font(theme::font_semibold(13.0))
-                                    .color(Palette::TEXT),
+                                    .color(colors.text),
                             );
                             ui.add_space(4.0);
                             mcp_caption(
@@ -138,7 +139,7 @@ impl SunApp {
                 }
                 ui.push_id((conn, &name), |ui| {
                     Frame::new()
-                        .fill(Palette::BG_CARD)
+                        .fill(colors.bg_card)
                         .corner_radius(8.0)
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
@@ -149,9 +150,9 @@ impl SunApp {
                                     RichText::new(format!("{done}/{total} 步已结束"))
                                         .size(12.0)
                                         .color(if running {
-                                            Palette::AMBER
+                                            colors.amber
                                         } else {
-                                            Palette::TEXT_SUB
+                                            colors.text_sub
                                         }),
                                 );
                                 if small_button(ui, "导出 JSON", true).clicked() {
@@ -177,7 +178,7 @@ impl SunApp {
                                         step.time, step.tool, step.status, step.duration_ms
                                     ))
                                     .size(12.0)
-                                    .color(Palette::TEXT_SUB),
+                                    .color(colors.text_sub),
                                 )
                                 .id_salt(i)
                                 .show(ui, |ui| {
@@ -199,7 +200,7 @@ impl SunApp {
                                         });
                                     }
                                     Frame::new()
-                                        .fill(Palette::BG_INPUT)
+                                        .fill(colors.bg_input)
                                         .corner_radius(7.0)
                                         .inner_margin(Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
@@ -210,7 +211,7 @@ impl SunApp {
                                                         .unwrap_or_default(),
                                                 ))
                                                 .font(FontId::monospace(11.5))
-                                                .color(Palette::TEXT_SUB),
+                                                .color(colors.text_sub),
                                             );
                                         });
                                 });

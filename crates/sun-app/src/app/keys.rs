@@ -58,6 +58,7 @@ fn link_menu(ui: &mut Ui, path: &std::path::Path, profiles: &[Profile]) -> Optio
 
 impl SunApp {
     pub(super) fn keychain_page(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let Some(dir) = dirs::home_dir().map(|p| p.join(".ssh")) else {
             management::empty(
                 ui,
@@ -134,7 +135,7 @@ impl SunApp {
             let keys = match &page.cache {
                 Some(Ok(keys)) => keys,
                 Some(Err(e)) => {
-                    ui.colored_label(Palette::RED, format!("读取失败 · {e}"));
+                    ui.colored_label(colors.red, format!("读取失败 · {e}"));
                     return;
                 }
                 None => return,
@@ -151,9 +152,16 @@ impl SunApp {
             management::grid(ui, keys, |ui, key| {
                 ui.push_id(&key.name, |ui| {
                     let (kind, color) = if key.private.is_some() {
-                        ("密钥对", Palette::ACCENT)
+                        ("密钥对", colors.accent)
                     } else {
-                        ("仅公钥", Palette::BG_SEARCH)
+                        (
+                            "仅公钥",
+                            if colors.dark {
+                                colors.border_strong
+                            } else {
+                                colors.text_sub
+                            },
+                        )
                     };
                     let algorithm = key.public.split_whitespace().next().unwrap_or_default();
                     management::entry(
@@ -161,7 +169,7 @@ impl SunApp {
                         icons::key,
                         color,
                         &key.name,
-                        theme::medium(format!("{kind} · {algorithm}"), 11.5, Palette::TEXT_SUB),
+                        theme::medium(format!("{kind} · {algorithm}"), 11.5, colors.text_sub),
                         Some(&key.fingerprint),
                         |ui| {
                             if let Some(path) = &key.private {
@@ -192,13 +200,13 @@ impl SunApp {
                 management::caption(ui, "保存到 ~/.ssh，保留源文件和已有密钥");
                 ui.add_space(6.0);
                 let width = ui.available_width();
-                ui.visuals_mut().weak_text_color = Some(Palette::TEXT_SUB);
+                ui.visuals_mut().weak_text_color = Some(colors.text_sub);
                 if let Some(path) = &draft.source {
                     ui.add(
                         egui::Label::new(theme::medium(
                             path.display().to_string(),
                             12.0,
-                            Palette::TEXT_DIM,
+                            colors.text_dim,
                         ))
                         .truncate(),
                     );

@@ -76,11 +76,12 @@ fn read_local_dir(dir: &Path, out: &mut Vec<LocalEntry>) -> io::Result<()> {
 }
 
 pub(super) fn empty_view(ui: &mut Ui, error: Option<&io::Error>) -> Option<Action> {
+    let colors = theme::palette(ui.ctx());
     let mut action = None;
     ui.with_layout(Layout::top_down(Align::Center), |ui| {
         let Some(error) = error else {
             ui.add_space(18.);
-            ui.label(theme::medium("空目录", 12., Palette::TEXT_FAINT));
+            ui.label(theme::medium("空目录", 12., colors.text_faint));
             return;
         };
         let denied = error.kind() == ErrorKind::PermissionDenied;
@@ -88,27 +89,27 @@ pub(super) fn empty_view(ui: &mut Ui, error: Option<&io::Error>) -> Option<Actio
         ui.add_space(((ui.available_height() - 154.) * 0.36).max(0.));
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.), Sense::hover());
         let title = if denied {
-            icons::lock(ui.painter(), rect, Palette::AMBER);
+            icons::lock(ui.painter(), rect, colors.amber);
             "无权读取此文件夹"
         } else {
-            icons::folder(ui.painter(), rect, Palette::TEXT_SUB);
+            icons::folder(ui.painter(), rect, colors.text_sub);
             "无法读取本地文件夹"
         };
-        ui.label(theme::semibold(title, 15., Palette::TEXT))
+        ui.label(theme::semibold(title, 15., colors.text))
             .on_hover_text(error.to_string());
         if cfg!(target_os = "macos") && denied {
             ui.label(theme::medium(
                 "请在系统对话框中重新选择此文件夹。",
                 12.5,
-                Palette::TEXT_DIM,
+                colors.text_dim,
             ));
             ui.label(theme::medium(
                 "若仍无法访问，请检查「隐私与安全性」中的「文件与文件夹」。",
                 12.,
-                Palette::TEXT_SUB,
+                colors.text_sub,
             ));
         } else {
-            ui.label(theme::medium(error.to_string(), 12.5, Palette::TEXT_DIM));
+            ui.label(theme::medium(error.to_string(), 12.5, colors.text_dim));
         }
         ui.add_space(6.);
         ui.allocate_ui_with_layout(

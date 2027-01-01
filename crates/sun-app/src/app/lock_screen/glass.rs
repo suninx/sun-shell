@@ -140,7 +140,7 @@ pub(super) fn panel(ui: &Ui, rect: Rect, title: &str, subtitle: &str) {
         Align2::CENTER_CENTER,
         title,
         theme::font_semibold(21.),
-        Palette::TEXT,
+        theme::LOCK_SCREEN.text,
     );
     painter.text(
         center + Vec2::new(0., 139.),

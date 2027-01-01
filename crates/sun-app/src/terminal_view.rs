@@ -10,7 +10,7 @@ use sun_core::term::Terminal;
 use tokio::sync::mpsc::UnboundedSender;
 use vt100::Color as VtColor;
 
-use crate::theme::{self, Palette, TermTheme};
+use crate::theme::{self, TermTheme};
 
 const PAD: f32 = 8.0;
 const MIN_FONT_SIZE: f32 = 9.0;
@@ -366,7 +366,7 @@ impl TerminalView {
             painter.rect_stroke(
                 badge,
                 6.0,
-                Stroke::new(1.0, Palette::BORDER_STRONG),
+                Stroke::new(1.0, Color32::from_rgb(0x46, 0x4A, 0x60)),
                 StrokeKind::Inside,
             );
             painter.galley(badge.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);

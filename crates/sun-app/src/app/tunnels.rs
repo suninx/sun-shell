@@ -38,6 +38,7 @@ impl Forwards {
     }
 
     fn form(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         management::card(ui, |ui| {
             ui.horizontal(|ui| {
                 for (n, label) in ["本地转发", "远程转发", "动态 SOCKS5"]
@@ -50,7 +51,7 @@ impl Forwards {
                 }
             });
             ui.add_space(4.0);
-            ui.visuals_mut().weak_text_color = Some(Palette::TEXT_SUB);
+            ui.visuals_mut().weak_text_color = Some(colors.text_sub);
             ui.horizontal(|ui| {
                 let remote = self.mode == 1;
                 ui.label(theme::medium(
@@ -60,7 +61,7 @@ impl Forwards {
                         "本地监听"
                     },
                     12.5,
-                    Palette::TEXT_DIM,
+                    colors.text_dim,
                 ));
                 text_field(ui, None, &mut self.port, "端口", false, 92.0, 34.0);
                 if self.mode != 2 {
@@ -72,7 +73,7 @@ impl Forwards {
                             "远程目标"
                         },
                         12.5,
-                        Palette::TEXT_DIM,
+                        colors.text_dim,
                     ));
                     let width = (ui.available_width() - 230.0).clamp(120.0, 360.0);
                     text_field(ui, None, &mut self.host, "主机名或 IP", false, width, 34.0);
@@ -105,13 +106,14 @@ impl Forwards {
 
 impl SunApp {
     pub(super) fn tunnels_page(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let available = |t: &Tab| t.handle.is_some() || !t.forwards.records.is_empty();
         let mut selected = self
             .active
             .filter(|&i| self.tabs.get(i).is_some_and(available))
             .or_else(|| self.tabs.iter().position(available));
         management::toolbar(ui, |ui| {
-            ui.label(theme::medium("SSH 会话", 12.5, Palette::TEXT_DIM));
+            ui.label(theme::medium("SSH 会话", 12.5, colors.text_dim));
             let Some(index) = selected.as_mut() else {
                 management::caption(ui, "未连接");
                 return;
@@ -125,7 +127,7 @@ impl SunApp {
                 )
             };
             let width = (ui.available_width() * 0.6).min(480.0);
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = Palette::BG_SEARCH;
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = colors.bg_search;
             egui::ComboBox::from_id_salt("tunnel_session")
                 .width(width)
                 .truncate()
@@ -164,7 +166,7 @@ impl SunApp {
             if connected {
                 f.form(ui);
             } else {
-                ui.colored_label(Palette::AMBER, "会话已断开，请重新连接后再创建或启动规则。");
+                ui.colored_label(colors.amber, "会话已断开，请重新连接后再创建或启动规则。");
             }
             if f.records.is_empty() {
                 management::empty(
@@ -177,7 +179,7 @@ impl SunApp {
                 return;
             }
             ui.add_space(14.0);
-            ui.label(theme::semibold("转发规则", 13.0, Palette::TEXT));
+            ui.label(theme::semibold("转发规则", 13.0, colors.text));
             ui.add_space(6.0);
             ui.spacing_mut().item_spacing.y = 12.0;
             let mut remove = None;
@@ -192,16 +194,16 @@ impl SunApp {
                     .as_ref()
                     .map_or_else(|| "未启动".into(), Tunnel::status);
                 let color = match status.as_str() {
-                    "运行中" => Palette::GREEN,
-                    "正在启动" => Palette::AMBER,
-                    "未启动" | "已停止" => Palette::TEXT_SUB,
-                    _ => Palette::RED,
+                    "运行中" => colors.green,
+                    "正在启动" => colors.amber,
+                    "未启动" | "已停止" => colors.text_sub,
+                    _ => colors.red,
                 };
                 ui.push_id(i, |ui| {
                     management::entry(
                         ui,
                         icons::port_forward,
-                        Palette::ACCENT,
+                        colors.accent,
                         &title,
                         theme::medium(status, 12.0, color),
                         None,

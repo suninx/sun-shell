@@ -236,6 +236,7 @@ impl SunApp {
     }
 }
 fn grant_row(ui: &mut Ui, key: &str, grant: &mut ClientGrant) -> bool {
+    let colors = theme::palette(ui.ctx());
     let mut remove = false;
     ui.push_id(key, |ui| {
         let until = chrono::DateTime::from_timestamp(grant.expires, 0)
@@ -247,7 +248,7 @@ fn grant_row(ui: &mut Ui, key: &str, grant: &mut ClientGrant) -> bool {
             })
             .unwrap_or_else(|| "长期".into());
         Frame::new()
-            .fill(Palette::BG_CARD)
+            .fill(colors.bg_card)
             .corner_radius(8.0)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
@@ -255,7 +256,7 @@ fn grant_row(ui: &mut Ui, key: &str, grant: &mut ClientGrant) -> bool {
                     ui.label(
                         RichText::new(format!("到期 {until}"))
                             .size(12.0)
-                            .color(Palette::TEXT_FAINT),
+                            .color(colors.text_faint),
                     );
                     remove = small_button(ui, "撤销", true).clicked();
                 });

@@ -163,6 +163,7 @@ impl Queue {
         };
     }
     fn reports(&mut self, ui: &Ui) {
+        let colors = theme::palette(ui.ctx());
         for j in &mut self.jobs {
             if !j.details {
                 continue;
@@ -178,7 +179,7 @@ impl Queue {
                             .max_height(240.)
                             .show(ui, |ui| {
                                 for message in &report.failures {
-                                    ui.colored_label(Palette::RED, message);
+                                    ui.colored_label(colors.red, message);
                                 }
                                 for path in &report.skipped {
                                     ui.label(format!("已跳过 · {path}"));
@@ -230,6 +231,7 @@ fn checkpoint_path(p: &Profile, cmd: &SftpCommand) -> std::path::PathBuf {
 
 impl SftpSession {
     pub(super) fn advance_transfers(&mut self, ctx: &egui::Context) {
+        let colors = theme::palette(ctx);
         if self.status != TabStatus::Connected {
             if self.status != TabStatus::Connecting {
                 for j in self.transfers.jobs.iter_mut().filter(|j| j.active()) {
@@ -299,7 +301,7 @@ impl SftpSession {
                                     ui.label(path);
                                 }
                                 for message in &plan.failures {
-                                    ui.colored_label(Palette::RED, message);
+                                    ui.colored_label(colors.red, message);
                                 }
                             });
                         ui.horizontal(|ui| {
@@ -386,6 +388,7 @@ impl Queue {
 
 impl SunApp {
     pub(super) fn file_drop(&mut self, ui: &mut Ui, rect: Rect) {
+        let colors = theme::palette(ui.ctx());
         let (hover, pos, paths) = ui.input_mut(|i| {
             (
                 !i.raw.hovered_files.is_empty(),
@@ -412,11 +415,11 @@ impl SunApp {
                 None => "请先连接 SFTP 并等候目录加载".into(),
             };
             let paint = ui.painter_at(rect);
-            paint.rect_filled(rect, 8., Palette::BG_PANEL.gamma_multiply(0.92));
+            paint.rect_filled(rect, 8., colors.bg_panel.gamma_multiply(0.92));
             paint.rect_stroke(
                 rect.shrink(3.),
                 8.,
-                Stroke::new(2., Palette::CYAN),
+                Stroke::new(2., colors.cyan),
                 StrokeKind::Inside,
             );
             paint.text(
@@ -424,7 +427,7 @@ impl SunApp {
                 Align2::CENTER_CENTER,
                 hint,
                 FontId::proportional(16.),
-                Palette::TEXT,
+                colors.text,
             );
         }
         let dropped_inside = !paths.is_empty() && !blocked && inside;

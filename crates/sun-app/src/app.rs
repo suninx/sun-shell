@@ -1,4 +1,4 @@
-//! Sun Shell 主应用：深色暗蓝灰桌面界面。
+//! Sun Shell 主应用。
 //!
 //! 布局：顶部栏 / 左侧主机列表 / 中央标签页 + 终端 / 右侧 SFTP 面板 / 弹窗。
 
@@ -37,7 +37,7 @@ use crate::icons;
 use crate::profile_editor::{EditorAction, ProfileEditor};
 use crate::sftp_panel::{Selection, SftpPanel};
 use crate::terminal_view::TerminalView;
-use crate::theme::{self, Palette, TERM_THEMES};
+use crate::theme::{self, AppTheme, TERM_THEMES};
 
 mod approvals;
 mod diagnostics;
@@ -158,6 +158,7 @@ struct SftpSession {
 
 impl SftpSession {
     fn tree_modal(&mut self, ctx: &egui::Context) {
+        let colors = theme::palette(ctx);
         if let Some(error) = self.panel.tree_error.take() {
             let modal = egui::Modal::new(Id::unique(("tree_failed", self.id))).show(ctx, |ui| {
                 ui.set_width(480.);
@@ -189,7 +190,7 @@ impl SftpSession {
                 ui.label(self.profile.display_target());
                 ui.strong(plan.root());
                 ui.colored_label(
-                    Palette::RED,
+                    colors.red,
                     "包含以下全部子目录和文件，符号链接只删除链接本身。",
                 );
                 egui::ScrollArea::vertical()
@@ -506,6 +507,7 @@ pub struct SunApp {
     control: Option<ControlServer>,
     view: View,
     host_group_filter: Option<String>,
+    app_theme: AppTheme,
     terminal_theme: usize,
     terminal_font_size: f32,
     terminal_ligatures: bool,
@@ -924,6 +926,7 @@ impl SunApp {
             control: None,
             view: View::Hosts,
             host_group_filter: None,
+            app_theme: AppTheme::default(),
             terminal_theme: 0,
             terminal_font_size: 14.0,
             terminal_ligatures: false,
@@ -1466,6 +1469,7 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let mut goto_view: Option<View> = None;
         let mut activate: Option<usize> = None;
         let mut close: Option<usize> = None;
@@ -1476,21 +1480,7 @@ impl SunApp {
         let mut lock = false;
         let mut screenshot = false;
 
-        // 空白区域可拖动窗口、双击切换最大化（macOS 全尺寸内容视图下的自绘顶栏）。
-        let bar_rect = ui.max_rect();
-        let drag_resp = ui.interact(
-            bar_rect,
-            ui.scope_id().with("topbar_drag"),
-            Sense::click_and_drag(),
-        );
-        if drag_resp.drag_started() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        if drag_resp.double_clicked() {
-            let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-        }
+        window_drag_area(ui, ui.max_rect());
 
         let view = self.view;
         let active = self.active;
@@ -1530,8 +1520,7 @@ impl SunApp {
             // 分隔线
             ui.add_space(4.0);
             let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
-            ui.painter()
-                .rect_filled(sep, 0.0, Color32::from_white_alpha(24));
+            ui.painter().rect_filled(sep, 0.0, colors.overlay(24));
             ui.add_space(4.0);
 
             // 右侧：会话操作 + 外观面板折叠按钮
@@ -1569,7 +1558,7 @@ impl SunApp {
                             icons::power(
                                 ui.painter(),
                                 rect.shrink(6.0),
-                                Palette::TEXT_FAINT.gamma_multiply(0.45),
+                                colors.text_faint.gamma_multiply(0.45),
                             );
                             resp.on_hover_text("连接已断开");
                         }
@@ -1641,16 +1630,13 @@ impl SunApp {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                     let t = theme::anim(ui, "top_new_btn", resp.hovered());
                     if t > 0.0 {
-                        ui.painter().rect_filled(
-                            rect,
-                            6.0,
-                            Color32::from_white_alpha((t * 18.0) as u8),
-                        );
+                        ui.painter()
+                            .rect_filled(rect, 6.0, colors.overlay((t * 18.0) as u8));
                     }
                     icons::plus(
                         ui.painter(),
                         rect.shrink(8.0),
-                        theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t),
+                        theme::lerp_color(colors.text_dim, colors.text, t),
                     );
                     if resp.on_hover_text("新建连接").clicked() {
                         new_clicked = true;
@@ -1769,25 +1755,26 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn hosts_page(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         if let Some(error) = self.store.load_error() {
-            ui.colored_label(Palette::RED, error);
+            ui.colored_label(colors.red, error);
         }
         let mut new_clicked = false;
         let mut quick_connect: Option<String> = None;
 
         // ---------- 头部色带：搜索框 + 工具栏（与侧栏同色） ----------
         Frame::new()
-            .fill(Palette::BG_SIDEBAR)
+            .fill(colors.bg_sidebar)
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
-                // 搜索 / 快速连接（36px 高、左右内边距 10、占位符 13px #8E91A5）
+                // 搜索 / 快速连接（36px 高、左右内边距 10、占位符 13px）
                 let search_w = ui.available_width();
                 let can_connect = !self.sidebar_search.trim().is_empty();
                 let btn_w = 68.0;
                 Frame::new()
-                    .fill(Palette::BG_SEARCH)
+                    .fill(colors.bg_search)
                     .corner_radius(8.0)
                     .inner_margin(Margin::symmetric(10, 0))
                     .show(ui, |ui| {
@@ -1796,8 +1783,8 @@ impl SunApp {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                // 搜索框占位符比抽屉输入框更亮（浅色底上 #8E91A5）
-                                ui.visuals_mut().weak_text_color = Some(Palette::PLACEHOLDER_LIGHT);
+                                // 搜索框和抽屉输入框使用不同的底色与占位符颜色
+                                ui.visuals_mut().weak_text_color = Some(colors.search_placeholder);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.sidebar_search)
                                         .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
@@ -1806,7 +1793,7 @@ impl SunApp {
                                                 .font(FontId::proportional(13.0)),
                                         )
                                         .font(FontId::proportional(13.0))
-                                        .text_color(Palette::TEXT)
+                                        .text_color(colors.text)
                                         .desired_width(search_w - 20.0 - btn_w - 8.0),
                                 );
                                 let kind = if can_connect {
@@ -1837,7 +1824,7 @@ impl SunApp {
                             ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
                         let t = theme::anim(ui, "new_host_yellow", resp.hovered());
                         let fill = theme::lerp_color(
-                            Palette::YELLOW,
+                            theme::SUN_YELLOW,
                             Color32::from_rgb(0xFF, 0xDC, 0x4D),
                             t,
                         );
@@ -1865,7 +1852,7 @@ impl SunApp {
                                 groups
                             ))
                             .size(11.5)
-                            .color(Palette::TEXT_SUB),
+                            .color(colors.text_sub),
                         );
                     });
                 });
@@ -1980,18 +1967,18 @@ impl SunApp {
                                     ui.painter(),
                                     rect.center(),
                                     17.0,
-                                    Palette::AMBER,
-                                    Palette::AMBER.gamma_multiply(0.85),
+                                    colors.amber,
+                                    colors.amber.gamma_multiply(0.85),
                                 );
                                 ui.add_space(12.0);
-                                ui.label(theme::semibold("还没有保存的主机", 16.0, Palette::TEXT));
+                                ui.label(theme::semibold("还没有保存的主机", 16.0, colors.text));
                                 ui.add_space(4.0);
                                 ui.label(
                                     RichText::new(
                                         "点击「新建主机」添加第一台服务器，或在搜索框输入 ssh user@hostname 快速连接",
                                     )
                                     .size(12.5)
-                                    .color(Palette::TEXT_SUB),
+                                    .color(colors.text_sub),
                                 );
                                 ui.add_space(16.0);
                                 if action_button(ui, "新建连接", 112.0, 34.0, ActionKind::Primary).clicked() {
@@ -2010,12 +1997,12 @@ impl SunApp {
                         if !shown_groups.is_empty() {
                             ui.horizontal(|ui| {
                                 let title = if group_filter.is_some() { "子分组" } else { "分组" };
-                                ui.label(theme::semibold(title, 13.0, Palette::TEXT));
+                                ui.label(theme::semibold(title, 13.0, colors.text));
                                 ui.add_space(2.0);
                                 ui.label(
                                     RichText::new(format!("{}", shown_groups.len()))
                                         .size(11.5)
-                                        .color(Palette::TEXT_FAINT),
+                                        .color(colors.text_faint),
                                 );
                             });
                             ui.add_space(8.0);
@@ -2048,12 +2035,12 @@ impl SunApp {
 
                         // 主机卡片
                         ui.horizontal(|ui| {
-                            ui.label(theme::semibold("主机", 13.0, Palette::TEXT));
+                            ui.label(theme::semibold("主机", 13.0, colors.text));
                             ui.add_space(2.0);
                             ui.label(
                                 RichText::new(format!("{}", visible.len()))
                                     .size(11.5)
-                                    .color(Palette::TEXT_FAINT),
+                                    .color(colors.text_faint),
                             );
                             if let Some(g) = &group_filter {
                                 ui.add_space(6.0);
@@ -2061,13 +2048,13 @@ impl SunApp {
                                 let w = text_width_est(&label, 11.0) + 30.0;
                                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
                                 let painter = ui.painter();
-                                painter.rect_filled(rect, 6.0, Palette::ACCENT_SOFT);
+                                painter.rect_filled(rect, 6.0, colors.accent.gamma_multiply(0.20));
                                 painter.text(
                                     Pos2::new(rect.min.x + 8.0, rect.center().y),
                                     Align2::LEFT_CENTER,
                                     label,
                                     theme::font_medium(11.0),
-                                    Palette::ACCENT_HOVER,
+                                    colors.accent_hover,
                                 );
                                 icons::close(
                                     painter,
@@ -2075,7 +2062,7 @@ impl SunApp {
                                         Pos2::new(rect.max.x - 10.0, rect.center().y),
                                         Vec2::splat(9.0),
                                     ),
-                                    Palette::ACCENT_HOVER,
+                                    colors.accent_hover,
                                 );
                                 if resp.on_hover_text("清除筛选").clicked() {
                                     new_group_filter = Some(None);
@@ -2087,7 +2074,7 @@ impl SunApp {
                         if visible.is_empty() {
                             ui.add_space(24.0);
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("没有匹配的主机").size(12.5).color(Palette::TEXT_FAINT));
+                                ui.label(RichText::new("没有匹配的主机").size(12.5).color(colors.text_faint));
                             });
                             return;
                         }
@@ -2159,6 +2146,7 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn terminal_page(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let Some(active) = self.active.filter(|i| *i < self.tabs.len()) else {
             self.view = View::Hosts;
             return;
@@ -2183,7 +2171,7 @@ impl SunApp {
                 .show_separator_line(true)
                 .frame(
                     Frame::new()
-                        .fill(Palette::BG_PANEL)
+                        .fill(colors.bg_panel)
                         .inner_margin(Margin::symmetric(12, 12)),
                 )
                 .show(ui, |ui| self.terminal_settings_ui(ui));
@@ -2198,6 +2186,7 @@ impl SunApp {
         active: usize,
         allow_input: bool,
     ) -> terminal_bar::PaneAction {
+        let colors = theme::palette(ui.ctx());
         #[cfg(target_os = "macos")]
         if allow_input {
             self.menu_paste(ui.ctx(), active);
@@ -2215,15 +2204,15 @@ impl SunApp {
 
             ui.push_id(tab.id, |ui| {
                 if connected && tab.profile.forward_x11 {
-                    ui.colored_label(Palette::AMBER, "X11 转发已启用");
+                    ui.colored_label(colors.amber, "X11 转发已启用");
                 }
                 if !tab.local {
                     if let TabStatus::Failed(msg) = &tab.status {
-                        ui.colored_label(Palette::RED, msg);
+                        ui.colored_label(colors.red, msg);
                     }
                 }
                 if connected && tab.profile.forward_agent {
-                    ui.colored_label(Palette::AMBER, "SSH Agent 转发已启用");
+                    ui.colored_label(colors.amber, "SSH Agent 转发已启用");
                 }
                 if tab.local {
                     if let TabStatus::Closed(msg) | TabStatus::Failed(msg) = &tab.status {
@@ -2253,9 +2242,9 @@ impl SunApp {
                 let time = ui.ctx().input(|i| i.time);
                 let pulse = ((time * 3.2).sin() * 0.5 + 0.5) as f32;
                 let base_color = if tab.mcp_brave || self.mcp_settings.brave_mode {
-                    Palette::AMBER
+                    colors.amber
                 } else {
-                    theme::lerp_color(Palette::ACCENT, Palette::CYAN, pulse)
+                    theme::lerp_color(colors.accent, colors.cyan, pulse)
                 };
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
@@ -2308,14 +2297,14 @@ impl SunApp {
     }
 
     fn font_controls(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         // 字号（− 14 + 步进器）
         ui.horizontal(|ui| {
-            ui.label(RichText::new("字号").size(12.5).color(Palette::TEXT_SUB));
+            ui.label(RichText::new("字号").size(12.5).color(colors.text_sub));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let w = 96.0;
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 7.0, Color32::from_rgb(0x23, 0x27, 0x3A));
+                ui.painter().rect_filled(rect, 7.0, colors.bg_card);
                 let seg = w / 3.0;
                 let minus_rect = Rect::from_min_size(rect.min, Vec2::new(seg, rect.height()));
                 let plus_rect = Rect::from_min_size(
@@ -2325,40 +2314,34 @@ impl SunApp {
                 let minus = ui.interact(minus_rect, ui.scope_id().with("fs_minus"), Sense::click());
                 let plus = ui.interact(plus_rect, ui.scope_id().with("fs_plus"), Sense::click());
                 if minus.hovered() {
-                    ui.painter().rect_filled(
-                        minus_rect.shrink(2.0),
-                        5.0,
-                        Color32::from_white_alpha(14),
-                    );
+                    ui.painter()
+                        .rect_filled(minus_rect.shrink(2.0), 5.0, colors.overlay(14));
                 }
                 if plus.hovered() {
-                    ui.painter().rect_filled(
-                        plus_rect.shrink(2.0),
-                        5.0,
-                        Color32::from_white_alpha(14),
-                    );
+                    ui.painter()
+                        .rect_filled(plus_rect.shrink(2.0), 5.0, colors.overlay(14));
                 }
                 let painter = ui.painter();
                 let c = minus_rect.center();
                 painter.line_segment(
                     [Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)],
-                    Stroke::new(1.6, Palette::TEXT_DIM),
+                    Stroke::new(1.6, colors.text_dim),
                 );
                 let c = plus_rect.center();
                 painter.line_segment(
                     [Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)],
-                    Stroke::new(1.6, Palette::TEXT_DIM),
+                    Stroke::new(1.6, colors.text_dim),
                 );
                 painter.line_segment(
                     [Pos2::new(c.x, c.y - 4.5), Pos2::new(c.x, c.y + 4.5)],
-                    Stroke::new(1.6, Palette::TEXT_DIM),
+                    Stroke::new(1.6, colors.text_dim),
                 );
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     format!("{:.0}", self.terminal_font_size),
                     theme::font_medium(12.5),
-                    Palette::TEXT,
+                    colors.text,
                 );
                 if minus.clicked() {
                     self.terminal_font_size = (self.terminal_font_size - 1.0).max(9.0);
@@ -2387,26 +2370,24 @@ impl SunApp {
 
     /// 终端外观抽屉：字号、连字和主题列表。
     fn terminal_settings_ui(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         // 标题
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            icons::palette(ui.painter(), rect, Palette::TEXT_DIM);
+            icons::palette(ui.painter(), rect, colors.text_dim);
             ui.add_space(2.0);
-            ui.label(theme::semibold("终端外观", 13.5, Palette::TEXT));
+            ui.label(theme::semibold("终端外观", 13.5, colors.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                 let t = theme::anim(ui, "dock_close", resp.hovered());
                 if t > 0.0 {
-                    ui.painter().rect_filled(
-                        rect,
-                        6.0,
-                        Color32::from_white_alpha((t * 18.0) as u8),
-                    );
+                    ui.painter()
+                        .rect_filled(rect, 6.0, colors.overlay((t * 18.0) as u8));
                 }
                 icons::close(
                     ui.painter(),
                     rect.shrink(6.0),
-                    theme::lerp_color(Palette::TEXT_FAINT, Palette::TEXT, t),
+                    theme::lerp_color(colors.text_faint, colors.text, t),
                 );
                 if resp.on_hover_text("关闭").clicked() {
                     self.toggle_appearance();
@@ -2418,10 +2399,9 @@ impl SunApp {
         self.font_controls(ui);
         ui.add_space(12.0);
         let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter()
-            .rect_filled(sep, 0.0, Color32::from_rgb(0x25, 0x29, 0x3C));
+        ui.painter().rect_filled(sep, 0.0, colors.border);
         ui.add_space(10.0);
-        ui.label(RichText::new("主题").size(12.5).color(Palette::TEXT_SUB));
+        ui.label(RichText::new("终端配色").size(12.5).color(colors.text_sub));
         ui.add_space(6.0);
 
         egui::ScrollArea::vertical()
@@ -2435,13 +2415,9 @@ impl SunApp {
                     let hover = theme::anim(ui, ("theme_row", i), resp.hovered());
                     let painter = ui.painter_at(rect);
                     if selected {
-                        painter.rect_filled(rect, 8.0, Color32::from_rgb(0x23, 0x27, 0x3B));
+                        painter.rect_filled(rect, 8.0, colors.selected);
                     } else if hover > 0.0 {
-                        painter.rect_filled(
-                            rect,
-                            8.0,
-                            Color32::from_white_alpha((hover * 10.0) as u8),
-                        );
+                        painter.rect_filled(rect, 8.0, colors.overlay((hover * 10.0) as u8));
                     }
                     // 缩略预览：主题底色 + 几条模拟文本
                     let thumb = Rect::from_min_size(
@@ -2452,7 +2428,7 @@ impl SunApp {
                     painter.rect_stroke(
                         thumb,
                         4.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(24)),
+                        Stroke::new(1.0, colors.overlay(24)),
                         StrokeKind::Inside,
                     );
                     let line_colors = [t.ansi[2], t.ansi[4], t.ansi[3], t.fg];
@@ -2474,9 +2450,9 @@ impl SunApp {
                         t.name,
                         theme::font_medium(12.5),
                         if selected {
-                            Palette::GREEN
+                            colors.green
                         } else {
-                            theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, hover)
+                            theme::lerp_color(colors.text_dim, colors.text, hover)
                         },
                     );
                     if resp.clicked() {
@@ -2491,6 +2467,7 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn sftp_page(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         use local_files::Action;
         if !self.sftp_local_loaded {
             self.refresh_local();
@@ -2602,7 +2579,7 @@ impl SunApp {
                     ui.set_max_width(pane_w);
                     // 头部色带：工具栏 + 面包屑 + 表头
                     Frame::new()
-                        .fill(Palette::BG_SIDEBAR)
+                        .fill(colors.bg_sidebar)
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(pane_w - 28.0);
@@ -2613,9 +2590,9 @@ impl SunApp {
                                 |ui| {
                                     let (r, _) =
                                         ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                                    icons::monitor(ui.painter(), r, Palette::TEXT_SUB);
+                                    icons::monitor(ui.painter(), r, colors.text_sub);
                                     ui.add_space(2.0);
-                                    ui.label(theme::semibold("本地", 13.0, Palette::TEXT));
+                                    ui.label(theme::semibold("本地", 13.0, colors.text));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         if pane_icon_button(ui, icons::refresh, "刷新").clicked()
@@ -2674,7 +2651,7 @@ impl SunApp {
                                         ui.label(theme::medium(
                                             format!("部分条目读取失败 · {err}"),
                                             12.,
-                                            Palette::AMBER,
+                                            colors.amber,
                                         ));
                                     }
                                     for &i in &panes.local_order {
@@ -2740,8 +2717,7 @@ impl SunApp {
 
             // 分隔线
             let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, total_h), Sense::hover());
-            ui.painter()
-                .rect_filled(sep, 0.0, Color32::from_rgb(0x12, 0x14, 0x24));
+            ui.painter().rect_filled(sep, 0.0, colors.border);
 
             // ---------- 远端窗格 ----------
             ui.allocate_ui_with_layout(
@@ -2753,7 +2729,7 @@ impl SunApp {
                     if selecting_host {
                         // 选择主机视图（右侧独立选择器，默认不自动连接 SFTP）
                         Frame::new()
-                            .fill(Palette::BG_SIDEBAR)
+                            .fill(colors.bg_sidebar)
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
                                 ui.set_width(pane_w - 28.0);
@@ -2772,7 +2748,7 @@ impl SunApp {
                                         {
                                             sftp_switch_host = Some(false);
                                         }
-                                        ui.label(theme::semibold("选择主机", 13.0, Palette::TEXT));
+                                        ui.label(theme::semibold("选择主机", 13.0, colors.text));
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
@@ -2786,7 +2762,7 @@ impl SunApp {
                                     },
                                 );
                                 Frame::new()
-                                    .fill(Palette::BG_INPUT)
+                                    .fill(colors.bg_input)
                                     .corner_radius(8.0)
                                     .inner_margin(Margin::symmetric(10, 0))
                                     .show(ui, |ui| {
@@ -2799,9 +2775,9 @@ impl SunApp {
                                                     Vec2::splat(14.0),
                                                     Sense::hover(),
                                                 );
-                                                icons::search(ui.painter(), sr, Palette::TEXT_SUB);
+                                                icons::search(ui.painter(), sr, colors.text_sub);
                                                 ui.visuals_mut().weak_text_color =
-                                                    Some(Palette::PLACEHOLDER_LIGHT);
+                                                    Some(colors.search_placeholder);
                                                 ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut self.sftp_host_search,
@@ -2813,7 +2789,7 @@ impl SunApp {
                                                             .font(FontId::proportional(13.0)),
                                                     )
                                                     .font(FontId::proportional(13.0))
-                                                    .text_color(Palette::TEXT)
+                                                    .text_color(colors.text)
                                                     .desired_width(f32::INFINITY),
                                                 );
                                             },
@@ -2839,7 +2815,7 @@ impl SunApp {
                             .inner_margin(Margin::symmetric(14, 14))
                             .show(ui, |ui| {
                                 ui.set_width(pane_w - 28.0);
-                                ui.label(RichText::new("主机").size(12.5).color(Palette::TEXT_SUB));
+                                ui.label(RichText::new("主机").size(12.5).color(colors.text_sub));
                                 ui.add_space(10.0);
                                 if matched.is_empty() {
                                     ui.add_space(36.0);
@@ -2851,7 +2827,7 @@ impl SunApp {
                                                 "没有匹配的主机"
                                             })
                                             .size(13.0)
-                                            .color(Palette::TEXT_SUB),
+                                            .color(colors.text_sub),
                                         );
                                         if self.store.profiles().is_empty() {
                                             ui.add_space(12.0);
@@ -2891,7 +2867,7 @@ impl SunApp {
 
                     // 头部色带：工具栏 + 面包屑 + 表头
                     Frame::new()
-                        .fill(Palette::BG_SIDEBAR)
+                        .fill(colors.bg_sidebar)
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(pane_w - 28.0);
@@ -2910,7 +2886,7 @@ impl SunApp {
                                             ui.label(
                                                 RichText::new("连接中…")
                                                     .size(11.0)
-                                                    .color(Palette::AMBER),
+                                                    .color(colors.amber),
                                             );
                                         }
                                         TabStatus::Failed(_) => {
@@ -2918,7 +2894,7 @@ impl SunApp {
                                             ui.label(
                                                 RichText::new("连接失败")
                                                     .size(11.0)
-                                                    .color(Palette::RED),
+                                                    .color(colors.red),
                                             );
                                         }
                                         TabStatus::Closed(_) => {
@@ -2926,7 +2902,7 @@ impl SunApp {
                                             ui.label(
                                                 RichText::new("已断开")
                                                     .size(11.0)
-                                                    .color(Palette::TEXT_FAINT),
+                                                    .color(colors.text_faint),
                                             );
                                         }
                                         TabStatus::Connected => {}
@@ -3008,7 +2984,7 @@ impl SunApp {
                                         ui.label(
                                             RichText::new(&r.target)
                                                 .size(11.5)
-                                                .color(Palette::TEXT_SUB),
+                                                .color(colors.text_sub),
                                         );
                                     },
                                 );
@@ -3018,8 +2994,8 @@ impl SunApp {
                             if self.sftp_new_folder {
                                 ui.horizontal(|ui| {
                                     Frame::new()
-                                        .fill(Palette::BG_INPUT)
-                                        .stroke(Stroke::new(1.0, Palette::BORDER))
+                                        .fill(colors.bg_input)
+                                        .stroke(Stroke::new(1.0, colors.border))
                                         .corner_radius(8.0)
                                         .inner_margin(Margin::symmetric(10, 0))
                                         .show(ui, |ui| {
@@ -3038,7 +3014,7 @@ impl SunApp {
                                                                 .font(FontId::proportional(13.0)),
                                                         )
                                                         .font(FontId::proportional(13.0))
-                                                        .text_color(Palette::TEXT)
+                                                        .text_color(colors.text)
                                                         .desired_width(f32::INFINITY),
                                                     );
                                                 },
@@ -3072,7 +3048,7 @@ impl SunApp {
                                             elide(basename(&path), 12)
                                         ))
                                         .size(12.0)
-                                        .color(Palette::RED),
+                                        .color(colors.red),
                                     );
                                     let entry = r
                                         .entries
@@ -3122,7 +3098,7 @@ impl SunApp {
                                 ui.label(theme::medium(
                                     format!("正在连接 {}…", r.target),
                                     13.5,
-                                    Palette::TEXT_DIM,
+                                    colors.text_dim,
                                 ));
                             },
                         );
@@ -3135,10 +3111,10 @@ impl SunApp {
                             Layout::top_down(Align::Center),
                             |ui| {
                                 ui.add_space((h * 0.28).max(60.0));
-                                ui.label(theme::semibold("SFTP 未连接", 15.0, Palette::TEXT));
+                                ui.label(theme::semibold("SFTP 未连接", 15.0, colors.text));
                                 if let Some(err) = &r.error {
                                     ui.add_space(6.0);
-                                    ui.label(RichText::new(err).size(12.0).color(Palette::RED));
+                                    ui.label(RichText::new(err).size(12.0).color(colors.red));
                                 }
                                 ui.add_space(14.0);
                                 if action_button(ui, "选择主机", 96.0, 32.0, ActionKind::Muted)
@@ -3177,7 +3153,7 @@ impl SunApp {
                                             ui.label(
                                                 RichText::new("空目录")
                                                     .size(12.0)
-                                                    .color(Palette::TEXT_FAINT),
+                                                    .color(colors.text_faint),
                                             );
                                         });
                                     }
@@ -3250,7 +3226,7 @@ impl SunApp {
                                                             && remote_selected.single() == Some(i),
                                                         egui::Button::new(
                                                             RichText::new("删除…")
-                                                                .color(Palette::RED),
+                                                                .color(colors.red),
                                                         ),
                                                     )
                                                     .clicked()
@@ -3347,7 +3323,7 @@ impl SunApp {
                             }
                             let valid = sess.panel.rename_command(&from, &name);
                             if let Err(e) = &valid {
-                                ui.colored_label(Palette::TEXT_DIM, *e);
+                                ui.colored_label(colors.text_dim, *e);
                             }
                             ui.horizontal(|ui| {
                                 cancel = small_button(ui, "取消", true).clicked();
@@ -3382,6 +3358,7 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn known_hosts_page(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let path = known_hosts_file_path();
         management::toolbar(ui, |ui| {
             management::search(ui, &mut self.host_search, "搜索主机、算法或指纹");
@@ -3403,7 +3380,7 @@ impl SunApp {
             let file = match &self.known_hosts_cache {
                 Some(Ok(file)) => file,
                 Some(Err(e)) => {
-                    ui.colored_label(Palette::RED, format!("读取 {} 失败 · {e}", path.display()));
+                    ui.colored_label(colors.red, format!("读取 {} 失败 · {e}", path.display()));
                     return;
                 }
                 None => return,
@@ -3455,12 +3432,12 @@ impl SunApp {
                     management::entry(
                         ui,
                         icons::shield,
-                        Color32::from_rgb(0x3B, 0x55, 0x9E),
+                        colors.accent,
                         &r.host,
                         theme::medium(
                             format!("{} · 第 {} 行", r.algorithm, r.line),
                             11.5,
-                            Palette::TEXT_SUB,
+                            colors.text_sub,
                         ),
                         Some(&r.fingerprint),
                         |ui| {
@@ -3491,7 +3468,7 @@ impl SunApp {
                     .max_height(120.0)
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(theme::semibold(&r.host, 13.0, Palette::TEXT)).wrap(),
+                            egui::Label::new(theme::semibold(&r.host, 13.0, colors.text)).wrap(),
                         );
                     });
                 mcp_code_row(ui, &r.fingerprint);
@@ -3501,7 +3478,7 @@ impl SunApp {
                         "同一行的所有别名也会移除。下次连接前，请通过可信渠道核对服务器指纹。",
                     )
                     .size(12.5)
-                    .color(Palette::TEXT_DIM),
+                    .color(colors.text_dim),
                 );
                 (confirm, cancel) = management::dialog_actions(ui, "确认移除", true);
             });
@@ -3521,6 +3498,7 @@ impl SunApp {
     }
 
     fn mcp_page(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         if self.mcp_client_statuses.is_none() {
             let statuses = MCP_CLIENTS
                 .iter()
@@ -3537,7 +3515,7 @@ impl SunApp {
         };
 
         Frame::new()
-            .fill(Palette::BG_SIDEBAR)
+            .fill(colors.bg_sidebar)
             .inner_margin(Margin::symmetric(16, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3559,13 +3537,13 @@ impl SunApp {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(srv) = &self.control {
                         let (color, status) = if self.mcp_paused {
-                            (Palette::AMBER, "请求已暂停 · 仍在监听")
+                            (colors.amber, "请求已暂停 · 仍在监听")
                         } else {
-                            (Palette::GREEN, "监听中")
+                            (colors.green, "监听中")
                         };
                         ui.colored_label(color, format!("{status} 127.0.0.1:{}", srv.port));
                     } else if self.mcp_error.is_some() {
-                        ui.colored_label(Palette::RED, "启动失败");
+                        ui.colored_label(colors.red, "启动失败");
                     } else {
                         ui.weak("未启用");
                     }
@@ -3622,6 +3600,7 @@ impl SunApp {
     }
 
     fn mcp_server_tab(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let cmd = mcp_binary_command();
         let client_statuses = self.mcp_client_statuses.clone().unwrap_or_default();
         let active_port = self
@@ -3661,12 +3640,12 @@ impl SunApp {
                                     "当前进程通过 SUN_SHELL_CONTROL=1 临时启用了控制端口",
                                 )
                                 .size(11.5)
-                                .color(Palette::AMBER),
+                                .color(colors.amber),
                             );
                         }
                         if let Some(err) = &self.mcp_error {
                             ui.add_space(6.0);
-                            ui.label(RichText::new(err).size(12.0).color(Palette::RED));
+                            ui.label(RichText::new(err).size(12.0).color(colors.red));
                         }
 
                         ui.add_space(18.0);
@@ -3687,16 +3666,16 @@ impl SunApp {
                             ui.label(
                                 RichText::new("端口:")
                                     .size(13.0)
-                                    .color(Palette::TEXT_DIM),
+                                    .color(colors.text_dim),
                             );
                             Frame::new()
-                                .fill(Palette::BG_INPUT)
+                                .fill(colors.bg_input)
                                 .stroke(Stroke::new(
                                     1.0,
                                     if parsed_port.is_none() {
-                                        Palette::RED
+                                        colors.red
                                     } else {
-                                        Palette::BORDER
+                                        colors.border
                                     },
                                 ))
                                 .corner_radius(7.0)
@@ -3713,7 +3692,7 @@ impl SunApp {
                                                 .frame(Frame::new())
                                                 .align(Align2::LEFT_CENTER)
                                                 .font(FontId::monospace(12.5))
-                                                .text_color(Palette::TEXT)
+                                                .text_color(colors.text)
                                                 .desired_width(f32::INFINITY),
                                             );
                                         },
@@ -3740,7 +3719,7 @@ impl SunApp {
                             ui.label(
                                 RichText::new("连接地址:")
                                     .size(12.5)
-                                    .color(Palette::TEXT_SUB),
+                                    .color(colors.text_sub),
                             );
                             if small_button(ui, &http_endpoint, true)
                                 .on_hover_text("HTTP 流 (Streamable HTTP) · 点击复制地址")
@@ -3768,17 +3747,17 @@ impl SunApp {
                             ui.label(
                                 RichText::new("Stdio 命令:")
                                     .size(12.5)
-                                    .color(Palette::TEXT_SUB),
+                                    .color(colors.text_sub),
                             );
                             Frame::new()
-                                .fill(Palette::BG_PANEL)
+                                .fill(colors.bg_panel)
                                 .corner_radius(6.0)
                                 .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(&cmd)
                                             .font(FontId::monospace(11.5))
-                                            .color(Palette::TEXT_DIM),
+                                            .color(colors.text_dim),
                                     );
                                 });
                             if small_button(ui, "复制路径", true).clicked() {
@@ -3795,7 +3774,7 @@ impl SunApp {
                             ui.label(
                                 RichText::new("接入方式:")
                                     .size(12.0)
-                                    .color(Palette::TEXT_SUB),
+                                    .color(colors.text_sub),
                             );
                             ui.spacing_mut().item_spacing.x = 6.0;
                             for (tr, lbl) in [
@@ -3812,7 +3791,7 @@ impl SunApp {
 
                         for (kind, configured_tr) in client_statuses {
                             Frame::new()
-                                .fill(Palette::BG_CARD)
+                                .fill(colors.bg_card)
                                 .corner_radius(8.0)
                                 .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
@@ -3824,13 +3803,13 @@ impl SunApp {
                                                 ui.label(theme::semibold(
                                                     kind.label(),
                                                     13.0,
-                                                    Palette::TEXT,
+                                                    colors.text,
                                                 ));
                                                 if !kind.supports_http() {
                                                     ui.label(
                                                         RichText::new("仅 Stdio")
                                                             .size(10.5)
-                                                            .color(Palette::TEXT_FAINT),
+                                                            .color(colors.text_faint),
                                                     );
                                                 }
                                             });
@@ -3838,7 +3817,7 @@ impl SunApp {
                                                 ui.label(
                                                     RichText::new(p.display().to_string())
                                                         .size(11.0)
-                                                        .color(Palette::TEXT_FAINT),
+                                                        .color(colors.text_faint),
                                                 );
                                             }
                                         });
@@ -3853,7 +3832,7 @@ impl SunApp {
                                                             tr.label()
                                                         ))
                                                         .size(12.0)
-                                                        .color(Palette::GREEN),
+                                                        .color(colors.green),
                                                     );
                                                     if small_button(ui, "移除", true).clicked() {
                                                         remove_target = Some(kind);
@@ -3866,7 +3845,7 @@ impl SunApp {
                                                     ui.label(
                                                         RichText::new("⊘ 未配置")
                                                             .size(12.0)
-                                                            .color(Palette::TEXT_FAINT),
+                                                            .color(colors.text_faint),
                                                     );
                                                     if small_button(ui, "自动配置", true).clicked()
                                                     {
@@ -3889,7 +3868,7 @@ impl SunApp {
                                 "支持直接填 IP + 端口（HTTP 流 / SSE），也兼容 Stdio 子进程配置；点击下面按钮切换或复制：",
                             )
                             .size(12.0)
-                            .color(Palette::TEXT_SUB),
+                            .color(colors.text_sub),
                         );
                         ui.add_space(10.0);
                         let preview_snippet = match self.mcp_manual_format {
@@ -3935,8 +3914,8 @@ impl SunApp {
                         });
                         ui.add_space(10.0);
                         Frame::new()
-                            .fill(Palette::BG_PANEL)
-                            .stroke(Stroke::new(1.0, Palette::BORDER))
+                            .fill(colors.bg_panel)
+                            .stroke(Stroke::new(1.0, colors.border))
                             .corner_radius(8.0)
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
@@ -3944,7 +3923,7 @@ impl SunApp {
                                 ui.label(
                                     RichText::new(preview_snippet)
                                         .font(FontId::monospace(11.5))
-                                        .color(Palette::TEXT_DIM),
+                                        .color(colors.text_dim),
                                 );
                             });
 
@@ -3959,7 +3938,7 @@ impl SunApp {
                                     "当前已开启「Brave 勇敢者模式」（位于公开的工具页），所有已启用工具均免确认直接执行。",
                                 )
                                 .size(11.5)
-                                .color(Palette::AMBER),
+                                .color(colors.amber),
                             );
                             ui.add_space(8.0);
                         }
@@ -3981,7 +3960,7 @@ impl SunApp {
                                     "谨慎使用 · 允许 AI 客户端向已连接的远程终端输入命令并执行",
                                 )
                                 .size(11.5)
-                                .color(Palette::TEXT_FAINT),
+                                .color(colors.text_faint),
                             );
                         });
 
@@ -4002,7 +3981,7 @@ impl SunApp {
                                     "关闭后仅允许只读查看（list_profiles / get_screen / sftp_list / sftp_download）",
                                 )
                                 .size(11.5)
-                                .color(Palette::TEXT_FAINT),
+                                .color(colors.text_faint),
                             );
                         });
 
@@ -4079,6 +4058,7 @@ impl SunApp {
     }
 
     fn mcp_tools_tab(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let total_tools = MCP_TOOLS.len();
         let enabled_tools = MCP_TOOLS
             .iter()
@@ -4101,11 +4081,11 @@ impl SunApp {
                 // Brave 勇敢者模式卡片
                 let brave_on = self.mcp_settings.brave_mode;
                 Frame::new()
-                    .fill(Palette::BG_CARD)
+                    .fill(colors.bg_card)
                     .stroke(if brave_on {
-                        Stroke::new(1.0, Palette::AMBER)
+                        Stroke::new(1.0, colors.amber)
                     } else {
-                        Stroke::new(1.0, Palette::BORDER)
+                        Stroke::new(1.0, colors.border)
                     })
                     .corner_radius(8.0)
                     .inner_margin(Margin::symmetric(14, 10))
@@ -4124,20 +4104,20 @@ impl SunApp {
                                         "开启后，所有已启用工具调用均不再拦截（无需弹窗授权）；关闭时，调用非只读工具需弹窗确认并展示具体参数。",
                                     )
                                     .size(11.5)
-                                    .color(Palette::TEXT_SUB),
+                                    .color(colors.text_sub),
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let (badge_bg, badge_fg, badge_txt) = if brave_on {
                                     (
-                                        Color32::from_rgba_unmultiplied(0xFB, 0xBF, 0x24, 34),
-                                        Palette::AMBER,
+                                        colors.amber.gamma_multiply(0.13),
+                                        colors.amber,
                                         "已开启 · 全部放行",
                                     )
                                 } else {
                                     (
-                                        Color32::from_rgba_unmultiplied(0x4C, 0x7D, 0xF7, 30),
-                                        Palette::ACCENT_HOVER,
+                                        colors.accent.gamma_multiply(0.12),
+                                        colors.accent_hover,
                                         "安全模式 · 非只读需授权",
                                     )
                                 };
@@ -4160,13 +4140,13 @@ impl SunApp {
                         "控制向 AI 客户端暴露的工具列表。停用不需要的工具可减小上下文开销并限制操作范围。",
                     )
                     .size(12.0)
-                    .color(Palette::TEXT_SUB),
+                    .color(colors.text_sub),
                 );
                 ui.add_space(10.0);
 
                 // 搜索框
                 Frame::new()
-                    .fill(Palette::BG_INPUT)
+                    .fill(colors.bg_input)
                     .corner_radius(8.0)
                     .inner_margin(Margin::symmetric(10, 0))
                     .show(ui, |ui| {
@@ -4177,8 +4157,8 @@ impl SunApp {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let (sr, _) =
                                     ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                                icons::search(ui.painter(), sr, Palette::TEXT_SUB);
-                                ui.visuals_mut().weak_text_color = Some(Palette::PLACEHOLDER_LIGHT);
+                                icons::search(ui.painter(), sr, colors.text_sub);
+                                ui.visuals_mut().weak_text_color = Some(colors.search_placeholder);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.mcp_tool_search)
                                         .frame(Frame::new())
@@ -4188,7 +4168,7 @@ impl SunApp {
                                                 .font(FontId::proportional(13.0)),
                                         )
                                         .font(FontId::proportional(13.0))
-                                        .text_color(Palette::TEXT)
+                                        .text_color(colors.text)
                                         .desired_width(f32::INFINITY),
                                 );
                             },
@@ -4200,7 +4180,7 @@ impl SunApp {
                     ui.label(
                         RichText::new(format!("{enabled_tools} / {total_tools} 个已启用"))
                             .size(12.0)
-                            .color(Palette::TEXT_SUB),
+                            .color(colors.text_sub),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -4254,7 +4234,7 @@ impl SunApp {
                                 ui.painter().rect_filled(
                                     hdr_rect,
                                     6.0,
-                                    Color32::from_white_alpha((ht * 12.0) as u8),
+                                    colors.overlay((ht * 12.0) as u8),
                                 );
                             }
                             let chev_rect = Rect::from_center_size(
@@ -4262,23 +4242,23 @@ impl SunApp {
                                 Vec2::splat(11.0),
                             );
                             if collapsed {
-                                icons::chevron_right(ui.painter(), chev_rect, Palette::TEXT_SUB);
+                                icons::chevron_right(ui.painter(), chev_rect, colors.text_sub);
                             } else {
-                                icons::chevron_down(ui.painter(), chev_rect, Palette::TEXT_SUB);
+                                icons::chevron_down(ui.painter(), chev_rect, colors.text_sub);
                             }
                             ui.painter().text(
                                 Pos2::new(hdr_rect.min.x + 22.0, hdr_rect.center().y),
                                 Align2::LEFT_CENTER,
                                 category,
                                 theme::font_semibold(12.5),
-                                Palette::TEXT_DIM,
+                                colors.text_dim,
                             );
                             ui.painter().text(
                                 Pos2::new(hdr_rect.max.x - 8.0, hdr_rect.center().y),
                                 Align2::RIGHT_CENTER,
                                 format!("{cat_enabled}/{}", tools_in_cat.len()),
                                 theme::font_medium(11.5),
-                                Palette::TEXT_FAINT,
+                                colors.text_faint,
                             );
                             if hdr_resp.clicked() {
                                 toggle_group = Some(category);
@@ -4289,7 +4269,7 @@ impl SunApp {
                                 for t in tools_in_cat {
                                     let mut on = self.mcp_settings.is_tool_enabled(t.name);
                                     Frame::new()
-                                        .fill(Palette::BG_CARD)
+                                        .fill(colors.bg_card)
                                         .corner_radius(8.0)
                                         .inner_margin(Margin::symmetric(14, 10))
                                         .show(ui, |ui| {
@@ -4304,33 +4284,27 @@ impl SunApp {
                                                             t.name,
                                                             13.0,
                                                             if on {
-                                                                Palette::TEXT
+                                                                colors.text
                                                             } else {
-                                                                Palette::TEXT_SUB
+                                                                colors.text_sub
                                                             },
                                                         ));
                                                         let (tag_bg, tag_fg, tag_txt) = if t.read_only {
                                                             (
-                                                                Color32::from_rgba_unmultiplied(
-                                                                    0x4A, 0xDE, 0x80, 26,
-                                                                ),
-                                                                Palette::GREEN,
+                                                                colors.green.gamma_multiply(0.1),
+                                                                colors.green,
                                                                 "只读",
                                                             )
                                                         } else if self.mcp_settings.brave_mode {
                                                             (
-                                                                Color32::from_rgba_unmultiplied(
-                                                                    0xFB, 0xBF, 0x24, 24,
-                                                                ),
-                                                                Palette::AMBER,
+                                                                colors.amber.gamma_multiply(0.09),
+                                                                colors.amber,
                                                                 "直通",
                                                             )
                                                         } else {
                                                             (
-                                                                Color32::from_rgba_unmultiplied(
-                                                                    0xFB, 0xBF, 0x24, 28,
-                                                                ),
-                                                                Palette::AMBER,
+                                                                colors.amber.gamma_multiply(0.11),
+                                                                colors.amber,
                                                                 "需授权",
                                                             )
                                                         };
@@ -4349,7 +4323,7 @@ impl SunApp {
                                                     ui.label(
                                                         RichText::new(t.description)
                                                             .size(11.5)
-                                                            .color(Palette::TEXT_SUB),
+                                                            .color(colors.text_sub),
                                                     );
                                                 });
                                                 ui.with_layout(
@@ -4374,7 +4348,7 @@ impl SunApp {
                                 ui.label(
                                     RichText::new("没有匹配的工具")
                                         .size(13.0)
-                                        .color(Palette::TEXT_SUB),
+                                        .color(colors.text_sub),
                                 );
                             });
                         }
@@ -4426,6 +4400,7 @@ impl SunApp {
     }
 
     fn mcp_audit_tab(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let (active_conns, disconnected_conns, audit_logs) = self.telemetry.snapshot();
         if !active_conns.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -4484,15 +4459,15 @@ impl SunApp {
                             ui.label(
                                 RichText::new("当前没有活跃的 MCP 客户端连接")
                                     .size(12.0)
-                                    .color(Palette::TEXT_FAINT),
+                                    .color(colors.text_faint),
                             );
                         } else {
                             for c in &active_conns {
                                 let selected = self.mcp_audit_conn_filter == Some(c.id);
                                 Frame::new()
-                                    .fill(Palette::BG_CARD)
+                                    .fill(colors.bg_card)
                                     .stroke(if selected {
-                                        Stroke::new(1.0, Palette::ACCENT)
+                                        Stroke::new(1.0, colors.accent)
                                     } else {
                                         Stroke::NONE
                                     })
@@ -4508,7 +4483,7 @@ impl SunApp {
                                             ui.painter().circle_filled(
                                                 dot.center(),
                                                 4.0,
-                                                Palette::GREEN,
+                                                colors.green,
                                             );
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -4516,13 +4491,13 @@ impl SunApp {
                                                     ui.label(theme::semibold(
                                                         format!("#{} {}", c.id, c.display_name()),
                                                         13.0,
-                                                        Palette::TEXT,
+                                                        colors.text,
                                                     ));
                                                     if let Some(pid) = c.client_pid {
                                                         ui.label(
                                                             RichText::new(format!("PID {pid}"))
                                                                 .size(11.0)
-                                                                .color(Palette::TEXT_FAINT),
+                                                                .color(colors.text_faint),
                                                         );
                                                     }
                                                 });
@@ -4535,7 +4510,7 @@ impl SunApp {
                                                         c.request_count,
                                                     ))
                                                     .size(11.5)
-                                                    .color(Palette::TEXT_SUB),
+                                                    .color(colors.text_sub),
                                                 );
                                             });
                                             ui.with_layout(
@@ -4574,7 +4549,7 @@ impl SunApp {
                             ui.painter().rect_filled(
                                 dh_rect,
                                 5.0,
-                                Color32::from_white_alpha((dt * 10.0) as u8),
+                                colors.overlay((dt * 10.0) as u8),
                             );
                         }
                         let chev = Rect::from_center_size(
@@ -4582,16 +4557,16 @@ impl SunApp {
                             Vec2::splat(11.0),
                         );
                         if self.mcp_disconnected_collapsed {
-                            icons::chevron_right(ui.painter(), chev, Palette::TEXT_SUB);
+                            icons::chevron_right(ui.painter(), chev, colors.text_sub);
                         } else {
-                            icons::chevron_down(ui.painter(), chev, Palette::TEXT_SUB);
+                            icons::chevron_down(ui.painter(), chev, colors.text_sub);
                         }
                         ui.painter().text(
                             Pos2::new(dh_rect.min.x + 20.0, dh_rect.center().y),
                             Align2::LEFT_CENTER,
                             &disc_title,
                             theme::font_semibold(13.0),
-                            Palette::TEXT,
+                            colors.text,
                         );
                         let line_x = dh_rect.min.x + 20.0 + text_width_est(&disc_title, 13.0) + 12.0;
                         if line_x < dh_rect.max.x {
@@ -4600,7 +4575,7 @@ impl SunApp {
                                     Pos2::new(line_x, dh_rect.center().y),
                                     Pos2::new(dh_rect.max.x, dh_rect.center().y),
                                 ],
-                                Stroke::new(1.0, Palette::BORDER),
+                                Stroke::new(1.0, colors.border),
                             );
                         }
                         if dh_resp.clicked() {
@@ -4613,7 +4588,7 @@ impl SunApp {
                                 ui.label(
                                     RichText::new("本次启动后暂无已断开的连接")
                                         .size(12.0)
-                                        .color(Palette::TEXT_FAINT),
+                                        .color(colors.text_faint),
                                 );
                             } else {
                                 for c in &disconnected_conns {
@@ -4623,9 +4598,9 @@ impl SunApp {
                                         .map(|t| t.format("%H:%M:%S").to_string())
                                         .unwrap_or_default();
                                     Frame::new()
-                                        .fill(Palette::BG_CARD)
+                                        .fill(colors.bg_card)
                                         .stroke(if selected {
-                                            Stroke::new(1.0, Palette::ACCENT)
+                                            Stroke::new(1.0, colors.accent)
                                         } else {
                                             Stroke::NONE
                                         })
@@ -4641,14 +4616,14 @@ impl SunApp {
                                                 ui.painter().circle_filled(
                                                     dot.center(),
                                                     4.0,
-                                                    Palette::TEXT_FAINT,
+                                                    colors.text_faint,
                                                 );
                                                 ui.vertical(|ui| {
                                                     ui.spacing_mut().item_spacing.y = 2.0;
                                                     ui.label(theme::medium(
                                                         format!("#{} {}", c.id, c.display_name()),
                                                         12.5,
-                                                        Palette::TEXT_DIM,
+                                                        colors.text_dim,
                                                     ));
                                                     ui.label(
                                                         RichText::new(format!(
@@ -4660,7 +4635,7 @@ impl SunApp {
                                                             c.request_count,
                                                         ))
                                                         .size(11.5)
-                                                        .color(Palette::TEXT_FAINT),
+                                                        .color(colors.text_faint),
                                                     );
                                                 });
                                                 ui.with_layout(
@@ -4694,13 +4669,13 @@ impl SunApp {
                         ui.label(
                             RichText::new("记录全部 MCP 工具与控制调用的入参和出参（敏感凭据已自动脱敏）；仅可通过 mcp_audit_log 只读查询。")
                                 .size(11.5)
-                                .color(Palette::TEXT_SUB),
+                                .color(colors.text_sub),
                         );
                         ui.add_space(10.0);
 
                         // 搜索框
                         Frame::new()
-                            .fill(Palette::BG_INPUT)
+                            .fill(colors.bg_input)
                             .corner_radius(8.0)
                             .inner_margin(Margin::symmetric(10, 0))
                             .show(ui, |ui| {
@@ -4713,9 +4688,9 @@ impl SunApp {
                                             Vec2::splat(14.0),
                                             Sense::hover(),
                                         );
-                                        icons::search(ui.painter(), sr, Palette::TEXT_SUB);
+                                        icons::search(ui.painter(), sr, colors.text_sub);
                                         ui.visuals_mut().weak_text_color =
-                                            Some(Palette::PLACEHOLDER_LIGHT);
+                                            Some(colors.search_placeholder);
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.mcp_audit_search)
                                                 .frame(Frame::new())
@@ -4725,7 +4700,7 @@ impl SunApp {
                                                         .font(FontId::proportional(13.0)),
                                                 )
                                                 .font(FontId::proportional(13.0))
-                                                .text_color(Palette::TEXT)
+                                                .text_color(colors.text)
                                                 .desired_width(f32::INFINITY),
                                         );
                                     },
@@ -4797,7 +4772,7 @@ impl SunApp {
                                         "没有匹配的审计日志"
                                     })
                                     .size(12.5)
-                                    .color(Palette::TEXT_SUB),
+                                    .color(colors.text_sub),
                                 );
                             });
                         } else {
@@ -4859,8 +4834,8 @@ impl SunApp {
                                     gh_rect,
                                     7.0,
                                     theme::lerp_color(
-                                        Palette::BG_CARD,
-                                        Palette::BG_CARD_HOVER,
+                                        colors.bg_card,
+                                        colors.bg_card_hover,
                                         gt,
                                     ),
                                 );
@@ -4869,17 +4844,17 @@ impl SunApp {
                                     Vec2::splat(11.0),
                                 );
                                 if collapsed {
-                                    icons::chevron_right(ui.painter(), chev, Palette::TEXT_SUB);
+                                    icons::chevron_right(ui.painter(), chev, colors.text_sub);
                                 } else {
-                                    icons::chevron_down(ui.painter(), chev, Palette::TEXT_SUB);
+                                    icons::chevron_down(ui.painter(), chev, colors.text_sub);
                                 }
                                 ui.painter().circle_filled(
                                     Pos2::new(gh_rect.min.x + 26.0, gh_rect.center().y),
                                     3.8,
                                     if is_active {
-                                        Palette::GREEN
+                                        colors.green
                                     } else {
-                                        Palette::TEXT_FAINT
+                                        colors.text_faint
                                     },
                                 );
                                 ui.painter().text(
@@ -4887,7 +4862,7 @@ impl SunApp {
                                     Align2::LEFT_CENTER,
                                     &group_title,
                                     theme::font_semibold(12.5),
-                                    Palette::TEXT,
+                                    colors.text,
                                 );
                                 let right_txt = if group_sub.is_empty() {
                                     format!(
@@ -4907,7 +4882,7 @@ impl SunApp {
                                     Align2::RIGHT_CENTER,
                                     right_txt,
                                     theme::font_medium(11.5),
-                                    Palette::TEXT_SUB,
+                                    colors.text_sub,
                                 );
                                 if gh_resp.clicked() {
                                     toggle_group_conn = Some(conn_id);
@@ -4916,8 +4891,8 @@ impl SunApp {
                                 if !collapsed {
                                     ui.add_space(4.0);
                                     Frame::new()
-                                        .fill(Palette::BG_PANEL)
-                                        .stroke(Stroke::new(1.0, Palette::BORDER))
+                                        .fill(colors.bg_panel)
+                                        .stroke(Stroke::new(1.0, colors.border))
                                         .corner_radius(8.0)
                                         .inner_margin(Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
@@ -5974,6 +5949,7 @@ impl SunApp {
 
     /// 主窗口先布局标题栏，避免横幅占用 macOS 原生窗口按钮的位置。
     fn mcp_pause_banner(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         if !self.mcp_paused {
             return;
         }
@@ -5981,18 +5957,18 @@ impl SunApp {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(theme::lerp_color(Palette::BG_PANEL, Palette::AMBER, 0.08))
+                    .fill(theme::lerp_color(colors.bg_panel, colors.amber, 0.08))
                     .inner_margin(Margin::symmetric(16, 5)),
             )
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     // 三段文字统一 13px，同一基线上光学对齐，避免混排大小不一。
-                    ui.label(theme::semibold("MCP 已全局暂停", 13.0, Palette::AMBER));
+                    ui.label(theme::semibold("MCP 已全局暂停", 13.0, colors.amber));
                     ui.label(theme::medium(
                         "已发送的操作可能仍在执行",
                         13.0,
-                        Palette::TEXT_DIM,
+                        colors.text_dim,
                     ));
                     if small_button_sized(ui, "恢复全局 MCP", true, 13.0).clicked() {
                         self.mcp_paused = false;
@@ -6273,6 +6249,7 @@ impl SunApp {
     }
 
     fn render_toast(&mut self, ctx: &egui::Context, bottom_offset: f32) {
+        let colors = theme::palette(ctx);
         let Some(toast) = self.toast.take() else {
             return;
         };
@@ -6281,12 +6258,12 @@ impl SunApp {
         }
         let (fill, stroke, text_color) = if toast.error {
             (
-                Color32::from_rgb(0x3A, 0x1E, 0x26),
-                Color32::from_rgb(0x6E, 0x3A, 0x44),
-                Color32::from_rgb(0xFF, 0xD7, 0xD7),
+                colors.error_bg(),
+                colors.red.gamma_multiply(0.45),
+                colors.text,
             )
         } else {
-            (Palette::BG_CARD, Palette::BORDER_STRONG, Palette::TEXT)
+            (colors.bg_panel, colors.border_strong, colors.text)
         };
         egui::Area::new(Id::unique("toast"))
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -bottom_offset))
@@ -6339,6 +6316,7 @@ impl eframe::App for SunApp {
             self.lock_app();
         }
         if self.screen_lock.visible() {
+            theme::LOCK_SCREEN.apply(ui);
             self.desktop_windows(&ctx);
             self.pump_control(&ctx);
             self.pump_waits();
@@ -6350,31 +6328,22 @@ impl eframe::App for SunApp {
         if ctx.input_mut(|i| i.consume_key(mods, egui::Key::S)) {
             self.request_shot(None);
         }
-        // 深色终端与顶栏同色，浅色终端沿用状态栏底色，保证按钮对比度。
-        let top_fill = if self.view == View::Terminal {
-            let idx = self.terminal_theme.min(TERM_THEMES.len() - 1);
-            let bg = TERM_THEMES[idx].bg;
-            if bg.intensity() > 0.5 {
-                Palette::BG_PANEL
-            } else {
-                bg
-            }
-        } else {
-            Palette::BG_TOP
-        };
+        let colors = self.app_theme.palette();
+        colors.apply(ui);
+        theme::background(ui, self.app_theme);
         let top_resp = egui::Panel::top("topbar")
             .exact_size(TOP_BAR_H)
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(top_fill)
+                    .fill(colors.bg_top)
                     .inner_margin(Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| self.top_bar(ui));
         if self.screen_lock.visible() {
             return;
         }
-        // 非终端视图：顶栏底部 1px 分隔线（终端视图下顶栏与终端融为一体）
+        // 非终端视图：顶栏底部 1px 分隔线
         if self.view != View::Terminal {
             let r = top_resp.response.rect;
             ui.painter().line_segment(
@@ -6382,7 +6351,7 @@ impl eframe::App for SunApp {
                     Pos2::new(r.min.x, r.max.y - 0.5),
                     Pos2::new(r.max.x, r.max.y - 0.5),
                 ],
-                Stroke::new(1.0, Palette::BORDER),
+                Stroke::new(1.0, colors.border),
             );
         }
 
@@ -6396,7 +6365,7 @@ impl eframe::App for SunApp {
                     .resizable(false)
                     .exact_size(348.0)
                     .show_separator_line(true)
-                    .frame(Frame::new().fill(Palette::BG_WINDOW))
+                    .frame(Frame::new().fill(colors.bg_window))
                     .show(ui, |ui| {
                         action = editor.show_panel(ui);
                     });
@@ -6429,7 +6398,7 @@ impl eframe::App for SunApp {
                 .show_separator_line(false)
                 .frame(
                     Frame::new()
-                        .fill(Palette::BG_SIDEBAR)
+                        .fill(colors.bg_sidebar)
                         .inner_margin(Margin::symmetric(8, 10)),
                 )
                 .show(ui, |ui| self.nav_sidebar(ui));
@@ -6445,9 +6414,7 @@ impl eframe::App for SunApp {
         } else {
             24.
         };
-        egui::CentralPanel::no_frame()
-            .frame(Frame::new().fill(Palette::BG_WINDOW))
-            .show(ui, |ui| self.central(ui));
+        egui::CentralPanel::no_frame().show(ui, |ui| self.central(ui));
 
         self.desktop_windows(&ctx);
         self.settings_window(&ctx);
@@ -6469,6 +6436,23 @@ impl eframe::App for SunApp {
 // 组件
 // ----------------------------------------------------------------------
 
+/// 自绘顶栏的空白区域可拖动当前窗口，双击切换最大化。
+fn window_drag_area(ui: &Ui, rect: Rect) {
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("topbar_drag"),
+        Sense::click_and_drag(),
+    );
+    if response.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if response.double_clicked() {
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+}
+
 /// 估算文本宽度（用于自绘 pill / 卡片时的布局）。
 fn text_width_est(s: &str, size: f32) -> f32 {
     s.chars()
@@ -6482,20 +6466,21 @@ fn nav_button(
     icon: fn(&Painter, Rect, Color32),
     active: bool,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
     let t = theme::anim(ui, ("nav", label), resp.hovered());
     let painter = ui.painter_at(rect);
     let bg = if active {
-        Palette::BG_SEARCH
+        colors.selected
     } else {
-        Color32::from_white_alpha((t * 14.0) as u8)
+        colors.overlay((t * 14.0) as u8)
     };
     if bg.a() > 0 {
         painter.rect_filled(rect, 8.0, bg);
     }
     let k = if active { 1.0 } else { t };
-    let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, k);
+    let color = theme::lerp_color(colors.text_dim, colors.text, k);
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.min.x + 17.0, rect.center().y),
         Vec2::splat(16.0),
@@ -6518,23 +6503,24 @@ fn pill_button(
     label: &str,
     active: bool,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let text_w = text_width_est(label, 12.5);
     let w = 10.0 + 15.0 + 6.0 + text_w + 10.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     let t = theme::anim(ui, ("pill", label), resp.hovered() || active);
     let painter = ui.painter_at(rect);
     let bg = if active {
-        Color32::from_white_alpha(26)
+        colors.selected
     } else {
-        Color32::from_white_alpha((t * 14.0) as u8)
+        colors.overlay((t * 14.0) as u8)
     };
     if bg.a() > 0 {
         painter.rect_filled(rect, 6.0, bg);
     }
     let color = if active {
-        Palette::TEXT
+        colors.text
     } else {
-        theme::lerp_color(Color32::from_rgb(0xB9, 0xBD, 0xD0), Palette::TEXT, t)
+        theme::lerp_color(colors.text_dim, colors.text, t)
     };
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.min.x + 10.0 + 7.5, rect.center().y),
@@ -6558,13 +6544,14 @@ fn top_icon_button(
     tooltip: &str,
     active: bool,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
     let t = theme::anim(ui, ("top_icon", tooltip), resp.hovered() || active);
-    let bg = Color32::from_white_alpha((t * 22.0) as u8);
+    let bg = colors.overlay((t * 22.0) as u8);
     if bg.a() > 0 {
         ui.painter().rect_filled(rect, 6.0, bg);
     }
-    let color = theme::lerp_color(Palette::TEXT_FAINT, Palette::TEXT, t);
+    let color = theme::lerp_color(colors.text_faint, colors.text, t);
     icon(ui.painter(), rect.shrink(6.0), color);
     if tooltip.is_empty() {
         resp
@@ -6575,6 +6562,7 @@ fn top_icon_button(
 
 /// 主机视图工具栏的「新建主机」分体按钮（主按钮 + 2px 间隔的独立下拉箭头）。
 fn new_host_button(ui: &mut Ui) -> Response {
+    let colors = theme::palette(ui.ctx());
     let label = "新建主机";
     let text_w = text_width_est(label, 13.5);
     let main_w = 12.0 + 13.0 + 6.0 + text_w + 12.0;
@@ -6584,11 +6572,7 @@ fn new_host_button(ui: &mut Ui) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 30.0), Sense::click());
     let t = theme::anim(ui, "new_host_btn", resp.hovered());
     let painter = ui.painter_at(rect);
-    let bg = theme::lerp_color(
-        Color32::from_rgb(0x3C, 0x3F, 0x53),
-        Color32::from_rgb(0x46, 0x4A, 0x61),
-        t,
-    );
+    let bg = theme::lerp_color(colors.bg_btn_muted, colors.text, 0.08 * t);
     let main_rect = Rect::from_min_size(rect.min, Vec2::new(main_w, rect.height()));
     let chev_rect = Rect::from_min_size(
         Pos2::new(rect.min.x + main_w + gap, rect.min.y),
@@ -6602,18 +6586,18 @@ fn new_host_button(ui: &mut Ui) -> Response {
         Pos2::new(main_rect.min.x + 12.0 + 6.5, rect.center().y),
         Vec2::splat(13.0),
     );
-    icons::plus(&painter, icon_rect, Palette::TEXT);
+    icons::plus(&painter, icon_rect, colors.text);
     let text_x = main_rect.min.x + 12.0 + 13.0 + 6.0;
     painter.text(
         Pos2::new(text_x, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         theme::font_medium(13.5),
-        Palette::TEXT,
+        colors.text,
     );
     // 下拉箭头
     let chev = Rect::from_center_size(chev_rect.center(), Vec2::splat(11.0));
-    icons::chevron_down(&painter, chev, Color32::from_rgb(0xB9, 0xBD, 0xCB));
+    icons::chevron_down(&painter, chev, colors.text_dim);
     resp.on_hover_text("新建连接")
 }
 
@@ -6626,6 +6610,7 @@ fn tab_pill(
     mcp: bool,
     brave: bool,
 ) -> TabClick {
+    let colors = theme::palette(ui.ctx());
     let title = tab_title(tab);
     let shown = elide(&title, 15);
     let text_w = text_width_est(&shown, 12.5);
@@ -6636,56 +6621,48 @@ fn tab_pill(
     let hovered = resp.hovered();
     let painter = ui.painter_at(rect);
 
-    let (bg, border, fg) = match (&tab.status, active) {
-        (TabStatus::Connected, true) => (
-            Color32::from_rgb(0x1E, 0x36, 0x37),
-            Color32::from_rgb(0x2E, 0x5A, 0x4C),
-            Color32::from_rgb(0x6F, 0xD7, 0x9B),
-        ),
-        (TabStatus::Connecting, true) => (
-            Color32::from_rgb(0x2D, 0x2B, 0x2B),
-            Color32::from_rgb(0x6B, 0x57, 0x2A),
-            Palette::AMBER,
-        ),
-        (TabStatus::Failed(_), true) => (
-            Color32::from_rgb(0x32, 0x25, 0x30),
-            Color32::from_rgb(0x6E, 0x3A, 0x44),
-            Color32::from_rgb(0xFF, 0x9B, 0x9B),
-        ),
-        (TabStatus::Closed(_), true) => (
-            Color32::from_rgb(0x23, 0x26, 0x3A),
-            Palette::BORDER_STRONG,
-            Palette::TEXT_DIM,
-        ),
-        (_, false) => (
+    let (bg, border, fg) = if active {
+        let status = match tab.status {
+            TabStatus::Connected => colors.green,
+            TabStatus::Connecting => colors.amber,
+            TabStatus::Failed(_) => colors.red,
+            TabStatus::Closed(_) => colors.text_dim,
+        };
+        (
+            status.gamma_multiply(0.12),
+            status.gamma_multiply(0.38),
+            status,
+        )
+    } else {
+        (
             if hovered {
-                Color32::from_white_alpha(14)
+                colors.overlay(14)
             } else if mcp {
-                Color32::from_rgba_unmultiplied(0x22, 0xD3, 0xEE, 16)
+                colors.cyan.gamma_multiply(0.06)
             } else {
                 Color32::TRANSPARENT
             },
             if mcp {
                 if brave {
-                    Palette::AMBER.gamma_multiply(0.65)
+                    colors.amber.gamma_multiply(0.65)
                 } else {
-                    Palette::CYAN.gamma_multiply(0.65)
+                    colors.cyan.gamma_multiply(0.65)
                 }
             } else {
                 Color32::TRANSPARENT
             },
             if hovered {
-                Palette::TEXT
+                colors.text
             } else {
-                Color32::from_rgb(0xA4, 0xA9, 0xBE)
+                colors.text_dim
             },
-        ),
+        )
     };
     if bg.a() > 0 {
         painter.rect_filled(rect, 6.0, bg);
     }
     if mcp {
-        let fx_col = if brave { Palette::AMBER } else { Palette::CYAN };
+        let fx_col = if brave { colors.amber } else { colors.cyan };
         painter.rect_stroke(
             rect,
             6.0,
@@ -6707,17 +6684,17 @@ fn tab_pill(
         Sense::click(),
     );
     if close_resp.hovered() {
-        painter.rect_filled(close_rect, 4.0, Color32::from_white_alpha(28));
+        painter.rect_filled(close_rect, 4.0, colors.overlay(28));
     }
     icons::close(
         &painter,
         close_rect.shrink(3.5),
         if close_resp.hovered() {
-            Palette::TEXT
+            colors.text
         } else if active {
             fg
         } else {
-            Palette::TEXT_FAINT
+            colors.text_faint
         },
     );
 
@@ -6725,7 +6702,7 @@ fn tab_pill(
     if mcp {
         let bot_rect =
             Rect::from_center_size(Pos2::new(title_x + 6.5, rect.center().y), Vec2::splat(13.0));
-        let bot_col = if brave { Palette::AMBER } else { Palette::CYAN };
+        let bot_col = if brave { colors.amber } else { colors.cyan };
         icons::bot(&painter, bot_rect, bot_col);
         title_x += 17.0;
     }
@@ -6788,20 +6765,21 @@ fn group_card(
     selected: bool,
     size: Vec2,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let t = theme::anim(ui, ("group_card", full_path), resp.hovered());
     let painter = ui.painter_at(rect);
     let bg = if selected {
-        Color32::from_rgb(0x2C, 0x3A, 0x5A)
+        colors.selected
     } else {
-        theme::lerp_color(Palette::BG_CARD, Palette::BG_CARD_HOVER, t)
+        theme::lerp_color(colors.bg_card, colors.bg_card_hover, t)
     };
     painter.rect_filled(rect, 8.0, bg);
     if selected {
         painter.rect_stroke(
             rect,
             8.0,
-            Stroke::new(1.0, Palette::ACCENT),
+            Stroke::new(1.0, colors.accent),
             StrokeKind::Inside,
         );
     }
@@ -6810,7 +6788,7 @@ fn group_card(
         Pos2::new(rect.min.x + 14.0, rect.center().y - 16.0),
         Vec2::splat(32.0),
     );
-    painter.rect_filled(tile, 8.0, Palette::ACCENT);
+    painter.rect_filled(tile, 8.0, colors.accent);
     icons::folder(&painter, tile.shrink(8.0), Color32::WHITE);
     let text_x = tile.max.x + 12.0;
     let max_chars = (((rect.max.x - text_x - 10.0) / 13.0).floor() as usize).max(4);
@@ -6819,7 +6797,7 @@ fn group_card(
         Align2::LEFT_CENTER,
         elide(name, max_chars),
         theme::font_semibold(13.0),
-        Palette::TEXT,
+        colors.text,
     );
     let subtitle = if sub_count > 0 {
         format!("{count} 台主机 · {sub_count} 个子分组")
@@ -6831,7 +6809,7 @@ fn group_card(
         Align2::LEFT_CENTER,
         elide(&subtitle, max_chars + 4),
         theme::font_medium(11.5),
-        Palette::TEXT_SUB,
+        colors.text_sub,
     );
     resp.on_hover_text(full_path)
 }
@@ -6849,6 +6827,7 @@ fn transfer_button(ui: &mut Ui, action: &str, selection: &Selection, enabled: bo
 
 /// SFTP 远端顶部可点击的主机切换按钮。
 fn sftp_host_selector_pill(ui: &mut Ui, name: &str, target: &str) -> Response {
+    let colors = theme::palette(ui.ctx());
     let max_width = (ui.available_width() - 316.).clamp(70., 240.);
     let shown = elide(name, ((max_width - 54.) / 13.).max(2.) as usize);
     let w = (8.0 + 15.0 + 6.0 + text_width_est(&shown, 13.0) + 6.0 + 11.0 + 8.0).min(max_width);
@@ -6856,38 +6835,39 @@ fn sftp_host_selector_pill(ui: &mut Ui, name: &str, target: &str) -> Response {
     let t = theme::anim(ui, ("sftp_host_pill", target), resp.hovered());
     let painter = ui.painter_at(rect);
     if t > 0.0 {
-        painter.rect_filled(rect, 6.0, Color32::from_white_alpha((t * 16.0) as u8));
+        painter.rect_filled(rect, 6.0, colors.overlay((t * 16.0) as u8));
     }
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.min.x + 8.0 + 7.5, rect.center().y),
         Vec2::splat(15.0),
     );
-    icons::hosts(&painter, icon_rect, Palette::TEXT_SUB);
+    icons::hosts(&painter, icon_rect, colors.text_sub);
     painter.text(
         Pos2::new(rect.min.x + 8.0 + 15.0 + 6.0, rect.center().y),
         Align2::LEFT_CENTER,
         shown,
         theme::font_semibold(13.0),
-        Palette::TEXT,
+        colors.text,
     );
     let chev_rect = Rect::from_center_size(
         Pos2::new(rect.max.x - 8.0 - 5.5, rect.center().y),
         Vec2::splat(10.0),
     );
-    icons::chevron_down(&painter, chev_rect, Palette::TEXT_SUB);
+    icons::chevron_down(&painter, chev_rect, colors.text_sub);
     resp.on_hover_text(format!("{target}\n点击切换主机"))
 }
 
 /// SFTP「选择主机」列表中的主机行。
 fn sftp_host_row(ui: &mut Ui, profile: &Profile, is_current: bool) -> Response {
+    let colors = theme::palette(ui.ctx());
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
     let t = theme::anim(ui, ("sftp_pick_host", &profile.id), resp.hovered());
     let painter = ui.painter_at(rect);
     let bg = if t > 0.0 {
-        theme::lerp_color(Palette::BG_CARD, Palette::BG_CARD_HOVER, t)
+        theme::lerp_color(colors.bg_card, colors.bg_card_hover, t)
     } else if is_current {
-        Palette::BG_CARD
+        colors.bg_card
     } else {
         Color32::TRANSPARENT
     };
@@ -6898,7 +6878,7 @@ fn sftp_host_row(ui: &mut Ui, profile: &Profile, is_current: bool) -> Response {
         painter.rect_stroke(
             rect,
             8.0,
-            Stroke::new(1.0, Palette::ACCENT),
+            Stroke::new(1.0, colors.accent),
             StrokeKind::Inside,
         );
     }
@@ -6939,14 +6919,14 @@ fn sftp_host_row(ui: &mut Ui, profile: &Profile, is_current: bool) -> Response {
         Align2::LEFT_CENTER,
         elide(title, max_chars),
         theme::font_semibold(13.0),
-        Palette::TEXT,
+        colors.text,
     );
     painter.text(
         Pos2::new(text_x, rect.center().y + 9.0),
         Align2::LEFT_CENTER,
         elide(&format!("ssh, {}", profile.username), max_chars + 4),
         theme::font_medium(11.5),
-        Palette::TEXT_SUB,
+        colors.text_sub,
     );
 
     resp.on_hover_text(profile.display_target())
@@ -6954,6 +6934,7 @@ fn sftp_host_row(ui: &mut Ui, profile: &Profile, is_current: bool) -> Response {
 
 /// 主机卡片（主机视图网格）。
 fn host_grid_card(ui: &mut Ui, profile: &Profile, size: Vec2) -> CardAction {
+    let colors = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let del_rect = Rect::from_center_size(
         Pos2::new(rect.max.x - 16.0 - 12.0, rect.center().y),
@@ -6983,7 +6964,7 @@ fn host_grid_card(ui: &mut Ui, profile: &Profile, size: Vec2) -> CardAction {
     painter.rect_filled(
         rect,
         8.0,
-        theme::lerp_color(Palette::BG_CARD, Palette::BG_CARD_HOVER, t),
+        theme::lerp_color(colors.bg_card, colors.bg_card_hover, t),
     );
 
     // 图标块
@@ -7019,44 +7000,40 @@ fn host_grid_card(ui: &mut Ui, profile: &Profile, size: Vec2) -> CardAction {
         Align2::LEFT_CENTER,
         elide(&profile.name, max_chars),
         theme::font_semibold(13.0),
-        Palette::TEXT,
+        colors.text,
     );
     painter.text(
         Pos2::new(text_x, rect.center().y + 9.0),
         Align2::LEFT_CENTER,
         elide(&format!("ssh, {}", profile.username), max_chars + 4),
         theme::font_medium(11.5),
-        Palette::TEXT_SUB,
+        colors.text_sub,
     );
 
     // 悬停时显示编辑/删除（带淡入淡出）
     if hovered || t > 0.01 {
         if del_resp.hovered() {
-            painter.rect_filled(
-                del_rect,
-                6.0,
-                Color32::from_rgba_premultiplied(0x4E, 0x24, 0x2A, 0x50),
-            );
+            painter.rect_filled(del_rect, 6.0, colors.red.gamma_multiply(0.22));
         }
         icons::trash(
             &painter,
             del_rect.shrink(5.0),
             if del_resp.hovered() {
-                Palette::RED
+                colors.red
             } else {
-                theme::lerp_color(Palette::BG_CARD, Palette::TEXT_SUB, t)
+                theme::lerp_color(colors.bg_card, colors.text_sub, t)
             },
         );
         if edit_resp.hovered() {
-            painter.rect_filled(edit_rect, 6.0, Color32::from_white_alpha(18));
+            painter.rect_filled(edit_rect, 6.0, colors.overlay(18));
         }
         icons::pencil(
             &painter,
             edit_rect.shrink(5.0),
             if edit_resp.hovered() {
-                Palette::TEXT
+                colors.text
             } else {
-                theme::lerp_color(Palette::BG_CARD, Palette::TEXT_SUB, t)
+                theme::lerp_color(colors.bg_card, colors.text_sub, t)
             },
         );
     }
@@ -7087,16 +7064,17 @@ fn known_hosts_file_path() -> std::path::PathBuf {
 
 /// 窗格标题栏的小图标按钮。
 fn pane_icon_button(ui: &mut Ui, icon: fn(&Painter, Rect, Color32), tooltip: &str) -> Response {
+    let colors = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     let t = theme::anim(ui, ("pane_icon", tooltip), resp.hovered());
     if t > 0.0 {
         ui.painter()
-            .rect_filled(rect, 5.0, Color32::from_white_alpha((t * 18.0) as u8));
+            .rect_filled(rect, 5.0, colors.overlay((t * 18.0) as u8));
     }
     icon(
         ui.painter(),
         rect.shrink(5.0),
-        theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t),
+        theme::lerp_color(colors.text_sub, colors.text, t),
     );
     if tooltip.is_empty() {
         resp
@@ -7107,6 +7085,7 @@ fn pane_icon_button(ui: &mut Ui, icon: fn(&Painter, Rect, Color32), tooltip: &st
 
 /// 路径面包屑（文件夹图标 + 分段，点击跳转）。返回被点击的路径。
 fn breadcrumb(ui: &mut Ui, path: &str, icon: fn(&Painter, Rect, Color32)) -> Option<String> {
+    let colors = theme::palette(ui.ctx());
     let mut clicked = None;
     let max_w = ui.available_width().max(40.0);
     ui.allocate_ui_with_layout(
@@ -7136,7 +7115,7 @@ fn breadcrumb(ui: &mut Ui, path: &str, icon: fn(&Painter, Rect, Color32)) -> Opt
                             if i > 0 {
                                 let (r, _) =
                                     ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
-                                icons::chevron_right(ui.painter(), r, Palette::TEXT_FAINT);
+                                icons::chevron_right(ui.painter(), r, colors.text_faint);
                             }
                             let is_root = name == "/";
                             let shown = elide(name, 18);
@@ -7153,10 +7132,10 @@ fn breadcrumb(ui: &mut Ui, path: &str, icon: fn(&Painter, Rect, Color32)) -> Opt
                                 ui.painter().rect_filled(
                                     rect,
                                     5.0,
-                                    Color32::from_white_alpha((t * 16.0) as u8),
+                                    colors.overlay((t * 16.0) as u8),
                                 );
                             }
-                            let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t);
+                            let color = theme::lerp_color(colors.text_dim, colors.text, t);
                             let icon_rect = Rect::from_center_size(
                                 Pos2::new(rect.min.x + 4.0 + 6.5, rect.center().y),
                                 Vec2::splat(13.0),
@@ -7213,22 +7192,23 @@ fn table_cols(inner: Rect) -> TableCols {
     }
 }
 
-/// 文件表格表头（名称 / 修改时间 / 大小 / 类型）：内容区底色、列分隔线、白色文字、排序箭头。
+/// 文件表格表头（名称 / 修改时间 / 大小 / 类型）：内容区底色、列分隔线、排序箭头。
 /// 返回被点击的列（用于切换排序）。
 fn table_header(ui: &mut Ui, side: &str, sort: SortState) -> Option<SortKey> {
+    let colors = theme::palette(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    // 表头底色与内容区一致（#1D2033），靠列分隔线与底线区分
-    painter.rect_filled(rect, 0.0, Palette::BG_WINDOW);
+    // 表头使用纯色底，靠列分隔线与底线区分
+    painter.rect_filled(rect, 0.0, colors.bg_window);
     let inner = rect.shrink2(Vec2::new(14.0, 0.0));
     let cols = table_cols(inner);
     let font = theme::font_medium(13.0);
 
-    // 列分隔线 + 底线（#32364A）
+    // 列分隔线 + 底线
     for x in [cols.sep_time, cols.sep_size, cols.sep_kind] {
         painter.line_segment(
             [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
-            Stroke::new(1.0, Palette::BORDER),
+            Stroke::new(1.0, colors.border),
         );
     }
     painter.line_segment(
@@ -7236,7 +7216,7 @@ fn table_header(ui: &mut Ui, side: &str, sort: SortState) -> Option<SortKey> {
             Pos2::new(rect.min.x, rect.max.y - 0.5),
             Pos2::new(rect.max.x, rect.max.y - 0.5),
         ],
-        Stroke::new(1.0, Palette::BORDER),
+        Stroke::new(1.0, colors.border),
     );
 
     let mut clicked: Option<SortKey> = None;
@@ -7279,14 +7259,14 @@ fn table_header(ui: &mut Ui, side: &str, sort: SortState) -> Option<SortKey> {
             Sense::click(),
         );
         if resp.hovered() {
-            painter.rect_filled(hit, 0.0, Color32::from_white_alpha(8));
+            painter.rect_filled(hit, 0.0, colors.overlay(8));
         }
         painter.text(
             Pos2::new(text_x, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             font.clone(),
-            Palette::TEXT,
+            colors.text,
         );
         // 当前排序列显示升/降箭头
         if sort.key == key {
@@ -7307,7 +7287,7 @@ fn table_header(ui: &mut Ui, side: &str, sort: SortState) -> Option<SortKey> {
             };
             painter.add(egui::Shape::convex_polygon(
                 pts,
-                Palette::TEXT_DIM,
+                colors.text_dim,
                 Stroke::NONE,
             ));
         }
@@ -7328,6 +7308,7 @@ fn file_table_row(
     kind_text: &str,
     selected: bool,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), 30.0),
         Sense::click_and_drag(),
@@ -7336,18 +7317,18 @@ fn file_table_row(
     let painter = ui.painter_at(rect);
     let cols = table_cols(rect);
     if selected {
-        painter.rect_filled(rect, 6.0, Palette::ACCENT_SOFT);
+        painter.rect_filled(rect, 6.0, colors.accent.gamma_multiply(0.20));
     } else if t > 0.0 {
-        painter.rect_filled(rect, 6.0, Color32::from_white_alpha((t * 10.0) as u8));
+        painter.rect_filled(rect, 6.0, colors.overlay((t * 10.0) as u8));
     }
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.min.x + 8.0 + 7.0, rect.center().y),
         Vec2::splat(15.0),
     );
     if is_dir {
-        icons::folder(&painter, icon_rect, Palette::ACCENT);
+        icons::folder(&painter, icon_rect, colors.accent);
     } else {
-        icons::file(&painter, icon_rect, Palette::TEXT_SUB);
+        icons::file(&painter, icon_rect, colors.text_sub);
     }
     let name_w = (cols.sep_time - (rect.min.x + 30.0) - 8.0).max(40.0);
     let name_max = ((name_w / 6.8).floor() as usize).max(8);
@@ -7356,28 +7337,28 @@ fn file_table_row(
         Align2::LEFT_CENTER,
         elide(name, name_max),
         theme::font_medium(12.5),
-        Palette::TEXT,
+        colors.text,
     );
     painter.text(
         Pos2::new(cols.time_x, rect.center().y),
         Align2::LEFT_CENTER,
         time_text,
         theme::font_medium(11.0),
-        Palette::TEXT_SUB,
+        colors.text_sub,
     );
     painter.text(
         Pos2::new(cols.size_x, rect.center().y),
         Align2::LEFT_CENTER,
         size_text,
         theme::font_medium(11.0),
-        Palette::TEXT_SUB,
+        colors.text_sub,
     );
     painter.text(
         Pos2::new(cols.kind_x, rect.center().y),
         Align2::LEFT_CENTER,
         kind_text,
         theme::font_medium(11.0),
-        Palette::TEXT_SUB,
+        colors.text_sub,
     );
     resp
 }
@@ -7405,6 +7386,7 @@ enum PasswordDecision {
 
 /// 密码输入弹窗：凭据不落盘，连接前若内存中没有密码则在此输入（仅保留在内存中）。
 fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordDecision {
+    let colors = theme::palette(ctx);
     let credential = if matches!(prompt.profile.auth, AuthMethod::PrivateKey { .. }) {
         "私钥口令"
     } else {
@@ -7415,12 +7397,12 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
         ui.set_width(400.0);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-            icons::lock(ui.painter(), rect.shrink(5.0), Palette::ACCENT_HOVER);
+            icons::lock(ui.painter(), rect.shrink(5.0), colors.accent_hover);
             ui.add_space(4.0);
             ui.label(theme::semibold(
                 format!("输入{credential}"),
                 16.5,
-                Palette::TEXT,
+                colors.text,
             ));
         });
         ui.add_space(8.0);
@@ -7436,13 +7418,13 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
                 prompt.profile.display_target()
             ))
             .size(13.0)
-            .color(Palette::TEXT_DIM),
+            .color(colors.text_dim),
         );
         ui.add_space(10.0);
 
         // 密码输入框（与抽屉输入框同款：36px 高、10px 圆角、1px 描边、聚焦变强调蓝）
         let frame = Frame::new()
-            .fill(Palette::BG_PANEL)
+            .fill(colors.bg_panel)
             .corner_radius(10.0)
             .inner_margin(Margin::symmetric(10, 0))
             .show(ui, |ui| {
@@ -7462,7 +7444,7 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
                                     RichText::new(credential).font(FontId::proportional(13.0)),
                                 )
                                 .font(FontId::proportional(13.0))
-                                .text_color(Palette::TEXT)
+                                .text_color(colors.text)
                                 .desired_width(f32::INFINITY),
                         );
                         // 弹窗首帧是 sizing pass（不可见），聚焦请求会丢失：
@@ -7485,16 +7467,16 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
         let rect = frame.response.rect;
         let edit_resp = frame.inner;
         let border = if edit_resp.has_focus() {
-            Palette::FOCUS
+            colors.focus
         } else {
-            Palette::BORDER_INPUT
+            colors.border_input
         };
         ui.painter()
             .rect_stroke(rect, 10.0, Stroke::new(1.0, border), StrokeKind::Inside);
 
         if let Some(err) = &prompt.error {
             ui.add_space(8.0);
-            ui.label(RichText::new(err).size(12.0).color(Palette::RED));
+            ui.label(RichText::new(err).size(12.0).color(colors.red));
         }
 
         ui.add_space(10.0);
@@ -7503,11 +7485,11 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
         } else {
             "未勾选保存凭据：密码仅保留在本次运行的内存中。"
         };
-        ui.label(RichText::new(note).size(11.5).color(Palette::TEXT_SUB));
+        ui.label(RichText::new(note).size(11.5).color(colors.text_sub));
 
         ui.add_space(14.0);
         let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(sep, 0.0, Palette::BORDER);
+        ui.painter().rect_filled(sep, 0.0, colors.border);
         ui.add_space(10.0);
 
         // 回车提交
@@ -7540,6 +7522,7 @@ fn mcp_auth_modal(
     prompt: &McpAuthPrompt,
     queue: &VecDeque<McpAuthPrompt>,
 ) -> Option<McpAuthDecision> {
+    let colors = theme::palette(ctx);
     let mut decision: Option<McpAuthDecision> = None;
     let modal = egui::Modal::new(Id::unique("mcp_auth_modal")).show(ctx, |ui| {
         ui.set_width(500.0);
@@ -7550,16 +7533,16 @@ fn mcp_auth_modal(
                 ui.painter(),
                 rect.center(),
                 7.5,
-                Palette::AMBER,
-                Palette::AMBER.gamma_multiply(0.8),
+                colors.amber,
+                colors.amber.gamma_multiply(0.8),
             );
             ui.add_space(4.0);
-            ui.label(theme::semibold("MCP 工具调用授权", 16.0, Palette::TEXT));
+            ui.label(theme::semibold("MCP 工具调用授权", 16.0, colors.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("#{} {}", prompt.conn_id, prompt.client_label))
                         .size(11.5)
-                        .color(Palette::TEXT_SUB),
+                        .color(colors.text_sub),
                 );
             });
         });
@@ -7567,30 +7550,30 @@ fn mcp_auth_modal(
         ui.label(
             RichText::new(format!("待审批 {} 项 · 本项剩余 {} 秒",queue.len()+1,70u64.saturating_sub(prompt.requested.elapsed().as_secs())))
                 .size(12.5)
-                .color(Palette::TEXT_DIM),
+                .color(colors.text_dim),
         );
         ui.add_space(10.0);
 
         Frame::new()
-            .fill(Palette::BG_CARD)
+            .fill(colors.bg_card)
             .corner_radius(8.0)
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_width(476.0);
                 ui.horizontal(|ui| {
-                    ui.label(theme::semibold(&prompt.tool, 13.5, Palette::TEXT));
+                    ui.label(theme::semibold(&prompt.tool, 13.5, colors.text));
                     Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(0xFB, 0xBF, 0x24, 28))
+                        .fill(colors.amber.gamma_multiply(0.11))
                         .corner_radius(4.0)
                         .inner_margin(Margin::symmetric(6, 2))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(if sun_core::mcp::is_tool_read_only(&prompt.tool){"只读"}else{"需确认"}).size(11.0).color(Palette::AMBER));
+                            ui.label(RichText::new(if sun_core::mcp::is_tool_read_only(&prompt.tool){"只读"}else{"需确认"}).size(11.0).color(colors.amber));
                         });
                     if let Some(tab_name) = &prompt.target_tab_name {
                         ui.label(
                             RichText::new(format!("窗口: {tab_name}"))
                                 .size(11.5)
-                                .color(Palette::CYAN),
+                                .color(colors.cyan),
                         );
                     }
                 });
@@ -7599,7 +7582,7 @@ fn mcp_auth_modal(
                     ui.label(
                         RichText::new(&prompt.description)
                             .size(11.5)
-                            .color(Palette::TEXT_SUB),
+                            .color(colors.text_sub),
                     );
                 }
             });
@@ -7615,11 +7598,11 @@ fn mcp_auth_modal(
                 });
             });
         }
-        ui.label(theme::medium("原始参数（敏感字段已隐藏）",12.0,Palette::TEXT_DIM));
+        ui.label(theme::medium("原始参数（敏感字段已隐藏）",12.0,colors.text_dim));
         ui.add_space(4.0);
         Frame::new()
-            .fill(Palette::BG_PANEL)
-            .stroke(Stroke::new(1.0, Palette::BORDER_STRONG))
+            .fill(colors.bg_panel)
+            .stroke(Stroke::new(1.0, colors.border_strong))
             .corner_radius(8.0)
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
@@ -7633,7 +7616,7 @@ fn mcp_auth_modal(
                             egui::Label::new(
                                 RichText::new(&prompt.args_pretty)
                                     .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(Palette::TEXT),
+                                    .color(colors.text),
                             )
                             .wrap(),
                         );
@@ -7642,7 +7625,7 @@ fn mcp_auth_modal(
 
         ui.add_space(14.0);
         let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(sep, 0.0, Palette::BORDER);
+        ui.painter().rect_filled(sep, 0.0, colors.border);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -7670,10 +7653,11 @@ fn mcp_auth_modal(
 
 /// 主机密钥确认弹窗。返回 None 表示保持打开，Some(bool) 表示用户决定。
 fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
+    let colors = theme::palette(ctx);
     let mut decision: Option<bool> = None;
     let modal = egui::Modal::new(Id::unique("host_key_modal")).show(ctx, |ui| {
         ui.set_width(460.0);
-        let accent = if prompt.mismatch { Palette::RED } else { Palette::AMBER };
+        let accent = if prompt.mismatch { colors.red } else { colors.amber };
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
             icons::sun(ui.painter(), rect.center(), 8.0, accent, accent.gamma_multiply(0.8));
@@ -7683,7 +7667,7 @@ fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
             } else {
                 "未知主机密钥"
             };
-            ui.label(theme::semibold(title, 16.5, Palette::TEXT));
+            ui.label(theme::semibold(title, 16.5, colors.text));
         });
         ui.add_space(10.0);
 
@@ -7694,7 +7678,7 @@ fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
                     prompt.host, prompt.port
                 ))
                 .size(13.0)
-                .color(Palette::TEXT_DIM),
+                .color(colors.text_dim),
             );
         } else {
             ui.label(
@@ -7703,15 +7687,15 @@ fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
                     prompt.host, prompt.port
                 ))
                 .size(13.0)
-                .color(Palette::TEXT_DIM),
+                .color(colors.text_dim),
             );
         }
         ui.add_space(10.0);
 
         // 指纹
         Frame::new()
-            .fill(Palette::BG_PANEL)
-            .stroke(Stroke::new(1.0, Palette::BORDER_STRONG))
+            .fill(colors.bg_panel)
+            .stroke(Stroke::new(1.0, colors.border_strong))
             .corner_radius(8.0)
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
@@ -7719,7 +7703,7 @@ fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
                     egui::Label::new(
                         RichText::new(&prompt.fingerprint)
                             .font(FontId::new(12.5, FontFamily::Monospace))
-                            .color(Palette::TEXT),
+                            .color(colors.text),
                     )
                     .wrap(),
                 );
@@ -7732,19 +7716,19 @@ fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
                     "如果确认服务器重装或更换了密钥，请到「已知主机」核对指纹并移除对应记录，再重新连接。",
                 )
                 .size(12.0)
-                .color(Palette::TEXT_SUB),
+                .color(colors.text_sub),
             );
         } else {
             ui.label(
                 RichText::new("接受后会把该指纹写入 ~/.ssh/known_hosts，用于后续连接校验。")
                     .size(12.0)
-                    .color(Palette::TEXT_SUB),
+                    .color(colors.text_sub),
             );
         }
 
         ui.add_space(14.0);
         let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(sep, 0.0, Palette::BORDER);
+        ui.painter().rect_filled(sep, 0.0, colors.border);
         ui.add_space(10.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -7808,9 +7792,9 @@ pub fn action_button_radius(
     kind: ActionKind,
     radius: f32,
 ) -> Response {
+    let colors = theme::palette(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let enabled = ui.is_enabled() && kind != ActionKind::Disabled;
-    let _ = enabled;
     let t = theme::anim(
         ui,
         ("action_btn", text, kind == ActionKind::Primary),
@@ -7819,26 +7803,22 @@ pub fn action_button_radius(
     let painter = ui.painter_at(rect);
     match kind {
         ActionKind::Disabled => {
-            painter.rect_filled(rect, radius, Palette::BG_BTN_MUTED);
+            painter.rect_filled(rect, radius, colors.bg_btn_muted);
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 text,
                 theme::font_medium(13.5),
-                Palette::PLACEHOLDER,
+                colors.placeholder,
             );
         }
         ActionKind::Outline => {
             if t > 0.0 {
-                painter.rect_filled(rect, radius, Color32::from_white_alpha((t * 12.0) as u8));
+                painter.rect_filled(rect, radius, colors.overlay((t * 12.0) as u8));
             }
-            let border = theme::lerp_color(
-                Palette::BORDER_INPUT,
-                Color32::from_rgb(0x5C, 0x61, 0x7C),
-                t,
-            );
+            let border = theme::lerp_color(colors.border_input, colors.border_strong, t);
             painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
-            let color = theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t);
+            let color = theme::lerp_color(colors.text_dim, colors.text, t);
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -7849,19 +7829,24 @@ pub fn action_button_radius(
         }
         ActionKind::Primary | ActionKind::Muted => {
             let (base, hover) = if kind == ActionKind::Primary {
-                (Palette::ACCENT, Palette::ACCENT_HOVER)
+                (colors.accent, colors.button_hover)
             } else {
-                (Palette::BG_BTN_MUTED, Color32::from_rgb(0x3C, 0x41, 0x59))
+                (
+                    colors.bg_btn_muted,
+                    theme::lerp_color(colors.bg_btn_muted, colors.text, 0.08),
+                )
             };
             let mut fill = theme::lerp_color(base, hover, t);
             if resp.is_pointer_button_down_on() {
                 fill = theme::lerp_color(fill, Color32::BLACK, 0.12);
             }
             painter.rect_filled(rect, radius, fill);
-            let color = if enabled {
+            let color = if !enabled {
+                colors.text_faint
+            } else if kind == ActionKind::Primary {
                 Color32::WHITE
             } else {
-                Palette::TEXT_FAINT
+                colors.text
             };
             painter.text(
                 rect.center(),
@@ -7888,14 +7873,15 @@ pub fn action_button(
 
 /// MCP 顶栏切换 pill。
 fn mcp_pill_tab(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let colors = theme::palette(ui.ctx());
     let w = text_width_est(label, 12.5) + 24.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     let t = theme::anim(ui, ("mcp_tab", label), resp.hovered());
     let painter = ui.painter_at(rect);
     let bg = if active {
-        Palette::BG_SEARCH
+        colors.selected
     } else if t > 0.0 {
-        Color32::from_white_alpha((t * 14.0) as u8)
+        colors.overlay((t * 14.0) as u8)
     } else {
         Color32::TRANSPARENT
     };
@@ -7903,9 +7889,9 @@ fn mcp_pill_tab(ui: &mut Ui, label: &str, active: bool) -> Response {
         painter.rect_filled(rect, 7.0, bg);
     }
     let color = if active {
-        Palette::TEXT
+        colors.text
     } else {
-        theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t)
+        theme::lerp_color(colors.text_dim, colors.text, t)
     };
     painter.text(
         rect.center(),
@@ -7919,6 +7905,7 @@ fn mcp_pill_tab(ui: &mut Ui, label: &str, active: bool) -> Response {
 
 /// MCP 分区标题 + 右侧延伸细分隔线（对齐 IDEA 设置风格）。
 fn mcp_section_header(ui: &mut Ui, title: &str) {
+    let colors = theme::palette(ui.ctx());
     let w = ui.available_width().max(80.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 20.0), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -7927,7 +7914,7 @@ fn mcp_section_header(ui: &mut Ui, title: &str) {
         Align2::LEFT_CENTER,
         title,
         theme::font_semibold(13.0),
-        Palette::TEXT,
+        colors.text,
     );
     let line_x = rect.min.x + text_width_est(title, 13.0) + 12.0;
     if line_x < rect.max.x {
@@ -7936,7 +7923,7 @@ fn mcp_section_header(ui: &mut Ui, title: &str) {
                 Pos2::new(line_x, rect.center().y),
                 Pos2::new(rect.max.x, rect.center().y),
             ],
-            Stroke::new(1.0, Palette::BORDER),
+            Stroke::new(1.0, colors.border),
         );
     }
 }
@@ -7961,6 +7948,7 @@ fn mcp_tab_content(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
 
 /// 先排右侧操作，标题只占剩余宽度。egui 会在悬停时显示被省略的全文。
 fn mcp_card_header(ui: &mut Ui, title: impl Into<String>, actions: impl FnOnce(&mut Ui)) {
+    let colors = theme::palette(ui.ctx());
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), 26.0),
         Layout::right_to_left(Align::Center),
@@ -7968,7 +7956,7 @@ fn mcp_card_header(ui: &mut Ui, title: impl Into<String>, actions: impl FnOnce(&
             ui.spacing_mut().item_spacing.x = 8.0;
             actions(ui);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(egui::Label::new(theme::semibold(title, 13.0, Palette::TEXT)).truncate());
+                ui.add(egui::Label::new(theme::semibold(title, 13.0, colors.text)).truncate());
             });
         },
     );
@@ -7976,18 +7964,19 @@ fn mcp_card_header(ui: &mut Ui, title: impl Into<String>, actions: impl FnOnce(&
 
 /// 服务概览统计卡：标签 12px 次级色 + 数值 22px 半粗。
 fn mcp_stat_card(ui: &mut Ui, label: &str, value: &str) {
+    let colors = theme::palette(ui.ctx());
     Frame::new()
-        .fill(Palette::BG_CARD)
+        .fill(colors.bg_card)
         .corner_radius(8.0)
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.vertical(|ui| {
-                ui.label(RichText::new(label).size(12.0).color(Palette::TEXT_SUB));
+                ui.label(RichText::new(label).size(12.0).color(colors.text_sub));
                 ui.label(
                     RichText::new(value)
                         .font(theme::font_semibold(22.0))
-                        .color(Palette::TEXT),
+                        .color(colors.text),
                 );
             });
         });
@@ -7995,14 +7984,16 @@ fn mcp_stat_card(ui: &mut Ui, label: &str, value: &str) {
 
 /// 12.5px 次级说明文字。
 fn mcp_caption(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.5).color(Palette::TEXT_SUB));
+    let colors = theme::palette(ui.ctx());
+    ui.label(RichText::new(text).size(12.5).color(colors.text_sub));
 }
 
 /// 代码片段行：等宽字体，输入框底色圆角。
 fn mcp_code_row(ui: &mut Ui, text: &str) {
+    let colors = theme::palette(ui.ctx());
     Frame::new()
-        .fill(Palette::BG_INPUT)
-        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .fill(colors.bg_input)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(7.0)
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
@@ -8010,21 +8001,22 @@ fn mcp_code_row(ui: &mut Ui, text: &str) {
             ui.label(
                 RichText::new(text)
                     .font(FontId::monospace(12.0))
-                    .color(Palette::TEXT),
+                    .color(colors.text),
             );
         });
 }
 
 /// 可选中小圆片（权限模式 / 范围选择），激活态用搜索框底色。
 fn mcp_chip(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let colors = theme::palette(ui.ctx());
     let w = text_width_est(label, 12.0) + 18.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
     let t = theme::anim(ui, ("mcp_chip", label), resp.hovered());
     let painter = ui.painter_at(rect);
     let bg = if active {
-        Palette::BG_SEARCH
+        colors.selected
     } else if t > 0.0 {
-        Color32::from_white_alpha((t * 14.0) as u8)
+        colors.overlay((t * 14.0) as u8)
     } else {
         Color32::TRANSPARENT
     };
@@ -8035,14 +8027,14 @@ fn mcp_chip(ui: &mut Ui, label: &str, active: bool) -> Response {
         painter.rect_stroke(
             rect,
             6.0,
-            Stroke::new(1.0, Palette::BORDER),
+            Stroke::new(1.0, colors.border),
             StrokeKind::Inside,
         );
     }
     let color = if active {
-        Palette::TEXT
+        colors.text
     } else {
-        theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t)
+        theme::lerp_color(colors.text_sub, colors.text, t)
     };
     painter.text(
         rect.center(),
@@ -8056,6 +8048,7 @@ fn mcp_chip(ui: &mut Ui, label: &str, active: bool) -> Response {
 
 /// 自绘圆角复选框（勾选时呈主题蓝底白对勾）。
 fn mcp_checkbox(ui: &mut Ui, checked: &mut bool, label: &str, enabled: bool) -> bool {
+    let colors = theme::palette(ui.ctx());
     let label_w = if label.is_empty() {
         0.0
     } else {
@@ -8081,7 +8074,7 @@ fn mcp_checkbox(ui: &mut Ui, checked: &mut bool, label: &str, enabled: bool) -> 
         Vec2::splat(16.0),
     );
     if *checked {
-        let fill = theme::lerp_color(Palette::ACCENT, Palette::ACCENT_HOVER, t);
+        let fill = theme::lerp_color(colors.accent, colors.button_hover, t);
         painter.rect_filled(box_rect, 4.0, fill);
         let ck = Stroke::new(1.8, Color32::WHITE);
         let c = box_rect.center();
@@ -8100,12 +8093,8 @@ fn mcp_checkbox(ui: &mut Ui, checked: &mut bool, label: &str, enabled: bool) -> 
             ck,
         );
     } else {
-        painter.rect_filled(box_rect, 4.0, Palette::BG_INPUT);
-        let stroke_color = theme::lerp_color(
-            Palette::BORDER_STRONG,
-            Color32::from_rgb(0x63, 0x69, 0x86),
-            t,
-        );
+        painter.rect_filled(box_rect, 4.0, colors.bg_input);
+        let stroke_color = theme::lerp_color(colors.border_strong, colors.focus, t);
         painter.rect_stroke(
             box_rect,
             4.0,
@@ -8115,13 +8104,9 @@ fn mcp_checkbox(ui: &mut Ui, checked: &mut bool, label: &str, enabled: bool) -> 
     }
     if !label.is_empty() {
         let text_color = if enabled {
-            theme::lerp_color(
-                Palette::TEXT_DIM,
-                Palette::TEXT,
-                if *checked { 1.0 } else { t },
-            )
+            theme::lerp_color(colors.text_dim, colors.text, if *checked { 1.0 } else { t })
         } else {
-            Palette::TEXT_FAINT
+            colors.text_faint
         };
         painter.text(
             Pos2::new(box_rect.max.x + 8.0, rect.center().y),
@@ -8171,8 +8156,9 @@ fn render_audit_entry_card(
     expand_seq: &mut Option<u64>,
     copy_toast: &mut Option<(String, String)>,
 ) {
+    let colors = theme::palette(ui.ctx());
     Frame::new()
-        .fill(Palette::BG_CARD)
+        .fill(colors.bg_card)
         .corner_radius(8.0)
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
@@ -8186,23 +8172,23 @@ fn render_audit_entry_card(
             let cy = row_rect.center().y;
             let (badge_bg, badge_fg, badge_txt) = if entry.ok {
                 (
-                    Color32::from_rgba_unmultiplied(0x4A, 0xDE, 0x80, 32),
-                    Palette::GREEN,
+                    colors.green.gamma_multiply(0.13),
+                    colors.green,
                     "成功",
                 )
             } else {
                 (
-                    Color32::from_rgba_unmultiplied(0xF8, 0x71, 0x71, 32),
-                    Palette::RED,
+                    colors.red.gamma_multiply(0.13),
+                    colors.red,
                     "失败",
                 )
             };
             let chev =
                 Rect::from_center_size(Pos2::new(row_rect.min.x + 10.0, cy), Vec2::splat(11.0));
             if expanded {
-                icons::chevron_down(&painter, chev, Palette::TEXT_SUB);
+                icons::chevron_down(&painter, chev, colors.text_sub);
             } else {
-                icons::chevron_right(&painter, chev, Palette::TEXT_SUB);
+                icons::chevron_right(&painter, chev, colors.text_sub);
             }
             let badge_txt_w = text_width_est(badge_txt, 11.0) + 12.0;
             let badge_rect = Rect::from_min_size(
@@ -8223,18 +8209,18 @@ fn render_audit_entry_card(
                 Align2::LEFT_CENTER,
                 &entry.tool,
                 theme::font_semibold(13.0),
-                Palette::TEXT,
+                colors.text,
             );
             let dur_txt = format!("{} ms", entry.duration_ms);
             let time_txt = entry.timestamp.format("%H:%M:%S%.3f").to_string();
             let dur_w = text_width_est(&dur_txt, 11.5);
-            let hover_k = theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t);
+            let hover_k = theme::lerp_color(colors.text_sub, colors.text, t);
             painter.text(
                 Pos2::new(row_rect.max.x - 2.0, cy),
                 Align2::RIGHT_CENTER,
                 &dur_txt,
                 theme::font_medium(11.5),
-                Palette::TEXT_FAINT,
+                colors.text_faint,
             );
             painter.text(
                 Pos2::new(row_rect.max.x - 2.0 - dur_w - 10.0, cy),
@@ -8270,21 +8256,21 @@ fn render_audit_entry_card(
                 ui.label(
                     RichText::new(format!("入参: {in_preview}"))
                         .font(FontId::monospace(11.0))
-                        .color(Palette::TEXT_SUB),
+                        .color(colors.text_sub),
                 );
                 ui.label(
                     RichText::new(format!("出参: {out_preview}"))
                         .font(FontId::monospace(11.0))
                         .color(if entry.ok {
-                            Palette::TEXT_FAINT
+                            colors.text_faint
                         } else {
-                            Palette::RED
+                            colors.red
                         }),
                 );
             } else {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(theme::medium("入参", 12.0, Palette::TEXT_DIM));
+                    ui.label(theme::medium("入参", 12.0, colors.text_dim));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if small_button(ui, "复制入参", true).clicked() {
                             *copy_toast = Some((entry.input.clone(), "已复制入参到剪贴板".into()));
@@ -8300,9 +8286,9 @@ fn render_audit_entry_card(
                         "出参",
                         12.0,
                         if entry.ok {
-                            Palette::TEXT_DIM
+                            colors.text_dim
                         } else {
-                            Palette::RED
+                            colors.red
                         },
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -8318,11 +8304,12 @@ fn render_audit_entry_card(
 }
 
 fn audit_code_box(ui: &mut Ui, content: &str, width: f32, ok: bool) {
+    let colors = theme::palette(ui.ctx());
     // 记录时已限制字段长度，展开和复制使用相同的留存内容。
     let shown = if content.is_empty() { "(空)" } else { content };
     Frame::new()
-        .fill(Palette::BG_PANEL)
-        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .fill(colors.bg_panel)
+        .stroke(Stroke::new(1.0, colors.border))
         .corner_radius(6.0)
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -8331,7 +8318,7 @@ fn audit_code_box(ui: &mut Ui, content: &str, width: f32, ok: bool) {
                 egui::Label::new(
                     RichText::new(shown)
                         .font(FontId::monospace(11.5))
-                        .color(if ok { Palette::TEXT_DIM } else { Palette::RED }),
+                        .color(if ok { colors.text_dim } else { colors.red }),
                 )
                 .wrap(),
             );
@@ -8344,6 +8331,7 @@ fn small_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
 
 /// `size` 同时决定文字与按钮内边距，横幅等需要与 13px 正文同基线的场景用 13.0。
 fn small_button_sized(ui: &mut Ui, text: &str, enabled: bool, size: f32) -> Response {
+    let colors = theme::palette(ui.ctx());
     let w = text_width_est(text, size) + 20.0;
     let sense = if enabled {
         Sense::click()
@@ -8354,19 +8342,15 @@ fn small_button_sized(ui: &mut Ui, text: &str, enabled: bool, size: f32) -> Resp
     let t = theme::anim(ui, ("small_btn", text), resp.hovered() && enabled);
     let painter = ui.painter_at(rect);
     let bg = if enabled {
-        theme::lerp_color(
-            Color32::from_white_alpha(16),
-            Color32::from_white_alpha(30),
-            t,
-        )
+        theme::lerp_color(colors.overlay(16), colors.overlay(30), t)
     } else {
-        Color32::from_white_alpha(8)
+        colors.overlay(8)
     };
     painter.rect_filled(rect, 6.0, bg);
     let color = if enabled {
-        theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t)
+        theme::lerp_color(colors.text_dim, colors.text, t)
     } else {
-        Palette::TEXT_FAINT
+        colors.text_faint
     };
     painter.text(
         rect.center(),
@@ -8524,6 +8508,60 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ]
+    }
+
+    #[test]
+    fn software_themes_keep_the_host_layout_and_editor_draft() {
+        let mut app = test_app();
+        app.open_editor(ProfileEditor::new());
+        app.editor.as_mut().unwrap().working.name = "尚未保存".into();
+        let positions = |shapes: &[egui::epaint::ClippedShape]| {
+            ["SFTP", "密钥", "新建主机", "本地终端", "地址", "仅保存"]
+                .map(|label| text_rect(shapes, label).unwrap_or_else(|| panic!("{label}")))
+        };
+        test_frame(&mut app);
+        let expected = positions(&render(&mut app, vec![]));
+        for theme in AppTheme::ALL {
+            app.app_theme = theme;
+            let shapes = render(&mut app, vec![]);
+            assert_eq!(positions(&shapes), expected, "{theme:?}");
+            let colors = theme.palette();
+            let style = app.ctx.global_style();
+            assert_eq!(style.visuals.dark_mode, colors.dark);
+            assert_eq!(style.visuals.override_text_color, Some(colors.text));
+            assert!(shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.fill == colors.bg_top && r.rect.height() == TOP_BAR_H
+            )));
+            assert_eq!(app.editor.as_ref().unwrap().working.name, "尚未保存");
+        }
+    }
+
+    #[test]
+    fn software_themes_preserve_the_terminal_session_and_its_own_colors() {
+        let mut app = test_app();
+        let id = app.attach_tab(
+            Profile::new("demo", "localhost", "u"),
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().1,
+        );
+        app.terminal_theme = 4;
+        app.terminal_font_size = 16.;
+        app.terminal_ligatures = true;
+        app.tabs[0].term.process(b"hello");
+        test_frame(&mut app);
+        let initial = text_rect(&render(&mut app, vec![]), "hello").unwrap();
+        for theme in AppTheme::ALL {
+            app.app_theme = theme;
+            let shapes = render(&mut app, vec![]);
+            assert_eq!(app.tabs[app.active.unwrap()].id, id);
+            assert_eq!(app.terminal_theme, 4);
+            assert_eq!(app.terminal_font_size, 16.);
+            assert!(app.terminal_ligatures);
+            assert_eq!(text_rect(&shapes, "hello"), Some(initial));
+            assert!(shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.fill == TERM_THEMES[4].bg && r.rect.height() > 500.
+            )));
+        }
     }
 
     #[test]

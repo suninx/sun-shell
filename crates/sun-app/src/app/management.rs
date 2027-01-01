@@ -4,8 +4,9 @@ use super::*;
 type Icon = fn(&Painter, Rect, Color32);
 
 pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let colors = theme::palette(ui.ctx());
     Frame::new()
-        .fill(Palette::BG_SIDEBAR)
+        .fill(colors.bg_sidebar)
         .inner_margin(Margin::symmetric(16, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -18,9 +19,10 @@ pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn search(ui: &mut Ui, query: &mut String, hint: &str) {
+    let colors = theme::palette(ui.ctx());
     let width = (ui.available_width() * 0.45).min(400.0);
     Frame::new()
-        .fill(Palette::BG_SEARCH)
+        .fill(colors.bg_search)
         .corner_radius(8.0)
         .inner_margin(Margin::symmetric(10, 0))
         .show(ui, |ui| {
@@ -29,8 +31,8 @@ pub(super) fn search(ui: &mut Ui, query: &mut String, hint: &str) {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    icons::search(ui.painter(), icon, Palette::TEXT_DIM);
-                    ui.visuals_mut().weak_text_color = Some(Palette::PLACEHOLDER_LIGHT);
+                    icons::search(ui.painter(), icon, colors.text_dim);
+                    ui.visuals_mut().weak_text_color = Some(colors.search_placeholder);
                     let show_clear = !query.is_empty();
                     let extra = if show_clear { 32.0 } else { 0.0 };
                     let response = ui.add(
@@ -39,7 +41,7 @@ pub(super) fn search(ui: &mut Ui, query: &mut String, hint: &str) {
                             .frame(Frame::new())
                             .align(Align2::LEFT_CENTER)
                             .hint_text(hint)
-                            .text_color(Palette::TEXT)
+                            .text_color(colors.text)
                             .desired_width(ui.available_width() - extra),
                     );
                     if show_clear && pane_icon_button(ui, icons::close, "清空搜索").clicked() {
@@ -67,11 +69,13 @@ pub(super) fn body(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn caption(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text).size(12.0).color(Palette::TEXT_SUB));
+    let colors = theme::palette(ui.ctx());
+    ui.label(RichText::new(text).size(12.0).color(colors.text_sub));
 }
 
 pub(super) fn heading(ui: &mut Ui, title: &str, hint: impl Into<String>) {
-    ui.label(theme::semibold(title, 13.0, Palette::TEXT));
+    let colors = theme::palette(ui.ctx());
+    ui.label(theme::semibold(title, 13.0, colors.text));
     caption(ui, hint);
     ui.add_space(10.0);
 }
@@ -83,15 +87,16 @@ pub(super) fn empty(
     hint: &str,
     action: Option<&str>,
 ) -> bool {
+    let colors = theme::palette(ui.ctx());
     ui.add_space(80.0);
     ui.vertical_centered(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-        ui.painter().rect_filled(rect, 14.0, Palette::BG_CARD);
-        icon(ui.painter(), rect.shrink(16.0), Palette::TEXT_SUB);
+        ui.painter().rect_filled(rect, 14.0, colors.bg_card);
+        icon(ui.painter(), rect.shrink(16.0), colors.text_sub);
         ui.add_space(12.0);
-        ui.label(theme::semibold(title, 16.0, Palette::TEXT));
+        ui.label(theme::semibold(title, 16.0, colors.text));
         ui.add_space(2.0);
-        ui.label(RichText::new(hint).size(12.5).color(Palette::TEXT_SUB));
+        ui.label(RichText::new(hint).size(12.5).color(colors.text_sub));
         action.is_some_and(|label| {
             ui.add_space(14.0);
             action_button(ui, label, 112.0, 34.0, ActionKind::Primary).clicked()
@@ -100,15 +105,16 @@ pub(super) fn empty(
     .inner
 }
 
-fn card_frame() -> Frame {
+fn card_frame(ui: &Ui) -> Frame {
+    let colors = theme::palette(ui.ctx());
     Frame::new()
-        .fill(Palette::BG_CARD)
+        .fill(colors.bg_card)
         .corner_radius(8.0)
         .inner_margin(Margin::symmetric(14, 12))
 }
 
 pub(super) fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    card_frame().show(ui, |ui| {
+    card_frame(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
         add(ui);
@@ -138,7 +144,8 @@ pub(super) fn entry(
     fingerprint: Option<&str>,
     actions: impl FnOnce(&mut Ui),
 ) {
-    let mut frame = card_frame().begin(ui);
+    let colors = theme::palette(ui.ctx());
+    let mut frame = card_frame(ui).begin(ui);
     let content = &mut frame.content_ui;
     content.set_width(content.available_width());
     content.spacing_mut().item_spacing = Vec2::splat(8.0);
@@ -155,9 +162,7 @@ pub(super) fn entry(
                 actions(ui);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add(
-                        egui::Label::new(theme::semibold(title, 13.0, Palette::TEXT)).truncate(),
-                    );
+                    ui.add(egui::Label::new(theme::semibold(title, 13.0, colors.text)).truncate());
                     ui.add(egui::Label::new(subtitle).truncate());
                 });
             });
@@ -174,14 +179,14 @@ pub(super) fn entry(
             egui::Label::new(
                 RichText::new(value)
                     .font(FontId::monospace(size))
-                    .color(Palette::TEXT_DIM),
+                    .color(colors.text_dim),
             )
             .truncate(),
         );
     }
     let rect = frame.frame.outer_rect(content.min_rect());
     let hover = theme::anim(ui, "entry", ui.rect_contains_pointer(rect));
-    frame.frame.fill = theme::lerp_color(Palette::BG_CARD, Palette::BG_CARD_HOVER, hover);
+    frame.frame.fill = theme::lerp_color(colors.bg_card, colors.bg_card_hover, hover);
     frame.end(ui);
 }
 
@@ -190,10 +195,11 @@ pub(super) fn dialog(ui: &Ui, id: &'static str) -> egui::Modal {
 }
 
 pub(super) fn dialog_title(ui: &mut Ui, icon: Icon, title: &str) {
+    let colors = theme::palette(ui.ctx());
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-        icon(ui.painter(), r.shrink(4.0), Palette::ACCENT_HOVER);
-        ui.label(theme::semibold(title, 16.5, Palette::TEXT));
+        icon(ui.painter(), r.shrink(4.0), colors.accent_hover);
+        ui.label(theme::semibold(title, 16.5, colors.text));
     });
     ui.add_space(4.0);
 }
@@ -227,6 +233,7 @@ mod tests {
     #[test]
     fn management_toolbars_fill_the_panel_and_empty_states_are_centered() {
         let mut app = test_app();
+        let colors = theme::palette(&app.ctx);
         app.keys.cache = Some(Ok(Vec::new()));
         app.known_hosts_cache = Some(ssh::hosts::HostFile::load(
             app.store.path().with_extension("hosts"),
@@ -243,7 +250,7 @@ mod tests {
                 let shapes = render_at(&mut app, size, vec![]);
                 assert!(
                     shapes.iter().any(|s| matches!(&s.shape,
-                        egui::Shape::Rect(r) if r.fill == Palette::BG_SIDEBAR
+                        egui::Shape::Rect(r) if r.fill == colors.bg_sidebar
                         && (r.rect.left() - SIDEBAR_W).abs() < 1.
                         && (r.rect.top() - TOP_BAR_H).abs() < 1.
                         && (r.rect.right() - size.x).abs() < 1.

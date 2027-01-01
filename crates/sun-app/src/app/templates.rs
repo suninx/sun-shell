@@ -78,6 +78,7 @@ impl Templates {
 
 impl SunApp {
     pub(super) fn templates_ui(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let state = &mut self.templates;
         let mut change = None;
         let mut preview = false;
@@ -97,7 +98,7 @@ impl SunApp {
                 }
             });
             if let Some(e) = &state.error {
-                ui.colored_label(Palette::RED, e);
+                ui.colored_label(colors.red, e);
                 return;
             }
             ui.weak("模板加密保存在本机。每次执行须选定窗口。请勿填写凭据。");
@@ -174,7 +175,7 @@ impl SunApp {
                             ui.monospace(single_line_preview(&t.command, 96));
                             if state.remove == Some(t.id) {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.colored_label(Palette::AMBER, "确认删除此模板？");
+                                    ui.colored_label(colors.amber, "确认删除此模板？");
                                     if ui.button("确认删除").clicked() {
                                         change = Some((t.id, None));
                                     }

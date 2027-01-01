@@ -48,6 +48,7 @@ fn transport_check(port: u16) -> (bool, bool) {
 }
 impl SunApp {
     pub(super) fn overview_ui(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         if let Some(rx) = &self.diagnostics.pending {
             match rx.try_recv() {
                 Ok(lines) => {
@@ -117,7 +118,7 @@ impl SunApp {
                 ui.label(
                     RichText::new(format!("{hint} · {}", names.join(", ")))
                         .size(12.5)
-                        .color(Palette::AMBER),
+                        .color(colors.amber),
                 );
             }
             if self.mcp_paused {
@@ -125,7 +126,7 @@ impl SunApp {
                 ui.label(
                     RichText::new("MCP 已全局暂停，请点击顶栏「恢复全局 MCP」继续。")
                         .size(12.5)
-                        .color(Palette::AMBER),
+                        .color(colors.amber),
                 );
             }
             if port.is_none() {
@@ -194,8 +195,8 @@ impl SunApp {
             if !self.diagnostics.results.is_empty() {
                 ui.add_space(10.0);
                 Frame::new()
-                    .fill(Palette::BG_INPUT)
-                    .stroke(Stroke::new(1.0, Palette::BORDER))
+                    .fill(colors.bg_input)
+                    .stroke(Stroke::new(1.0, colors.border))
                     .corner_radius(8.0)
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
@@ -205,7 +206,7 @@ impl SunApp {
                                 ui.label(
                                     RichText::new(row)
                                         .font(FontId::monospace(12.0))
-                                        .color(Palette::TEXT),
+                                        .color(colors.text),
                                 );
                             }
                         });
@@ -254,6 +255,7 @@ mod tests {
     #[test]
     fn overview_stat_cards_fit_the_content_width() {
         let mut app = mcp_test_app(McpSubTab::Overview);
+        let colors = theme::palette(&app.ctx);
         for width in [980., 1280.] {
             let shapes = render_at(&mut app, Vec2::new(width, 640.), vec![]);
             let header = text_rect(&shapes, "服务概览").unwrap();
@@ -261,7 +263,7 @@ mod tests {
                 .iter()
                 .filter_map(|s| match &s.shape {
                     egui::Shape::Rect(r)
-                        if r.fill == Palette::BG_CARD
+                        if r.fill == colors.bg_card
                             && r.rect.left() >= SIDEBAR_W
                             && r.rect.top() > header.bottom() =>
                     {

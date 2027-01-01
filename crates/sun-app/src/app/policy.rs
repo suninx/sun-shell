@@ -9,13 +9,10 @@ pub(super) fn tool_name<'a>(cmd: &'a str, args: &Value) -> &'a str {
 }
 
 fn policy_operations(ui: &mut Ui, rule: &mut HostPolicy) {
+    let colors = theme::palette(ui.ctx());
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        ui.label(
-            RichText::new("允许操作")
-                .size(12.0)
-                .color(Palette::TEXT_SUB),
-        );
+        ui.label(RichText::new("允许操作").size(12.0).color(colors.text_sub));
         for (key, label) in [
             ("get_screen", "读屏"),
             ("send_input", "输入"),
@@ -108,6 +105,7 @@ impl SunApp {
     }
 
     pub(super) fn policy_ui(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         let mut changed = false;
         mcp_tab_content(ui, "policies_scroll", |ui| {
             mcp_section_header(ui, "主机和分组权限");
@@ -138,7 +136,7 @@ impl SunApp {
             for (group, parent, label, id) in groups.chain(hosts) {
                 ui.push_id((group, &id), |ui| {
                     Frame::new()
-                        .fill(Palette::BG_CARD)
+                        .fill(colors.bg_card)
                         .corner_radius(8.0)
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
@@ -162,7 +160,7 @@ impl SunApp {
                                     );
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(source).size(12.0).color(Palette::TEXT_FAINT),
+                                        RichText::new(source).size(12.0).color(colors.text_faint),
                                     )
                                     .truncate(),
                                 );
@@ -201,9 +199,9 @@ impl SunApp {
                                             };
                                             ui.label(RichText::new(text).size(12.0).color(
                                                 if left > 0 {
-                                                    Palette::TEXT_SUB
+                                                    colors.text_sub
                                                 } else {
-                                                    Palette::AMBER
+                                                    colors.amber
                                                 },
                                             ));
                                             ui.ctx().request_repaint_after(Duration::from_secs(1));

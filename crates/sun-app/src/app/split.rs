@@ -26,6 +26,7 @@ impl Split {
 impl SunApp {
     /// 顶栏从右至左布局。弹出菜单绑定到发起分屏的会话，切换标签后不会选错目标。
     pub(super) fn layout_tools(&mut self, ui: &mut Ui, active: usize) {
+        let colors = theme::palette(ui.ctx());
         let id = self.tabs[active].id;
         let current = self.split.filter(|s| s.contains(id));
         let mut detach = false;
@@ -36,7 +37,7 @@ impl SunApp {
                 Layout::right_to_left(Align::Center),
                 |ui| {
                     ui.painter()
-                        .rect_filled(ui.max_rect(), 7., Color32::from_white_alpha(10));
+                        .rect_filled(ui.max_rect(), 7., colors.overlay(10));
                     ui.spacing_mut().item_spacing.x = 1.;
                     ui.add_space(3.);
                     detach =
@@ -53,7 +54,7 @@ impl SunApp {
                             icon,
                             "",
                             label,
-                            selected.then_some(Palette::ACCENT_HOVER),
+                            selected.then_some(colors.accent_hover),
                         );
                         let peers = self
                             .tabs
@@ -93,6 +94,7 @@ impl SunApp {
     }
 
     pub(super) fn terminal_layout(&mut self, ui: &mut Ui, active: usize) {
+        let colors = theme::palette(ui.ctx());
         let id = self.tabs[active].id;
         let Some(mut split) = self.split.filter(|s| s.contains(id)) else {
             let action = self.terminal_pane(ui, active, true);
@@ -136,9 +138,9 @@ impl SunApp {
             bar,
             0.,
             if divider.hovered() || divider.dragged() {
-                Palette::ACCENT
+                colors.accent
             } else {
-                Palette::BORDER
+                colors.border
             },
         );
         let panes = [(first, left), (second, right)];
@@ -169,7 +171,7 @@ impl SunApp {
                         ui.painter().rect_stroke(
                             rect,
                             0.,
-                            Stroke::new(1., Palette::ACCENT),
+                            Stroke::new(1., colors.accent),
                             StrokeKind::Inside,
                         );
                     }

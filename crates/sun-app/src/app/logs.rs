@@ -184,6 +184,7 @@ impl EventLog {
     }
 
     pub(super) fn ui(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
         management::toolbar(ui, |ui| {
             management::search(ui, &mut self.query, "搜索主机或端口");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -213,8 +214,7 @@ impl EventLog {
                 }
                 ui.add_space(8.0);
                 let (divider, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(divider, 0.0, Palette::BORDER_STRONG);
+                ui.painter().rect_filled(divider, 0.0, colors.border_strong);
                 ui.add_space(8.0);
                 for outcome in [
                     None,
@@ -268,41 +268,39 @@ impl EventLog {
 }
 
 fn log_row(ui: &mut Ui, entry: Option<&Entry>) {
+    let colors = theme::palette(ui.ctx());
     let height = if entry.is_some() { 40.0 } else { 30.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
     let cells = if let Some(r) = entry {
-        ui.painter().hline(
-            rect.x_range(),
-            rect.top(),
-            Stroke::new(1.0, Palette::BORDER),
-        );
+        ui.painter()
+            .hline(rect.x_range(), rect.top(), Stroke::new(1.0, colors.border));
         let color = match r.outcome {
-            Outcome::Ok => Palette::GREEN,
-            Outcome::Failed => Palette::RED,
-            Outcome::Closed => Palette::TEXT_DIM,
-            Outcome::Cancelled => Palette::AMBER,
+            Outcome::Ok => colors.green,
+            Outcome::Failed => colors.red,
+            Outcome::Closed => colors.text_dim,
+            Outcome::Cancelled => colors.amber,
         };
         [
             theme::medium(
                 r.time.format("%m-%d %H:%M:%S").to_string(),
                 12.0,
-                Palette::TEXT_DIM,
+                colors.text_dim,
             ),
-            theme::medium(&r.host, 12.5, Palette::TEXT),
-            theme::medium(r.action, 12.5, Palette::TEXT),
+            theme::medium(&r.host, 12.5, colors.text),
+            theme::medium(r.action, 12.5, colors.text),
             theme::medium(r.outcome.label(), 12.0, color),
             theme::medium(
                 if r.detail.is_empty() { "—" } else { r.detail },
                 12.0,
-                Palette::TEXT_DIM,
+                colors.text_dim,
             ),
         ]
     } else {
         ["时间", "主机", "操作", "结果", "详情"]
-            .map(|label| theme::medium(label, 12.0, Palette::TEXT_SUB))
+            .map(|label| theme::medium(label, 12.0, colors.text_sub))
     };
     let flexible = (rect.width() - 320.0).max(0.0);
     let widths = [130.0, flexible * 0.55, 108.0, 82.0, flexible * 0.45];
