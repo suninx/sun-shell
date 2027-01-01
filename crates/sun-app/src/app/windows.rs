@@ -66,14 +66,13 @@ impl SunApp {
                 .with_title(title)
                 .with_inner_size([880., 560.])
                 .with_min_inner_size([360., 240.]);
-            let mut close = false;
-            let mut dock = false;
+            let mut action = terminal_bar::PaneAction::None;
             ctx.show_viewport_immediate(viewport(id), builder, |ui, class| {
                 let child = ui.ctx().clone();
                 if class != egui::ViewportClass::EmbeddedWindow
                     && child.input(|i| i.viewport().close_requested())
                 {
-                    close = true;
+                    action = terminal_bar::PaneAction::Close;
                     return;
                 }
                 let mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
@@ -93,26 +92,12 @@ impl SunApp {
                 egui::CentralPanel::no_frame()
                     .frame(Frame::new().fill(Palette::BG_WINDOW))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(tab_title(&self.tabs[i]));
-                            dock = ui.button("移回主窗口").clicked();
-                            if !self.mcp_paused && ui.button("全局暂停 AI").clicked() {
-                                self.pause_all();
-                            }
-                            if ui.button("关闭会话").clicked() {
-                                close = true;
-                            }
-                        });
-                        self.terminal_pane(ui, i, child.input(|i| i.focused));
+                        action = self.terminal_pane(ui, i, child.input(|i| i.focused));
                     });
             });
-            if close {
-                self.close_tab(i);
-                if !self.tabs.iter().any(|t| t.detached) {
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                }
-            } else if dock {
-                self.reattach(i);
+            self.apply_pane_action(i, action);
+            if action == terminal_bar::PaneAction::Close && !self.tabs.iter().any(|t| t.detached) {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             }
         }
     }

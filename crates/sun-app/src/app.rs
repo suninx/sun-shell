@@ -51,6 +51,7 @@ mod privacy;
 mod snippets;
 mod split;
 mod templates;
+mod terminal_bar;
 mod timeline;
 mod transfers;
 mod tunnels;
@@ -1413,7 +1414,6 @@ impl SunApp {
         let mut top_action = TabAction::None;
         let mut disconnect = false;
         let mut toggle_dock = false;
-        let mut toggle_window_brave = false;
         let mut privacy = false;
         let mut screenshot = false;
 
@@ -1435,12 +1435,12 @@ impl SunApp {
 
         let view = self.view;
         let active = self.active;
-        let active_tab = active.and_then(|i| self.tabs.get(i));
+        let active_tab = active
+            .and_then(|i| self.tabs.get(i))
+            .filter(|t| !t.detached);
         let active_profile = active_tab.map(|t| t.profile.clone());
         let active_status = active_tab.map(|t| t.status.clone());
-        let active_win_brave = active_tab.is_some_and(|t| t.mcp_brave);
-        let global_brave = self.mcp_settings.brave_mode;
-        let tabs = &self.tabs;
+        let local = active_tab.is_some_and(|tab| tab.local);
         let dock_open = self.terminal_settings_open;
 
         ui.horizontal_centered(|ui| {
@@ -1470,43 +1470,6 @@ impl SunApp {
                 .rect_filled(sep, 0.0, Color32::from_white_alpha(24));
             ui.add_space(4.0);
 
-            // 终端标签页
-            for (i, tab) in tabs.iter().enumerate().filter(|(_, tab)| !tab.detached) {
-                let is_active = view == View::Terminal && active == Some(i);
-                match tab_pill(ui, tab, is_active) {
-                    TabClick::Activate => activate = Some(i),
-                    TabClick::Close => close = Some(i),
-                    TabClick::None => {}
-                }
-            }
-
-            if tabs.iter().any(|tab| tab.detached) {
-                ui.menu_button("独立窗口", |ui| {
-                    for tab in tabs.iter().filter(|tab| tab.detached) {
-                        if ui.button(tab_title(tab)).clicked() {
-                            windows::focus(ui.ctx(), tab.id);
-                            ui.close();
-                        }
-                    }
-                });
-            }
-
-            // 新建按钮
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-            let t = theme::anim(ui, "top_new_btn", resp.hovered());
-            if t > 0.0 {
-                ui.painter()
-                    .rect_filled(rect, 6.0, Color32::from_white_alpha((t * 18.0) as u8));
-            }
-            icons::plus(
-                ui.painter(),
-                rect.shrink(8.0),
-                theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t),
-            );
-            if resp.on_hover_text("新建连接").clicked() {
-                new_clicked = true;
-            }
-
             // 右侧：会话操作 + 外观面板折叠按钮
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1527,7 +1490,7 @@ impl SunApp {
                         toggle_dock = true;
                     }
 
-                    if let (Some(profile), Some(status)) = (&active_profile, &active_status) {
+                    if let (Some(i), Some(status)) = (active, &active_status) {
                         let can_disconnect =
                             matches!(status, TabStatus::Connecting | TabStatus::Connected);
                         ui.add_space(4.0);
@@ -1550,34 +1513,85 @@ impl SunApp {
                         if top_icon_button(ui, icons::refresh, "重新连接", false).clicked() {
                             top_action = TabAction::Reconnect;
                         }
-                        if !active_tab.is_some_and(|t| t.local) {
-                            // 编辑主机
-                            if top_icon_button(ui, icons::pencil, "编辑主机", false).clicked() {
-                                top_action = TabAction::EditProfile;
-                            }
-                            // 当前窗口 Brave 模式切换
-                            if window_brave_pill(ui, active_win_brave, global_brave).clicked() {
-                                toggle_window_brave = true;
-                            }
+                        if !local && top_icon_button(ui, icons::pencil, "编辑主机", false).clicked()
+                        {
+                            top_action = TabAction::EditProfile;
                         }
-
-                        ui.add_space(6.0);
-                        let (dot, text) = match status {
-                            TabStatus::Connecting => (Palette::AMBER, "连接中…"),
-                            TabStatus::Connected => (Palette::GREEN, "已连接"),
-                            TabStatus::Closed(_) => (Palette::TEXT_FAINT, "已结束"),
-                            TabStatus::Failed(_) => (Palette::RED, "连接失败"),
-                        };
-                        ui.label(RichText::new(text).size(11.0).color(Palette::TEXT_FAINT));
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 2.8, dot);
-                        ui.label(
-                            RichText::new(profile.display_target())
-                                .size(11.5)
-                                .color(Palette::TEXT_DIM),
-                        );
+                        terminal_bar::separator(ui);
+                        self.layout_tools(ui, i);
                     }
                 }
+                // 优先保留布局操作，再分配终端标签的可用宽度。
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    let has_windows = self.tabs.iter().any(|tab| tab.detached);
+                    let tabs: Vec<_> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| !t.detached)
+                        .collect();
+                    let gap = ui.spacing().item_spacing.x;
+                    let room =
+                        ui.available_width() - 28. - if has_windows { 26. + gap } else { 0. };
+                    let overflow = tabs.len() as f32 * (98. + gap) > room;
+                    let room = room - if overflow { 26. + gap } else { 0. };
+                    let count = tabs.len().min((room / (98. + gap)).floor() as usize).max(1);
+                    let width = (room / count as f32 - gap).max(1.);
+                    let active_pos = tabs
+                        .iter()
+                        .position(|(i, _)| Some(*i) == self.active)
+                        .unwrap_or(0);
+                    let first = (active_pos + 1).saturating_sub(count);
+                    for &(i, tab) in tabs.iter().skip(first).take(count) {
+                        let current = view == View::Terminal && self.active == Some(i);
+                        let controlled = !self.mcp_paused && tab.is_mcp_controlled();
+                        let brave = self.mcp_settings.brave_mode || tab.mcp_brave;
+                        match tab_pill(ui, tab, current, width, controlled, brave) {
+                            TabClick::Activate => activate = Some(i),
+                            TabClick::Close => close = Some(i),
+                            TabClick::None => {}
+                        }
+                    }
+                    if overflow {
+                        let button =
+                            top_icon_button(ui, icons::chevron_down, "所有终端标签", false);
+                        if let Some(i) = terminal_bar::tab_menu(
+                            &button,
+                            "所有终端标签",
+                            tabs.into_iter(),
+                            self.active,
+                        ) {
+                            activate = Some(i);
+                        }
+                    }
+                    if has_windows {
+                        let button = top_icon_button(ui, icons::windows, "独立窗口", false);
+                        let detached = self.tabs.iter().enumerate().filter(|(_, t)| t.detached);
+                        if let Some(i) = terminal_bar::tab_menu(&button, "独立窗口", detached, None)
+                        {
+                            windows::focus(ui.ctx(), self.tabs[i].id);
+                        }
+                    }
+                    // 新建按钮
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                    let t = theme::anim(ui, "top_new_btn", resp.hovered());
+                    if t > 0.0 {
+                        ui.painter().rect_filled(
+                            rect,
+                            6.0,
+                            Color32::from_white_alpha((t * 18.0) as u8),
+                        );
+                    }
+                    icons::plus(
+                        ui.painter(),
+                        rect.shrink(8.0),
+                        theme::lerp_color(Palette::TEXT_DIM, Palette::TEXT, t),
+                    );
+                    if resp.on_hover_text("新建连接").clicked() {
+                        new_clicked = true;
+                    }
+                });
             });
         });
 
@@ -1592,30 +1606,6 @@ impl SunApp {
         }
         if toggle_dock {
             self.terminal_settings_open = !self.terminal_settings_open;
-        }
-        if toggle_window_brave
-            && !self.mcp_paused
-            && self
-                .active
-                .and_then(|i| self.tabs.get(i))
-                .is_some_and(|t| t.access == Access::Open)
-        {
-            if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
-                self.tabs[i].mcp_brave = !self.tabs[i].mcp_brave;
-                let on = self.tabs[i].mcp_brave;
-                if on {
-                    let tid = self.tabs[i].id;
-                    self.approve_tab_pending_mcp_auth(self.ctx.clone(), tid);
-                }
-                self.toast(
-                    if on {
-                        "已开启当前窗口 Brave 模式（该窗口 MCP 操作不再弹窗）"
-                    } else {
-                        "已关闭当前窗口 Brave 模式"
-                    },
-                    false,
-                );
-            }
         }
         if disconnect {
             if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
@@ -2151,12 +2141,15 @@ impl SunApp {
         self.terminal_layout(ui, active);
     }
 
-    fn terminal_pane(&mut self, ui: &mut Ui, active: usize, allow_input: bool) {
-        // 终端占满剩余区域（MCP 接管时展示实时指令条 + 边框特效）
+    fn terminal_pane(
+        &mut self,
+        ui: &mut Ui,
+        active: usize,
+        allow_input: bool,
+    ) -> terminal_bar::PaneAction {
+        let action = self.terminal_bar(ui, active, allow_input);
         let outer_rect = ui.available_rect_before_wrap();
-        let mut toggle_brave = false;
-        let mut access = None;
-        let mut interrupt = false;
+        let mut pause = false;
         {
             let theme_idx = self.terminal_theme.min(TERM_THEMES.len() - 1);
             let theme = &TERM_THEMES[theme_idx];
@@ -2164,12 +2157,6 @@ impl SunApp {
             let tab = &mut self.tabs[active];
             let connected = tab.status == TabStatus::Connected;
             let mcp_active = tab.is_mcp_controlled();
-            let show_mcp_bar = self.control.is_some()
-                || self.mcp_paused
-                || tab.access != Access::Open
-                || mcp_active
-                || tab.mcp_brave
-                || !tab.mcp_commands.is_empty();
 
             ui.push_id(tab.id, |ui| {
                 if connected && tab.profile.forward_x11 {
@@ -2184,165 +2171,9 @@ impl SunApp {
                     ui.colored_label(Palette::AMBER, "SSH Agent 转发已启用");
                 }
                 if tab.local {
-                    ui.label("本地终端 · 仅限手动操作");
                     if let TabStatus::Closed(msg) | TabStatus::Failed(msg) = &tab.status {
                         ui.weak(msg);
                     }
-                } else if show_mcp_bar {
-                    let bar_bg = if mcp_active {
-                        Color32::from_rgb(0x13, 0x1D, 0x33)
-                    } else {
-                        Color32::from_rgb(0x16, 0x19, 0x2B)
-                    };
-                    Frame::new()
-                        .fill(bar_bg)
-                        .inner_margin(Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.set_width((ui.available_width()).max(120.0));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let (br, _) =
-                                    ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                                let accent = if tab.mcp_brave {
-                                    Palette::AMBER
-                                } else if mcp_active {
-                                    Palette::CYAN
-                                } else {
-                                    Palette::TEXT_SUB
-                                };
-                                icons::bot(ui.painter(), br, accent);
-                                let status_text = if self.mcp_paused {
-                                    "AI 全局已暂停".into()
-                                } else if tab.access == Access::Revoked {
-                                    "已收回 AI 权限".into()
-                                } else if tab.access == Access::Paused {
-                                    "AI 已暂停".into()
-                                } else if mcp_active {
-                                    match &tab.mcp_last_client {
-                                        Some(c) => format!("MCP 控制中 · {c}"),
-                                        None => "MCP 控制中".to_string(),
-                                    }
-                                } else if tab.mcp_brave {
-                                    "当前窗口 Brave 模式".to_string()
-                                } else {
-                                    "AI 待命".to_string()
-                                };
-                                ui.label(theme::semibold(status_text, 12.0, accent));
-
-                                if let Some(latest) = tab.mcp_commands.front() {
-                                    let (sep, _) = ui
-                                        .allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
-                                    ui.painter().rect_filled(sep, 0.0, Palette::BORDER);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "[{}] > {}",
-                                            latest.time.format("%H:%M:%S"),
-                                            single_line_preview(&latest.command, 56)
-                                        ))
-                                        .font(FontId::monospace(11.5))
-                                        .color(Palette::TEXT),
-                                    );
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                if !self.mcp_paused {
-                                    let label = match tab.access {
-                                        Access::Open => "暂停 AI",
-                                        Access::Paused => "恢复 AI",
-                                        Access::Revoked => "重新授权 AI",
-                                    };
-                                    if small_button(ui, label, true).clicked() {
-                                        access = Some(if tab.access == Access::Open {
-                                            Access::Paused
-                                        } else {
-                                            Access::Open
-                                        });
-                                    }
-                                    if tab.access != Access::Revoked
-                                        && small_button(ui, "收回权限", true).clicked()
-                                    {
-                                        access = Some(Access::Revoked);
-                                    }
-                                }
-                                if small_button(ui, "中断 Ctrl+C", connected)
-                                    .on_hover_text(
-                                        "暂停本窗口并向交互终端发送一次 Ctrl+C，不能保证进程退出",
-                                    )
-                                    .clicked()
-                                {
-                                    interrupt = true;
-                                }
-                                if tab.access == Access::Open && !self.mcp_paused {
-                                    let brave_lbl = if tab.mcp_brave {
-                                        "窗口 Brave: 开"
-                                    } else {
-                                        "窗口 Brave: 关"
-                                    };
-                                    if small_button(ui, brave_lbl, true).clicked() {
-                                        toggle_brave = true;
-                                    }
-                                }
-                                if !tab.mcp_commands.is_empty() {
-                                    let hist_lbl = if tab.mcp_history_open {
-                                        format!("收起记录 ({})", tab.mcp_commands.len())
-                                    } else {
-                                        format!("AI 命令流 ({})", tab.mcp_commands.len())
-                                    };
-                                    if small_button(ui, &hist_lbl, true).clicked() {
-                                        tab.mcp_history_open = !tab.mcp_history_open;
-                                    }
-                                }
-                            });
-
-                            if tab.mcp_history_open && !tab.mcp_commands.is_empty() {
-                                ui.add_space(6.0);
-                                Frame::new()
-                                    .fill(Palette::BG_PANEL)
-                                    .stroke(Stroke::new(1.0, Palette::BORDER))
-                                    .corner_radius(6.0)
-                                    .inner_margin(Margin::symmetric(10, 6))
-                                    .show(ui, |ui| {
-                                        ui.set_width((ui.available_width()).max(120.0));
-                                        egui::ScrollArea::vertical()
-                                            .id_salt(("tab_ai_cmds", tab.id))
-                                            .max_height(130.0)
-                                            .auto_shrink([false, true])
-                                            .show(ui, |ui| {
-                                                for rec in &tab.mcp_commands {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(
-                                                                rec.time
-                                                                    .format("%H:%M:%S%.3f")
-                                                                    .to_string(),
-                                                            )
-                                                            .font(FontId::monospace(11.0))
-                                                            .color(Palette::TEXT_FAINT),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(&rec.client_label)
-                                                                .size(11.0)
-                                                                .color(Palette::CYAN),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(format!(
-                                                                "> {}{}",
-                                                                rec.command,
-                                                                if rec.enter {
-                                                                    ""
-                                                                } else {
-                                                                    " (无回车)"
-                                                                }
-                                                            ))
-                                                            .font(FontId::monospace(11.5))
-                                                            .color(Palette::TEXT),
-                                                        );
-                                                    });
-                                                }
-                                            });
-                                    });
-                            }
-                        });
                 }
 
                 Frame::new().fill(theme.bg).show(ui, |ui| {
@@ -2358,15 +2189,15 @@ impl SunApp {
                     ) && tab.access == Access::Open
                         && (mcp_active || tab.mcp_brave || tab.mcp_last_client.is_some())
                     {
-                        access = Some(Access::Paused);
+                        pause = true;
                     }
                 });
             });
 
-            if mcp_active {
+            if mcp_active && !self.mcp_paused {
                 let time = ui.ctx().input(|i| i.time);
                 let pulse = ((time * 3.2).sin() * 0.5 + 0.5) as f32;
-                let base_color = if tab.mcp_brave {
+                let base_color = if tab.mcp_brave || self.mcp_settings.brave_mode {
                     Palette::AMBER
                 } else {
                     theme::lerp_color(Palette::ACCENT, Palette::CYAN, pulse)
@@ -2407,29 +2238,10 @@ impl SunApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
         }
-        if toggle_brave {
-            let tab = &mut self.tabs[active];
-            tab.mcp_brave = !tab.mcp_brave;
-            let on = tab.mcp_brave;
-            let tid = tab.id;
-            if on {
-                self.approve_tab_pending_mcp_auth(self.ctx.clone(), tid);
-            }
-            self.toast(
-                if on {
-                    "已开启当前窗口 Brave 模式"
-                } else {
-                    "已关闭当前窗口 Brave 模式"
-                },
-                false,
-            );
+        if pause {
+            self.set_access(active, Access::Paused);
         }
-        if let Some(next) = access {
-            self.set_access(active, next);
-        }
-        if interrupt {
-            self.interrupt_tab(active);
-        }
+        action
     }
 
     /// 终端外观抽屉：字号、连字和主题列表。
@@ -6534,10 +6346,15 @@ impl eframe::App for SunApp {
             self.screenshot_ui(&ctx);
             return;
         }
-        // 终端视图下顶栏与终端同色，融为一体。
+        // 深色终端与顶栏同色，浅色终端沿用状态栏底色，保证按钮对比度。
         let top_fill = if self.view == View::Terminal {
             let idx = self.terminal_theme.min(TERM_THEMES.len() - 1);
-            TERM_THEMES[idx].bg
+            let bg = TERM_THEMES[idx].bg;
+            if bg.intensity() > 0.5 {
+                Palette::BG_PANEL
+            } else {
+                bg
+            }
         } else {
             Palette::BG_TOP
         };
@@ -6675,57 +6492,6 @@ fn pill_button(
     resp
 }
 
-/// 顶栏当前终端窗口 Brave 模式切换按钮。
-fn window_brave_pill(ui: &mut Ui, win_brave: bool, global_brave: bool) -> Response {
-    let label = if win_brave { "Brave 已开" } else { "Brave" };
-    let text_w = text_width_est(label, 11.5);
-    let w = 8.0 + 13.0 + 5.0 + text_w + 8.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
-    let t = theme::anim(ui, "win_brave_btn", resp.hovered() || win_brave);
-    let painter = ui.painter_at(rect);
-    let bg = if win_brave {
-        Color32::from_rgba_unmultiplied(0xFB, 0xBF, 0x24, 38)
-    } else if t > 0.0 {
-        Color32::from_white_alpha((t * 16.0) as u8)
-    } else {
-        Color32::from_white_alpha(8)
-    };
-    painter.rect_filled(rect, 6.0, bg);
-    if win_brave {
-        painter.rect_stroke(
-            rect,
-            6.0,
-            Stroke::new(1.0, Palette::AMBER.gamma_multiply(0.8)),
-            StrokeKind::Inside,
-        );
-    }
-    let color = if win_brave {
-        Palette::AMBER
-    } else {
-        theme::lerp_color(Palette::TEXT_SUB, Palette::TEXT, t)
-    };
-    let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.min.x + 8.0 + 6.5, rect.center().y),
-        Vec2::splat(13.0),
-    );
-    icons::bot(&painter, icon_rect, color);
-    painter.text(
-        Pos2::new(rect.min.x + 8.0 + 13.0 + 5.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        theme::font_medium(11.5),
-        color,
-    );
-    let tip = if global_brave {
-        "当前全局 Brave 模式已开启；也可单独开关本窗口的 Brave 状态"
-    } else if win_brave {
-        "当前窗口 Brave 模式已开启（点击关闭）"
-    } else {
-        "开启当前窗口 Brave 模式（允许 MCP 在此窗口免弹窗执行命令）"
-    };
-    resp.on_hover_text(tip)
-}
-
 /// 顶栏右侧图标按钮（悬停时出现柔和圆角底）。
 fn top_icon_button(
     ui: &mut Ui,
@@ -6793,14 +6559,21 @@ fn new_host_button(ui: &mut Ui) -> Response {
 }
 
 /// 顶栏终端标签页（× + [Bot] + 标题 + 终端图标；激活时按状态着色，MCP 控制时附带机器人图标与边框特效）。
-fn tab_pill(ui: &mut Ui, tab: &Tab, active: bool) -> TabClick {
+fn tab_pill(
+    ui: &mut Ui,
+    tab: &Tab,
+    active: bool,
+    max_width: f32,
+    mcp: bool,
+    brave: bool,
+) -> TabClick {
     let title = tab_title(tab);
     let shown = elide(&title, 15);
     let text_w = text_width_est(&shown, 12.5);
-    let mcp = tab.is_mcp_controlled();
     let bot_w = if mcp { 17.0 } else { 0.0 };
     let w = 6.0 + 16.0 + 4.0 + bot_w + text_w + 8.0 + 13.0 + 8.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.max(98.0), 30.0), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(w.max(98.0).min(max_width), 30.0), Sense::click());
     let hovered = resp.hovered();
     let painter = ui.painter_at(rect);
 
@@ -6834,7 +6607,7 @@ fn tab_pill(ui: &mut Ui, tab: &Tab, active: bool) -> TabClick {
                 Color32::TRANSPARENT
             },
             if mcp {
-                if tab.mcp_brave {
+                if brave {
                     Palette::AMBER.gamma_multiply(0.65)
                 } else {
                     Palette::CYAN.gamma_multiply(0.65)
@@ -6853,11 +6626,7 @@ fn tab_pill(ui: &mut Ui, tab: &Tab, active: bool) -> TabClick {
         painter.rect_filled(rect, 6.0, bg);
     }
     if mcp {
-        let fx_col = if tab.mcp_brave {
-            Palette::AMBER
-        } else {
-            Palette::CYAN
-        };
+        let fx_col = if brave { Palette::AMBER } else { Palette::CYAN };
         painter.rect_stroke(
             rect,
             6.0,
@@ -6897,21 +6666,20 @@ fn tab_pill(ui: &mut Ui, tab: &Tab, active: bool) -> TabClick {
     if mcp {
         let bot_rect =
             Rect::from_center_size(Pos2::new(title_x + 6.5, rect.center().y), Vec2::splat(13.0));
-        let bot_col = if tab.mcp_brave {
-            Palette::AMBER
-        } else {
-            Palette::CYAN
-        };
+        let bot_col = if brave { Palette::AMBER } else { Palette::CYAN };
         icons::bot(&painter, bot_rect, bot_col);
         title_x += 17.0;
     }
 
-    // 标题
-    painter.text(
-        Pos2::new(title_x, rect.center().y),
-        Align2::LEFT_CENTER,
-        shown,
-        theme::font_medium(12.5),
+    // 宽度不足时只截断标题，关闭按钮和状态图标始终完整。
+    let mut title_job =
+        egui::text::LayoutJob::simple_singleline(shown, theme::font_medium(12.5), fg);
+    title_job.wrap =
+        egui::text::TextWrapping::truncate_at_width((rect.right() - title_x - 25.).max(1.));
+    let title_galley = painter.layout_job(title_job);
+    painter.galley(
+        Pos2::new(title_x, rect.center().y - title_galley.size().y * 0.5),
+        title_galley,
         fg,
     );
 
@@ -6931,7 +6699,7 @@ fn tab_pill(ui: &mut Ui, tab: &Tab, active: bool) -> TabClick {
             "{}\n{}\nMCP 控制中{}",
             title,
             tab.profile.display_target(),
-            if tab.mcp_brave {
+            if brave {
                 " · Brave 模式已开启"
             } else {
                 ""

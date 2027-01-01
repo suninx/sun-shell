@@ -460,6 +460,103 @@ pub fn power(painter: &Painter, rect: Rect, color: Color32) {
     );
 }
 
+/// 两个独立的窗格，与外观抽屉的单边框图标区分。
+pub fn split_columns(painter: &Painter, rect: Rect, color: Color32) {
+    split_panes(painter, rect, color, 0);
+}
+
+pub fn split_rows(painter: &Painter, rect: Rect, color: Color32) {
+    split_panes(painter, rect, color, 1);
+}
+
+fn split_panes(painter: &Painter, rect: Rect, color: Color32, axis: usize) {
+    let mut first = rect.shrink(0.5);
+    let mut second = first;
+    first.max[axis] = rect.center()[axis] - 1.0;
+    second.min[axis] = rect.center()[axis] + 1.0;
+    for pane in [first, second] {
+        painter.rect_stroke(
+            pane,
+            1.5,
+            Stroke::new(1.35, color),
+            eframe::egui::StrokeKind::Inside,
+        );
+    }
+}
+
+pub fn pop_out(painter: &Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(1.0);
+    let c = r.center();
+    let stroke = Stroke::new(1.5, color);
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(c.x - 1., r.top()),
+            r.left_top(),
+            r.left_bottom(),
+            r.right_bottom(),
+            Pos2::new(r.right(), c.y + 1.),
+        ],
+        stroke,
+    ));
+    painter.line_segment([c, r.right_top()], stroke);
+    painter.add(Shape::line(
+        vec![
+            r.right_top() - Vec2::new(5., 0.),
+            r.right_top(),
+            r.right_top() + Vec2::new(0., 5.),
+        ],
+        stroke,
+    ));
+}
+
+pub fn windows(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    let r = rect.shrink(0.5);
+    let offset = Vec2::splat(3.5);
+    let front = Rect::from_min_max(r.min + offset, r.max);
+    painter.rect_stroke(front, 2., stroke, eframe::egui::StrokeKind::Inside);
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(r.left(), front.bottom() - offset.y),
+            r.left_top(),
+            Pos2::new(front.right() - offset.x, r.top()),
+        ],
+        stroke,
+    ));
+}
+
+pub fn pause(painter: &Painter, rect: Rect, color: Color32) {
+    for dx in [-2.8, 2.8] {
+        let center = rect.center() + Vec2::new(dx, 0.);
+        painter.rect_filled(
+            Rect::from_center_size(center, Vec2::new(2.5, 10.)),
+            1.,
+            color,
+        );
+    }
+}
+
+pub fn resume(painter: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    painter.add(Shape::convex_polygon(
+        vec![
+            c + Vec2::new(-3.5, -5.),
+            c + Vec2::new(5., 0.),
+            c + Vec2::new(-3.5, 5.),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+pub fn stop(painter: &Painter, rect: Rect, color: Color32) {
+    painter.rect_filled(
+        Rect::from_center_size(rect.center(), Vec2::splat(9.5)),
+        2.,
+        color,
+    );
+}
+
 /// 右侧面板图标（顶栏折叠/展开用）。
 pub fn panel_right(painter: &Painter, rect: Rect, color: Color32) {
     let r = rect.shrink(rect.width() * 0.12);
