@@ -142,45 +142,32 @@ impl SunApp {
                         .corner_radius(8.0)
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
+                            let title = format!("#{conn} · {} · {name}", steps[0].client);
+                            mcp_card_header(ui, title, |ui| {
+                                let running = done < total;
                                 ui.label(
-                                    RichText::new(format!(
-                                        "#{} · {} · {}",
-                                        conn,
-                                        steps[0].client,
-                                        single_line_preview(&name, 60)
-                                    ))
-                                    .font(theme::font_semibold(13.0))
-                                    .color(Palette::TEXT),
+                                    RichText::new(format!("{done}/{total} 步已结束"))
+                                        .size(12.0)
+                                        .color(if running {
+                                            Palette::AMBER
+                                        } else {
+                                            Palette::TEXT_SUB
+                                        }),
                                 );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let running = done < total;
-                                    ui.label(
-                                        RichText::new(format!("{done}/{total} 步已结束"))
-                                            .size(12.0)
-                                            .color(if running {
-                                                Palette::AMBER
-                                            } else {
-                                                Palette::TEXT_SUB
-                                            }),
-                                    );
-                                    if small_button(ui, "导出 JSON", true).clicked() {
-                                        if let Some(path) = rfd::FileDialog::new()
-                                            .set_file_name("sun-shell-report.json")
-                                            .save_file()
-                                        {
-                                            let body = serde_json::to_vec_pretty(&report(
-                                                conn, &name, &steps,
-                                            ))
-                                            .unwrap();
-                                            match std::fs::write(path, body) {
-                                                Ok(_) => self.toast("已导出任务报告", false),
-                                                Err(e) => self.toast(format!("导出失败 {e}"), true),
-                                            }
+                                if small_button(ui, "导出 JSON", true).clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_file_name("sun-shell-report.json")
+                                        .save_file()
+                                    {
+                                        let body =
+                                            serde_json::to_vec_pretty(&report(conn, &name, &steps))
+                                                .unwrap();
+                                        match std::fs::write(path, body) {
+                                            Ok(_) => self.toast("已导出任务报告", false),
+                                            Err(e) => self.toast(format!("导出失败 {e}"), true),
                                         }
                                     }
-                                });
+                                }
                             });
                             ui.add_space(4.0);
                             for (i, step) in steps.iter().enumerate() {

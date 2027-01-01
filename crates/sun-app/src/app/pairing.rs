@@ -159,7 +159,7 @@ impl SunApp {
         let mut dirty = false;
         let mut affected = BTreeSet::new();
         mcp_tab_content(ui, "clients_scroll", |ui| {
-            mcp_section_header(ui, "配对与授权");
+            mcp_section_header(ui, &format!("配对与授权 · 在线连接 {}", active.len()));
             ui.add_space(12.0);
             mcp_caption(ui, "每个客户端使用独立配对码，接入时按传输方式提供：");
             ui.add_space(8.0);
@@ -176,10 +176,13 @@ impl SunApp {
             mcp_caption(ui, "全部工具包含 SFTP 写入、配置修改和审计。");
 
             ui.add_space(20.0);
-            mcp_section_header(ui, "本次连接");
+            mcp_section_header(ui, "临时授权（仅本次连接有效）");
             ui.add_space(12.0);
             let mut local_rows = 0;
             self.pairs.local.retain(|id, g| {
+                if !active.contains(id) {
+                    return false;
+                }
                 let before = g.clone();
                 let remove = grant_row(ui, &format!("#{id}"), g);
                 local_rows += 1;
@@ -192,7 +195,7 @@ impl SunApp {
                 !remove
             });
             if local_rows == 0 {
-                mcp_caption(ui, "尚无客户端连接。配对后在这里管理它们的权限。");
+                mcp_caption(ui, "暂无临时授权。");
             }
 
             ui.add_space(20.0);
@@ -217,7 +220,10 @@ impl SunApp {
                 !remove
             });
             if trusted_rows == 0 {
-                mcp_caption(ui, "暂无记住的配对。勾选「记住此客户端」后自动保存。");
+                mcp_caption(
+                    ui,
+                    "暂无已记住的配对。配对时勾选「记住此配对 7 天」后自动保存。",
+                );
             }
         });
         if dirty {
@@ -245,23 +251,13 @@ fn grant_row(ui: &mut Ui, key: &str, grant: &mut ClientGrant) -> bool {
             .corner_radius(8.0)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                mcp_card_header(ui, format!("{key} · {}", grant.label), |ui| {
                     ui.label(
-                        RichText::new(format!("{key} · {}", grant.label))
-                            .font(theme::font_semibold(13.0))
-                            .color(Palette::TEXT),
+                        RichText::new(format!("到期 {until}"))
+                            .size(12.0)
+                            .color(Palette::TEXT_FAINT),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("到期 {until}"))
-                                .size(12.0)
-                                .color(Palette::TEXT_FAINT),
-                        );
-                        if small_button(ui, "撤销", true).clicked() {
-                            remove = true;
-                        }
-                    });
+                    remove = small_button(ui, "撤销", true).clicked();
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -293,7 +289,48 @@ impl Pairings {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{mcp_test_app, render, text_rect};
     use super::*;
+
+    #[test]
+    fn remembered_client_is_online_without_a_temporary_grant() {
+        let mut app = mcp_test_app(McpSubTab::Clients);
+        let server = control::start_on_port(app.ctx.clone(), 0, app.telemetry.clone()).unwrap();
+        let mut client = sun_core::control::ControlStream::connect(server.port).unwrap();
+        app.control = Some(server);
+        let hello = client
+            .send(
+                "_mcp_hello",
+                json!({"client":"demo","token":Uuid::new_v4()}),
+                true,
+            )
+            .unwrap();
+        let conn = hello["conn_id"].as_u64().unwrap();
+        let key = app.telemetry.pairing(conn).unwrap().unwrap();
+        app.mcp_settings.trusted_clients.insert(
+            key.clone(),
+            ClientGrant {
+                label: "demo".into(),
+                scope: ClientScope::Read,
+                expires: i64::MAX,
+                paused: false,
+            },
+        );
+        assert!(app.check_client(conn, "get_screen").is_ok());
+        assert!(app.pairs.local.is_empty());
+        let shapes = render(&mut app, vec![]);
+        assert!(text_rect(&shapes, "配对与授权 · 在线连接 1").is_some());
+        assert!(text_rect(&shapes, "尚无客户端连接").is_none());
+        assert!(text_rect(&shapes, "暂无临时授权").is_some());
+        let grant = format!("{} · demo", &key[..12]);
+        assert!(text_rect(&shapes, &grant).is_some());
+
+        app.telemetry.disconnect_all();
+        let shapes = render(&mut app, vec![]);
+        assert!(text_rect(&shapes, "配对与授权 · 在线连接 0").is_some());
+        assert!(text_rect(&shapes, &grant).is_some());
+    }
+
     #[test]
     fn paired_loopback_rechecks_pause_for_shared_control_transport() {
         let mut app = super::super::tests::test_app();

@@ -8,6 +8,34 @@ pub(super) fn tool_name<'a>(cmd: &'a str, args: &Value) -> &'a str {
     McpSettings::map_control_cmd_to_tool(cmd).unwrap_or(cmd)
 }
 
+fn policy_operations(ui: &mut Ui, rule: &mut HostPolicy) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(
+            RichText::new("允许操作")
+                .size(12.0)
+                .color(Palette::TEXT_SUB),
+        );
+        for (key, label) in [
+            ("get_screen", "读屏"),
+            ("send_input", "输入"),
+            ("sftp_list", "列目录"),
+            ("sftp_download", "下载"),
+            ("sftp_upload", "上传 / 建目录"),
+            ("sftp_delete", "删除 / 改名"),
+        ] {
+            let mut enabled = !rule.blocked.contains(key);
+            if mcp_checkbox(ui, &mut enabled, label, true) {
+                if enabled {
+                    rule.blocked.remove(key);
+                } else {
+                    rule.blocked.insert(key.into());
+                }
+            }
+        }
+    });
+}
+
 impl SunApp {
     pub(super) fn policy_profile(&self, cmd: &str, args: &Value) -> Option<&Profile> {
         match cmd {
@@ -86,62 +114,58 @@ impl SunApp {
             ui.add_space(12.0);
             mcp_caption(
                 ui,
-                "主机优先，其次取最近的上级分组。未配置时使用全局设置。取消勾选的操作始终禁止。",
+                "主机优先，其次取最近的上级分组。未配置时使用全局设置。取消勾选的操作始终禁止，勾选的操作仍受策略模式限制。",
             );
             ui.add_space(14.0);
             let groups = self
                 .store
                 .all_groups()
                 .into_iter()
-                .map(|g| (true, g.clone(), format!("分组 · {g}")));
+                .map(|g| (true, group_parent(&g), format!("分组 · {g}"), g));
             let hosts = self.store.profiles().iter().map(|p| {
                 (
                     false,
-                    p.id.clone(),
+                    p.group.clone(),
                     format!(
                         "{} · {} · {}",
                         p.group.as_deref().unwrap_or("未分组"),
                         p.name,
                         p.display_target()
                     ),
+                    p.id.clone(),
                 )
             });
-            for (group, id, label) in groups.chain(hosts) {
-                let policies = if group {
-                    &mut self.mcp_settings.group_policies
-                } else {
-                    &mut self.mcp_settings.host_policies
-                };
+            for (group, parent, label, id) in groups.chain(hosts) {
                 ui.push_id((group, &id), |ui| {
-                    let mut custom = policies.contains_key(&id);
                     Frame::new()
                         .fill(Palette::BG_CARD)
                         .corner_radius(8.0)
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                ui.label(
-                                    RichText::new(&label)
-                                        .font(theme::font_semibold(13.0))
-                                        .color(Palette::TEXT),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if !custom {
-                                        ui.label(
-                                            RichText::new("继承全局")
-                                                .size(12.0)
-                                                .color(Palette::TEXT_FAINT),
-                                        );
-                                    }
-                                    mcp_checkbox(ui, &mut custom, "独立策略", true);
-                                });
+                            let policies = if group {
+                                &mut self.mcp_settings.group_policies
+                            } else {
+                                &mut self.mcp_settings.host_policies
+                            };
+                            let mut custom = policies.contains_key(&id);
+                            mcp_card_header(ui, label, |ui| {
+                                mcp_checkbox(ui, &mut custom, "独立策略", true);
                             });
                             if !custom {
-                                if policies.contains_key(&id) {
-                                    policies.remove(&id);
-                                    changed = true;
-                                }
+                                changed |= policies.remove(&id).is_some();
+                                let source = parent
+                                    .as_deref()
+                                    .and_then(|path| self.mcp_settings.group_policy(path))
+                                    .map_or_else(
+                                        || "继承全局".to_string(),
+                                        |(path, _)| format!("继承分组 · {path}"),
+                                    );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(source).size(12.0).color(Palette::TEXT_FAINT),
+                                    )
+                                    .truncate(),
+                                );
                             } else {
                                 if !policies.contains_key(&id) {
                                     policies.insert(id.clone(), HostPolicy::default());
@@ -186,31 +210,7 @@ impl SunApp {
                                         }
                                     });
                                     ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 10.0;
-                                        ui.label(
-                                            RichText::new("禁用操作")
-                                                .size(12.0)
-                                                .color(Palette::TEXT_SUB),
-                                        );
-                                        for (key, label) in [
-                                            ("get_screen", "读屏"),
-                                            ("send_input", "输入"),
-                                            ("sftp_list", "列目录"),
-                                            ("sftp_download", "下载"),
-                                            ("sftp_upload", "上传 / 建目录"),
-                                            ("sftp_delete", "删除 / 改名"),
-                                        ] {
-                                            let mut enabled = !rule.blocked.contains(key);
-                                            if mcp_checkbox(ui, &mut enabled, label, true) {
-                                                if enabled {
-                                                    rule.blocked.remove(key);
-                                                } else {
-                                                    rule.blocked.insert(key.into());
-                                                }
-                                            }
-                                        }
-                                    });
+                                    policy_operations(ui, rule);
                                     changed |= before != *rule;
                                 }
                             }
@@ -230,7 +230,80 @@ impl SunApp {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{click_at, mcp_test_app, render, text_rect};
     use super::*;
+
+    #[test]
+    fn policy_cards_show_the_effective_group_or_global_source() {
+        let mut app = mcp_test_app(McpSubTab::Policies);
+        let mut host = Profile::new("sample", "demo", "user");
+        host.group = Some(" a / b / c ".into());
+        app.store.upsert(host.clone());
+        let sources = |app: &mut SunApp| {
+            render(app, vec![])
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("继承") => {
+                        Some(t.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // a、a/b、a/b/c 和主机均未设置策略。
+        assert_eq!(sources(&mut app), ["继承全局"; 4]);
+        for path in ["a", "a/b"] {
+            app.mcp_settings
+                .group_policies
+                .insert(path.into(), HostPolicy::default());
+        }
+        assert_eq!(sources(&mut app), ["继承分组 · a/b"; 2]);
+        app.mcp_settings
+            .group_policies
+            .insert("a/b/c".into(), HostPolicy::default());
+        assert_eq!(sources(&mut app), ["继承分组 · a/b/c"]);
+        app.mcp_settings.group_policies.remove("a/b/c");
+        app.mcp_settings
+            .host_policies
+            .insert(host.id, HostPolicy::default());
+        assert_eq!(sources(&mut app), ["继承分组 · a/b"]);
+        app.mcp_settings.group_policies.remove("a/b");
+        assert_eq!(sources(&mut app), ["继承分组 · a"; 2]);
+    }
+
+    #[test]
+    fn allowed_operations_checkbox_blocks_when_unchecked() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut rule = HostPolicy {
+            mode: PolicyMode::Allow,
+            ..Default::default()
+        };
+        let draw = |rule: &mut HostPolicy, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    policy_operations(ui, rule);
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let shapes = draw(&mut rule, vec![]);
+        assert!(text_rect(&shapes, "允许操作").is_some());
+        let pos = text_rect(&shapes, "删除 / 改名").unwrap().center();
+        draw(&mut rule, click_at(pos));
+        for tool in ["sftp_delete", "sftp_rename"] {
+            assert!(rule.requires_confirmation(tool, 0).is_err());
+        }
+        assert_eq!(rule.requires_confirmation("sftp_list", 0), Ok(false));
+        draw(&mut rule, click_at(pos));
+        assert!(rule.blocked.is_empty());
+    }
+
     #[test]
     fn nearest_group_and_host_override_global_brave() {
         let mut app = super::super::tests::test_app();

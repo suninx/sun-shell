@@ -197,10 +197,15 @@ impl McpSettings {
         if let Some(policy) = self.host_policies.get(&p.id) {
             return Some(policy);
         }
-        let mut group = crate::config::normalize_group(p.group.as_deref()?);
+        self.group_policy(p.group.as_deref()?).map(|(_, rule)| rule)
+    }
+
+    /// 从指定分组逐级向上查找，返回生效的分组路径及其策略。
+    pub fn group_policy(&self, path: &str) -> Option<(&str, &HostPolicy)> {
+        let mut group = crate::config::normalize_group(path);
         loop {
-            if let Some(policy) = self.group_policies.get(&group) {
-                return Some(policy);
+            if let Some((path, rule)) = self.group_policies.get_key_value(&group) {
+                return Some((path, rule));
             }
             group = crate::config::group_parent(&group)?;
         }

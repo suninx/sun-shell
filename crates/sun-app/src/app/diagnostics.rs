@@ -1,5 +1,6 @@
 use super::*;
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
 };
@@ -71,30 +72,37 @@ impl SunApp {
             .count();
         let active = self.telemetry.active_conn_ids().len();
         let running = self.jobs.iter().filter(|j| j.job.running()).count();
-        let enabled = MCP_TOOLS
-            .iter()
-            .filter(|t| self.mcp_settings.check_tool_allowed(t.name).is_ok())
-            .count();
-        let disabled_names: Vec<&str> = MCP_TOOLS
-            .iter()
-            .filter(|t| self.mcp_settings.check_tool_allowed(t.name).is_err())
-            .map(|t| t.name)
-            .collect();
+        let mut enabled = 0;
+        let mut warnings = BTreeMap::<String, Vec<&str>>::new();
+        for tool in MCP_TOOLS {
+            match self.mcp_settings.check_tool_allowed(tool.name) {
+                Ok(()) => enabled += 1,
+                Err(reason) => {
+                    let hint = if self.mcp_settings.is_tool_enabled(tool.name) {
+                        format!("{reason}，可在「MCP 服务器」→「命令执行」中调整")
+                    } else {
+                        "部分工具已停用，可在「公开的工具」中开启".into()
+                    };
+                    warnings.entry(hint).or_default().push(tool.name);
+                }
+            }
+        }
         mcp_tab_content(ui, "mcp_overview_scroll", |ui| {
             mcp_section_header(ui, "服务概览");
             ui.add_space(12.0);
-            let card_w = ((ui.available_width() - 30.0) / 4.0).max(120.0);
-            ui.horizontal_wrapped(|ui| {
+            let stats = [
+                ("客户端连接", active),
+                ("在线终端", count),
+                ("运行任务", running),
+                ("待配对 / 审批", pending),
+            ];
+            ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                ui.spacing_mut().item_spacing.y = 10.0;
-                for (label, n) in [
-                    ("客户端连接", active),
-                    ("在线终端", count),
-                    ("运行任务", running),
-                    ("待配对 / 审批", pending),
-                ] {
-                    mcp_stat_card(ui, label, &n.to_string(), card_w);
-                }
+                ui.columns(stats.len(), |columns| {
+                    for (column, (label, n)) in columns.iter_mut().zip(stats) {
+                        mcp_stat_card(column, label, &n.to_string());
+                    }
+                });
             });
             ui.add_space(12.0);
             mcp_caption(
@@ -104,15 +112,12 @@ impl SunApp {
                     MCP_TOOLS.len()
                 ),
             );
-            if !disabled_names.is_empty() {
+            for (hint, names) in warnings {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!(
-                        "部分工具已停用，如需使用请在「公开的工具」中开启 · {}",
-                        disabled_names.join(", ")
-                    ))
-                    .size(12.5)
-                    .color(Palette::AMBER),
+                    RichText::new(format!("{hint} · {}", names.join(", ")))
+                        .size(12.5)
+                        .color(Palette::AMBER),
                 );
             }
             if self.mcp_paused {
@@ -212,7 +217,69 @@ impl SunApp {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{mcp_test_app, render, render_at, text_rect};
     use super::*;
+
+    #[test]
+    fn overview_guidance_distinguishes_tool_and_server_restrictions() {
+        let mut app = mcp_test_app(McpSubTab::Overview);
+        app.mcp_settings.allow_terminal_input = false;
+        app.mcp_settings.allow_remote_write = false;
+        let shapes = render(&mut app, vec![]);
+        assert!(text_rect(&shapes, "部分工具已停用").is_none());
+        for (setting, tool) in [
+            ("向终端发送命令", "exec_command"),
+            ("远端文件", "sftp_upload"),
+        ] {
+            assert!(shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().contains("「MCP 服务器」→「命令执行」")
+                && t.galley.text().contains(setting) && t.galley.text().contains(tool))));
+        }
+
+        app.mcp_settings.disabled_tools.insert("send_input".into());
+        let shapes = render(&mut app, vec![]);
+        let tool_hint = "部分工具已停用，可在「公开的工具」中开启 · send_input";
+        assert!(text_rect(&shapes, tool_hint).is_some());
+        assert!(text_rect(&shapes, "MCP 设置已关闭").is_some());
+
+        app.mcp_settings.brave_mode = true;
+        let shapes = render(&mut app, vec![]);
+        assert!(text_rect(&shapes, tool_hint).is_some());
+        assert!(text_rect(&shapes, "MCP 设置已关闭").is_none());
+        assert!(text_rect(&shapes, &format!("全局工具可用 {} /", MCP_TOOLS.len() - 1)).is_some());
+    }
+
+    #[test]
+    fn overview_stat_cards_fit_the_content_width() {
+        let mut app = mcp_test_app(McpSubTab::Overview);
+        for width in [980., 1280.] {
+            let shapes = render_at(&mut app, Vec2::new(width, 640.), vec![]);
+            let header = text_rect(&shapes, "服务概览").unwrap();
+            let cards: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == Palette::BG_CARD
+                            && r.rect.left() >= SIDEBAR_W
+                            && r.rect.top() > header.bottom() =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards.len(), 4);
+            let right = (width - 24.).min(cards[0].left() + 760.);
+            assert!(cards[3].right() <= right + 1., "{cards:?}");
+            for pair in cards.windows(2) {
+                assert_eq!(pair[0].top(), pair[1].top());
+                assert!((pair[1].left() - pair[0].right() - 10.).abs() < 1.);
+            }
+        }
+    }
+
     #[test]
     fn checks_real_loopback_http_and_sse_without_tool_calls() {
         let tel = ControlTelemetry::new();
