@@ -17,6 +17,7 @@ use crate::theme::{self, Palette};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AuthKind {
     Password,
+    Agent,
     Key,
 }
 
@@ -57,6 +58,7 @@ impl ProfileEditor {
 
     pub fn from_profile(p: &Profile) -> Self {
         let (auth_kind, key_path, passphrase) = match &p.auth {
+            AuthMethod::Agent => (AuthKind::Agent, String::new(), String::new()),
             AuthMethod::Password => (AuthKind::Password, String::new(), String::new()),
             AuthMethod::PrivateKey {
                 key_path,
@@ -132,6 +134,11 @@ impl ProfileEditor {
             Some(sun_core::config::normalize_group(&self.group)).filter(|g| !g.is_empty());
 
         match self.auth_kind {
+            AuthKind::Agent => {
+                profile.auth = AuthMethod::Agent;
+                profile.password = None;
+                profile.save_secret = false;
+            }
             AuthKind::Password => {
                 profile.auth = AuthMethod::Password;
                 profile.password = if self.password.is_empty() {
@@ -338,13 +345,16 @@ impl ProfileEditor {
                             ui.add_space(10.0);
                             // 认证方式分段切换（密码 / 私钥）
                             let (seg_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(132.0, 30.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(216.0, 30.0), Sense::hover());
                             ui.painter().rect_filled(seg_rect, 8.0, Palette::BG_PANEL);
-                            let seg_w = (seg_rect.width() - 6.0) / 2.0;
-                            for (i, (label, kind)) in
-                                [("密码", AuthKind::Password), ("私钥", AuthKind::Key)]
-                                    .into_iter()
-                                    .enumerate()
+                            let seg_w = (seg_rect.width() - 6.0) / 3.0;
+                            for (i, (label, kind)) in [
+                                ("密码", AuthKind::Password),
+                                ("私钥", AuthKind::Key),
+                                ("Agent", AuthKind::Agent),
+                            ]
+                            .into_iter()
+                            .enumerate()
                             {
                                 let r = Rect::from_min_size(
                                     Pos2::new(
@@ -399,6 +409,9 @@ impl ProfileEditor {
                             );
                             ui.add_space(4.0);
                             match self.auth_kind {
+                                AuthKind::Agent => {
+                                    ui.weak("使用本机 SSH Agent 中的身份签名，无需保存密码。");
+                                }
                                 AuthKind::Password => {
                                     text_field(
                                         ui,
@@ -458,25 +471,27 @@ impl ProfileEditor {
                                 }
                             }
                             ui.add_space(12.0);
-                            ui.checkbox(
-                                &mut self.working.save_secret,
-                                RichText::new("保存凭据（本机加密存储）")
-                                    .size(12.0)
-                                    .color(Palette::TEXT_SUB),
-                            );
-                            ui.add_space(6.0);
-                            // 加密存储说明
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                                icons::lock(ui.painter(), r, Palette::TEXT_FAINT);
-                                ui.label(
-                                    RichText::new("凭据加密后保存，不以明文写入配置文件")
-                                        .size(11.0)
-                                        .color(Palette::TEXT_FAINT),
+                            if self.auth_kind != AuthKind::Agent {
+                                ui.checkbox(
+                                    &mut self.working.save_secret,
+                                    RichText::new("保存凭据（本机加密存储）")
+                                        .size(12.0)
+                                        .color(Palette::TEXT_SUB),
                                 );
-                            });
+                                ui.add_space(6.0);
+                                // 加密存储说明
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                                    icons::lock(ui.painter(), r, Palette::TEXT_FAINT);
+                                    ui.label(
+                                        RichText::new("凭据加密后保存，不以明文写入配置文件")
+                                            .size(11.0)
+                                            .color(Palette::TEXT_FAINT),
+                                    );
+                                });
+                            }
                         });
 
                         // 错误提示

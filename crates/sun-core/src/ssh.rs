@@ -34,6 +34,7 @@ pub struct SessionParams {
     pub host: String,
     pub port: u16,
     pub username: String,
+    pub use_agent: bool,
     pub password: Option<String>,
     pub key_path: Option<String>,
     pub passphrase: Option<String>,
@@ -97,6 +98,7 @@ pub fn persist_known_host_key(
 /// 供上层共享的客户端连接句柄类型。
 pub type ClientHandle = Handle<ClientHandler>;
 
+mod agent;
 pub mod hosts;
 pub mod keys;
 
@@ -443,6 +445,9 @@ async fn authenticate_inner(
     params: &SessionParams,
 ) -> Result<(), String> {
     let user = params.username.clone();
+    if params.use_agent {
+        return agent::authenticate(handle, user).await;
+    }
     let mut last_error = "认证失败：用户名、密码或密钥不正确".to_string();
 
     // 1) 公钥认证

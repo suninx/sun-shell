@@ -601,8 +601,25 @@ fn dispatch_sftp_session(sess: &mut SftpSession, cmd: SftpCommand) -> Result<(),
     result
 }
 
+#[test]
+fn agent_never_uses_stale_password() {
+    let mut profile = Profile::new("test", "localhost", "test");
+    profile.auth = AuthMethod::Agent;
+    profile.password = Some("old".into());
+    assert!(!needs_credential(&profile));
+    let params = build_session_params(&profile);
+    assert!(params.use_agent && params.password.is_none() && params.key_path.is_none());
+    assert_eq!(
+        serde_json::from_value::<Profile>(serde_json::to_value(profile.sanitized()).unwrap())
+            .unwrap()
+            .auth,
+        AuthMethod::Agent
+    );
+}
+
 fn needs_credential(p: &Profile) -> bool {
     match &p.auth {
+        AuthMethod::Agent => false,
         AuthMethod::Password => p.password.as_deref().is_none_or(str::is_empty),
         AuthMethod::PrivateKey {
             key_path,
@@ -617,13 +634,17 @@ fn build_session_params(profile: &Profile) -> SessionParams {
             key_path,
             passphrase,
         } => (Some(key_path.clone()), passphrase.clone()),
-        AuthMethod::Password => (None, None),
+        AuthMethod::Password | AuthMethod::Agent => (None, None),
     };
     SessionParams {
         host: profile.host.clone(),
         port: profile.port,
         username: profile.username.clone(),
-        password: profile.password.clone().filter(|p| !p.is_empty()),
+        use_agent: matches!(profile.auth, AuthMethod::Agent),
+        password: profile
+            .password
+            .clone()
+            .filter(|p| !p.is_empty() && profile.auth != AuthMethod::Agent),
         key_path,
         passphrase,
         cols: 80,
@@ -724,7 +745,7 @@ fn build_profile_from_args(existing: Option<Profile>, args: &Value) -> Result<Pr
                     key_path,
                     passphrase,
                 } => (Some(key_path.clone()), passphrase.clone()),
-                AuthMethod::Password => (None, None),
+                AuthMethod::Password | AuthMethod::Agent => (None, None),
             };
             let resolved_key = match key_path {
                 Some(kp) if !kp.is_empty() => kp,
@@ -4991,6 +5012,7 @@ impl SunApp {
                     let mut profile = prompt.profile.clone();
                     match &mut profile.auth {
                         AuthMethod::PrivateKey { passphrase, .. } => *passphrase = Some(password),
+                        AuthMethod::Agent => return,
                         AuthMethod::Password => profile.password = Some(password),
                     }
                     if let Err(e) = self.store.upsert_and_save(profile.clone()) {
@@ -5079,6 +5101,7 @@ impl SunApp {
                     "port": p.port,
                     "username": p.username,
                     "auth": match p.auth {
+                        AuthMethod::Agent => "agent",
                         AuthMethod::Password => "password",
                         AuthMethod::PrivateKey { .. } => "private_key",
                     },
@@ -5317,6 +5340,7 @@ impl SunApp {
                     "port": profile.port,
                     "username": profile.username,
                     "auth": match profile.auth {
+                        AuthMethod::Agent => "agent",
                         AuthMethod::Password => "password",
                         AuthMethod::PrivateKey { .. } => "private_key",
                     },

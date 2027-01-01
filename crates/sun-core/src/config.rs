@@ -19,6 +19,7 @@ pub enum AuthMethod {
     /// 密码认证（密码保存在 `Profile::password`）
     #[default]
     Password,
+    Agent,
     /// 公钥认证
     PrivateKey {
         key_path: String,
@@ -95,14 +96,14 @@ impl Profile {
     pub fn key_path(&self) -> Option<&str> {
         match &self.auth {
             AuthMethod::PrivateKey { key_path, .. } => Some(key_path.as_str()),
-            AuthMethod::Password => None,
+            AuthMethod::Password | AuthMethod::Agent => None,
         }
     }
 
     pub fn passphrase(&self) -> Option<&str> {
         match &self.auth {
             AuthMethod::PrivateKey { passphrase, .. } => passphrase.as_deref(),
-            AuthMethod::Password => None,
+            AuthMethod::Password | AuthMethod::Agent => None,
         }
     }
 
