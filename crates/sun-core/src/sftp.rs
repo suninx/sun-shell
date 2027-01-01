@@ -105,6 +105,11 @@ pub struct SftpResponse {
 /// SFTP 任务回传给界面的事件。
 #[derive(Debug)]
 pub enum SftpEvent {
+    /// 整个目录的进度，与当前子文件的字节进度分开。扫描时总数未知。
+    FolderProgress {
+        processed: usize,
+        total: Option<usize>,
+    },
     FolderReady(Arc<FolderPlan>),
     FolderDone {
         root: Folder,

@@ -1,10 +1,16 @@
 //! 桌面端每个 SFTP 会话独享队列。一次只派发一个请求，等待对应操作和目录刷新完成。
 use super::*;
+mod drawer;
 use std::sync::atomic::{AtomicBool, Ordering};
 use sun_core::sftp::SftpEvent;
 
 #[derive(Default)]
-pub(super) struct Queue(Vec<Job>);
+pub(super) struct Queue {
+    jobs: Vec<Job>,
+    expanded: bool,
+    focus_current: bool,
+    cleared_at: Option<u64>,
+}
 struct Job {
     id: Uuid,
     cmd: SftpCommand,
@@ -12,6 +18,7 @@ struct Job {
     restart: bool,
     report: Option<Arc<sftp::FolderReport>>,
     details: bool,
+    folder_progress: Option<(usize, Option<usize>)>,
 }
 enum State {
     Waiting,
@@ -47,6 +54,7 @@ impl Job {
             }
             self.report = None;
             self.details = false;
+            self.folder_progress = None;
             self.restart = restart;
             self.state = State::Waiting;
         }
@@ -91,7 +99,7 @@ impl Job {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        for j in &mut self.0 {
+        for j in &mut self.jobs {
             j.cancel();
         }
     }
@@ -99,27 +107,32 @@ impl Drop for Queue {
 
 impl Queue {
     pub(super) fn active(&self) -> bool {
-        self.0.iter().any(Job::active)
+        self.jobs.iter().any(Job::active)
     }
     pub(super) fn enqueue(&mut self, cmd: SftpCommand) {
-        self.0.push(Job {
+        self.jobs.push(Job {
             id: Uuid::new_v4(),
             cmd,
             state: State::Waiting,
             restart: false,
             report: None,
             details: false,
+            folder_progress: None,
         });
     }
     pub(super) fn receive(&mut self, r: &SftpResponse) {
         let Some(j) = self
-            .0
+            .jobs
             .iter_mut()
             .find(|j| matches!(j.state,State::Running(id,_,_) if id==r.id))
         else {
             return;
         };
         j.state = match &r.event {
+            SftpEvent::FolderProgress { processed, total } => {
+                j.folder_progress = Some((*processed, *total));
+                return;
+            }
             SftpEvent::FolderReady(plan) => {
                 if matches!(&j.state,State::Running(_,flag,_) if flag.load(Ordering::Relaxed)) {
                     State::Cancelled
@@ -149,80 +162,8 @@ impl Queue {
             _ => return,
         };
     }
-    pub(super) fn ui(&mut self, ui: &mut Ui, connected: bool) {
-        if self.0.is_empty() {
-            return;
-        }
-        let remaining = self.0.iter().filter(|j| j.active()).count();
-        let title = format!("传输队列 · {remaining} 项未完成 / 共 {} 项", self.0.len());
-        egui::CollapsingHeader::new(title)
-            .default_open(true)
-            .id_salt("sftp_queue")
-            .show(ui, |ui| {
-                if ui.small_button("清除已结束任务").clicked() {
-                    self.0.retain(Job::active);
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("sftp_transfer_rows")
-                    .max_height(108.)
-                    .show(ui, |ui| {
-                        for j in &mut self.0 {
-                            ui.push_id(j.id, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (text, color) = match &j.state {
-                                        State::Waiting => ("等待中", Palette::TEXT_DIM),
-                                        State::Scanned(_) => ("已扫描", Palette::TEXT_DIM),
-                                        State::Running(_, flag, _)
-                                            if flag.load(Ordering::Relaxed) =>
-                                        {
-                                            ("正在取消", Palette::AMBER)
-                                        }
-                                        State::Running(_, _, true) => ("扫描中", Palette::CYAN),
-                                        State::Running(..) => ("传输中", Palette::CYAN),
-                                        State::Finished => ("已完成", Palette::TEXT),
-                                        State::Cancelled => ("已取消", Palette::TEXT_DIM),
-                                        State::Failed(_) => ("失败", Palette::RED),
-                                    };
-                                    ui.colored_label(color, text);
-                                    if j.active() && ui.small_button("取消").clicked() {
-                                        j.cancel();
-                                    }
-                                    if connected
-                                        && matches!(j.state, State::Failed(_) | State::Cancelled)
-                                        && ui
-                                            .small_button("重试")
-                                            .on_hover_text("若有断点，先校验再续传")
-                                            .clicked()
-                                    {
-                                        j.retry(false);
-                                    }
-                                    if connected
-                                        && matches!(j.state, State::Failed(_))
-                                        && ui
-                                            .small_button("从头传输")
-                                            .on_hover_text("放弃旧断点，重新传输")
-                                            .clicked()
-                                    {
-                                        j.retry(true);
-                                    }
-                                    if let Some(report) = &j.report {
-                                        if ui.small_button("详情").clicked() {
-                                            j.details = true;
-                                        }
-                                        ui.label(report.summary());
-                                    }
-                                    let mut label = j.label();
-                                    if let State::Failed(e) = &j.state {
-                                        label.push_str(&format!(" · {e}"));
-                                    }
-                                    ui.add(egui::Label::new(&label).truncate())
-                                        .on_hover_text(&label);
-                                });
-                            });
-                        }
-                    });
-            });
-        for j in &mut self.0 {
+    fn reports(&mut self, ui: &Ui) {
+        for j in &mut self.jobs {
             if !j.details {
                 continue;
             }
@@ -291,7 +232,7 @@ impl SftpSession {
     pub(super) fn advance_transfers(&mut self, ctx: &egui::Context) {
         if self.status != TabStatus::Connected {
             if self.status != TabStatus::Connecting {
-                for j in self.transfers.0.iter_mut().filter(|j| j.active()) {
+                for j in self.transfers.jobs.iter_mut().filter(|j| j.active()) {
                     j.state = State::Failed("连接已断开，重新连接后传输同一文件可续传".into());
                 }
             }
@@ -302,7 +243,7 @@ impl SftpSession {
         }
         let Some(j) = self
             .transfers
-            .0
+            .jobs
             .iter_mut()
             .find(|j| matches!(j.state, State::Waiting | State::Scanned(_)))
         else {
@@ -392,6 +333,7 @@ impl SftpSession {
             restart: j.restart,
         });
         let id = req.id;
+        j.folder_progress = None;
         j.state = State::Running(id, req.cancel.clone(), scanning);
         if self.cmd_tx.send(req).is_err() {
             let err = "传输通道已关闭".to_string();
@@ -565,14 +507,16 @@ mod tests {
             rx,
         )
     }
-    #[test]
-    fn sftp_multi_selection_queues_both_directions() {
-        use super::super::tests::{click_at, render_at, test_app, text_rect};
+    use super::super::tests::{click_at, render_at, test_app, text_rect};
+    use egui::{Event, Modifiers as M, PointerButton};
+    const SIZE: Vec2 = Vec2::new(980., 740.);
+
+    fn file_app() -> (SunApp, UnboundedReceiver<SftpRequest>) {
         let mut app = test_app();
         app.view = View::Sftp;
         app.sftp_local_loaded = true;
         app.sftp_selecting_host = false;
-        let (mut sess, _requests) = session();
+        let (mut sess, requests) = session();
         sess.panel.cwd = "/dst".into();
         for suffix in ["z", "b", "a"] {
             app.sftp_local_entries.push(LocalEntry {
@@ -591,32 +535,264 @@ mod tests {
             });
         }
         app.sftp_session = Some(sess);
-        let size = Vec2::new(980., 740.);
-        render_at(&mut app, size, vec![]);
-        let mut click = |label: &str, modifiers| {
-            let shapes = render_at(&mut app, size, vec![]);
-            let rect = text_rect(&shapes, label).unwrap_or_else(|| panic!("missing {label}"));
-            assert!(rect.max.x <= size.x);
-            let mut events = click_at(rect.center());
-            events.insert(0, egui::Event::ModifiersChanged(modifiers));
-            for ev in &mut events {
-                if let egui::Event::PointerButton { modifiers: m, .. } = ev {
-                    *m = modifiers;
-                }
+        render_at(&mut app, SIZE, vec![]);
+        (app, requests)
+    }
+    fn point(app: &mut SunApp, label: &str) -> Pos2 {
+        let shapes = render_at(app, SIZE, vec![]);
+        let rect = text_rect(&shapes, label).unwrap_or_else(|| panic!("missing {label}"));
+        assert!(rect.max.x <= SIZE.x);
+        rect.center()
+    }
+    fn click(app: &mut SunApp, label: &str, modifiers: M, button: PointerButton) {
+        let pos = point(app, label);
+        let mut events = click_at(pos);
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        for ev in &mut events {
+            if let Event::PointerButton {
+                modifiers: m,
+                button: b,
+                ..
+            } = ev
+            {
+                *m = modifiers;
+                *b = button;
             }
-            render_at(&mut app, size, events);
+        }
+        render_at(app, SIZE, events);
+    }
+
+    #[test]
+    fn sftp_transfer_bar_stays_put_through_progress_and_expansion() {
+        let (mut app, mut requests) = file_app();
+        let positions =
+            |app: &mut SunApp| ["from-a", "to-a", "传输队列"].map(|label| point(app, label).y);
+        let initial = positions(&mut app);
+        assert!(initial[2] > SIZE.y - 44.);
+        click(&mut app, "from-a", M::NONE, PointerButton::Primary);
+        click(&mut app, "上传", M::NONE, PointerButton::Primary);
+        let id = requests.try_recv().unwrap().id;
+        assert_eq!(positions(&mut app), initial);
+        let progress = |done| SftpResponse {
+            id,
+            event: SftpEvent::Progress {
+                label: "from-a".into(),
+                done,
+                total: 100,
+            },
         };
-        use egui::Modifiers as M;
-        click("from-a", M::NONE);
-        click("from-z", M::COMMAND);
-        click("to-a", M::NONE);
-        click("to-z", M::SHIFT);
-        click("上传 (2)", M::NONE);
-        click("下载 (3)", M::NONE);
+        app.sftp_session
+            .as_mut()
+            .unwrap()
+            .handle_response(progress(50));
+        assert_eq!(positions(&mut app), initial);
+        point(&mut app, "上传中");
+        point(&mut app, "50%");
+        click(&mut app, "传输队列", M::NONE, PointerButton::Primary);
+        assert_eq!(positions(&mut app), initial);
+        let header = point(&mut app, "目标位置");
+        assert!(point(&mut app, "已加入上传队列").y < header.y);
+        app.sftp_session
+            .as_mut()
+            .unwrap()
+            .handle_response(progress(90));
+        assert_eq!(point(&mut app, "目标位置"), header);
+        point(&mut app, "90%");
+        app.sftp_session
+            .as_mut()
+            .unwrap()
+            .handle_response(SftpResponse {
+                id,
+                event: SftpEvent::Uploaded {
+                    name: "from-a".into(),
+                    remote: "/dst/from-a".into(),
+                },
+            });
+        point(&mut app, "已完成");
+        click(&mut app, "清除已结束", M::NONE, PointerButton::Primary);
+        point(&mut app, "暂无传输任务");
+        point(&mut app, "拖到另一侧上传或下载");
+        assert_eq!(point(&mut app, "目标位置"), header);
+        assert_eq!(positions(&mut app), initial);
+        click(&mut app, "收起", M::NONE, PointerButton::Primary);
+        assert_eq!(positions(&mut app), initial);
+        assert!(text_rect(&render_at(&mut app, SIZE, vec![]), "目标位置").is_none());
+    }
+
+    #[test]
+    fn sftp_context_menu_queues_selection() {
+        let (mut app, mut requests) = file_app();
+        click(&mut app, "from-a", M::NONE, PointerButton::Primary);
+        click(&mut app, "from-z", M::COMMAND, PointerButton::Primary);
+        click(&mut app, "from-z", M::NONE, PointerButton::Secondary);
+        render_at(&mut app, SIZE, vec![]);
+        click(&mut app, "上传到远端", M::NONE, PointerButton::Primary);
+        assert_eq!(app.sftp_session.as_ref().unwrap().transfers.jobs.len(), 2);
+        assert!(matches!(
+            requests.try_recv().unwrap().command,
+            SftpCommand::Upload { .. }
+        ));
+    }
+
+    #[test]
+    fn context_menu_survives_same_directory_refresh() {
+        let (mut app, mut requests) = file_app();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        for file in &app.sftp_local_entries {
+            std::fs::write(dir.join(&file.name), b"").unwrap();
+        }
+        app.sftp_local_dir = dir.clone();
+        click(&mut app, "from-a", M::NONE, PointerButton::Primary);
+        click(&mut app, "from-z", M::COMMAND, PointerButton::Primary);
+        click(&mut app, "from-z", M::NONE, PointerButton::Secondary);
+        render_at(&mut app, SIZE, vec![]);
+        // 下载完成后会刷新本地列表。模拟排序变化，确认菜单不会丢失选择或上传新行。
+        std::fs::write(dir.join("from-0"), b"").unwrap();
+        app.sftp_local_loaded = false;
+        render_at(&mut app, SIZE, vec![]);
+        click(&mut app, "上传到远端", M::NONE, PointerButton::Primary);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let queue = &app.sftp_session.as_ref().unwrap().transfers.jobs;
+        assert_eq!(queue.len(), 2);
+        for (job, name) in queue.iter().zip(["from-a", "from-z"]) {
+            assert!(matches!(&job.cmd,SftpCommand::Upload{local, ..} if local == &dir.join(name)));
+        }
+        assert!(requests.try_recv().is_ok());
+    }
+
+    fn drag_to(app: &mut SunApp, label: &str, target: Pos2) -> Vec<egui::epaint::ClippedShape> {
+        let mut events = click_at(point(app, label));
+        events.pop();
+        render_at(app, SIZE, events);
+        render_at(app, SIZE, vec![Event::PointerMoved(target)])
+    }
+
+    fn release(app: &mut SunApp, pos: Pos2) {
+        render_at(app, SIZE, vec![click_at(pos).pop().unwrap()]);
+    }
+
+    #[test]
+    fn sftp_fast_selection_and_drag_use_the_original_pointer_events() {
+        let (mut app, _requests) = file_app();
+        click(&mut app, "from-a", M::NONE, PointerButton::Primary);
+        let mut select = click_at(point(&mut app, "from-b"));
+        for ev in &mut select {
+            if let Event::PointerButton { modifiers, .. } = ev {
+                *modifiers = M::SHIFT;
+            }
+        }
+        select.push(Event::ModifiersChanged(M::NONE));
+        render_at(&mut app, SIZE, select);
+        assert_eq!(app.sftp_local_selected.len(), 2);
+
+        // 有时一次重绘就收到整个拖动序列，有时最后的移动和松开合在下一帧。
+        for (source, dest, same_frame) in [("from-b", "to-b", true), ("to-z", "from-z", false)] {
+            let mut press = click_at(point(&mut app, source));
+            press.pop();
+            let mut release = click_at(point(&mut app, dest));
+            release.remove(1);
+            if same_frame {
+                press.extend(release);
+                render_at(&mut app, SIZE, press);
+            } else {
+                render_at(&mut app, SIZE, press);
+                render_at(&mut app, SIZE, release);
+            }
+        }
+        let queue = &app.sftp_session.as_ref().unwrap().transfers.jobs;
+        assert_eq!(queue.len(), 3);
+        assert!(
+            matches!(&queue[0].cmd, SftpCommand::Upload{local,..} if local.ends_with("from-a"))
+        );
+        assert!(
+            matches!(&queue[1].cmd, SftpCommand::Upload{local,..} if local.ends_with("from-b"))
+        );
+        assert!(matches!(&queue[2].cmd, SftpCommand::Download{remote,..} if remote=="/dst/to-z"));
+    }
+
+    #[test]
+    fn sftp_drag_both_directions_keeps_selected_files_and_folders() {
+        let (mut app, _requests) = file_app();
+        app.sftp_local_entries[2].is_dir = true;
+        app.sftp_session.as_mut().unwrap().panel.entries[2].is_dir = true;
+        let left = Pos2::new(230., 480.);
+        let right = Pos2::new(780., 480.);
+        for (source, other, target, hint) in [
+            ("from-a", "from-z", right, "释放以上传 2 项到 /dst"),
+            ("to-a", "to-z", left, "释放以下载 2 项到"),
+        ] {
+            click(&mut app, source, M::NONE, PointerButton::Primary);
+            click(&mut app, other, M::COMMAND, PointerButton::Primary);
+            let shapes = drag_to(&mut app, source, target);
+            assert!(text_rect(&shapes, hint).is_some(), "{hint}");
+            release(&mut app, target);
+        }
+        let queue = &app.sftp_session.as_ref().unwrap().transfers.jobs;
+        assert_eq!(queue.len(), 4);
+        assert!(
+            matches!(&queue[0].cmd, SftpCommand::ScanFolder(f) if f.upload && f.remote=="/dst/from-a")
+        );
+        assert!(
+            matches!(&queue[1].cmd, SftpCommand::Upload{local, remote_dir, overwrite:false} if local.ends_with("from-z") && remote_dir=="/dst")
+        );
+        assert!(
+            matches!(&queue[2].cmd, SftpCommand::ScanFolder(f) if !f.upload && f.local == app.sftp_local_dir.join("to-a"))
+        );
+        assert!(
+            matches!(&queue[3].cmd, SftpCommand::Download{local,remote, overwrite:false} if local.ends_with("to-z") && remote=="/dst/to-z")
+        );
+    }
+
+    #[test]
+    fn sftp_drag_rejects_same_side_escape_and_changed_target() {
+        let (mut app, _requests) = file_app();
+        let left = Pos2::new(230., 480.);
+        let right = Pos2::new(780., 480.);
+        drag_to(&mut app, "from-a", left);
+        release(&mut app, left);
+        drag_to(&mut app, "from-a", right);
+        render_at(
+            &mut app,
+            SIZE,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: M::NONE,
+            }],
+        );
+        release(&mut app, right);
+        drag_to(&mut app, "from-z", right);
+        app.sftp_session.as_mut().unwrap().panel.cwd = "/new".into();
+        release(&mut app, right);
+        drag_to(&mut app, "to-a", left);
+        app.sftp_session.as_mut().unwrap().id = Uuid::new_v4();
+        release(&mut app, left);
+        assert!(app.sftp_session.as_ref().unwrap().transfers.jobs.is_empty());
+        drag_to(&mut app, "to-b", left);
+        release(&mut app, left);
+        let queue = &app.sftp_session.as_ref().unwrap().transfers.jobs;
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(&queue[0].cmd, SftpCommand::Download{remote,..} if remote=="/new/to-b"));
+    }
+
+    #[test]
+    fn sftp_multi_selection_queues_both_directions() {
+        let (mut app, _requests) = file_app();
+        let mut select =
+            |label: &str, modifiers| click(&mut app, label, modifiers, PointerButton::Primary);
+        select("from-a", M::NONE);
+        select("from-z", M::COMMAND);
+        select("to-a", M::NONE);
+        select("to-z", M::SHIFT);
+        select("上传 (2)", M::NONE);
+        select("下载 (3)", M::NONE);
         let queue = &app.sftp_session.unwrap().transfers;
-        assert_eq!(queue.0.len(), 5);
-        assert!(queue.0[..2].iter().all(|job| matches!(&job.cmd, SftpCommand::Upload{local, remote_dir, overwrite:false} if remote_dir=="/dst" && !local.ends_with("from-b"))));
-        assert!(queue.0[2..].iter().all(|job| matches!(&job.cmd, SftpCommand::Download{remote, overwrite:false,..} if remote.starts_with("/dst/to-"))));
+        assert_eq!(queue.jobs.len(), 5);
+        assert!(queue.jobs[..2].iter().all(|job| matches!(&job.cmd, SftpCommand::Upload{local, remote_dir, overwrite:false} if remote_dir=="/dst" && !local.ends_with("from-b"))));
+        assert!(queue.jobs[2..].iter().all(|job| matches!(&job.cmd, SftpCommand::Download{remote, overwrite:false,..} if remote.starts_with("/dst/to-"))));
     }
 
     #[test]
@@ -652,12 +828,12 @@ mod tests {
             ),
             1
         );
-        assert_eq!(q.0.len(), 2);
+        assert_eq!(q.jobs.len(), 2);
         assert!(
-            matches!(&q.0[1].cmd,SftpCommand::ScanFolder(root) if root.upload && root.local==dir)
+            matches!(&q.jobs[1].cmd,SftpCommand::ScanFolder(root) if root.upload && root.local==dir)
         );
         assert!(
-            matches!(&q.0[0].cmd,SftpCommand::Upload{local,remote_dir,overwrite:false} if local==&first && remote_dir=="/chosen")
+            matches!(&q.jobs[0].cmd,SftpCommand::Upload{local,remote_dir,overwrite:false} if local==&first && remote_dir=="/chosen")
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -673,12 +849,12 @@ mod tests {
                 overwrite: false,
             });
         }
-        s.transfers.0[2].cancel();
+        s.transfers.jobs[2].cancel();
         s.advance_transfers(&ctx);
         let req = rx.try_recv().unwrap();
         s.advance_transfers(&ctx);
         assert!(rx.try_recv().is_err());
-        s.transfers.0[0].cancel();
+        s.transfers.jobs[0].cancel();
         assert!(req.cancel.load(Ordering::Relaxed));
         s.handle_response(SftpResponse {
             id: req.id,
@@ -687,7 +863,7 @@ mod tests {
                 operation: true,
             },
         });
-        assert!(matches!(s.transfers.0[0].state, State::Cancelled));
+        assert!(matches!(s.transfers.jobs[0].state, State::Cancelled));
         s.advance_transfers(&ctx);
         let req = rx.try_recv().unwrap();
         assert!(
@@ -700,8 +876,8 @@ mod tests {
                 operation: true,
             },
         });
-        assert!(matches!(s.transfers.0[1].state, State::Failed(_)));
-        s.transfers.0[1].retry(false);
+        assert!(matches!(s.transfers.jobs[1].state, State::Failed(_)));
+        s.transfers.jobs[1].retry(false);
         s.advance_transfers(&ctx);
         let req = rx.try_recv().unwrap();
         drop(s);

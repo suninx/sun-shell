@@ -193,9 +193,14 @@ impl Folder {
             conflicts: Vec::new(),
             failures: Vec::new(),
         };
+        let mut last_update = Instant::now();
         let mut stack = vec![(String::new(), false)];
         while let Some((relative, new_parent)) = stack.pop() {
             transfer.check()?;
+            if last_update.elapsed() >= PROGRESS_INTERVAL {
+                transfer.folder_progress(plan.len() + plan.failures.len(), None);
+                last_update = Instant::now();
+            }
             let path = plan.root.child(&relative);
             let name = if relative.is_empty() {
                 basename(&path.remote)
@@ -294,6 +299,17 @@ impl Folder {
     }
 }
 
+impl Transfer<'_> {
+    fn folder_progress(&self, processed: usize, total: Option<usize>) {
+        emit(
+            self.id,
+            self.events,
+            self.notify,
+            SftpEvent::FolderProgress { processed, total },
+        );
+    }
+}
+
 impl FolderPlan {
     pub fn len(&self) -> usize {
         self.items.len()
@@ -315,7 +331,7 @@ impl FolderPlan {
             failures: self.failures.clone(),
             ..Default::default()
         };
-        for item in &self.items {
+        for (index, item) in self.items.iter().enumerate() {
             if t.check().is_err() {
                 report.cancelled = true;
                 break;
@@ -324,6 +340,8 @@ impl FolderPlan {
                 report.skipped.push(item.relative.clone());
                 continue;
             }
+            // 在子文件的第一个字节事件之前切换到新条目，进度条不随文件切换归零。
+            t.folder_progress(index, Some(self.len()));
             let path = self.root.child(&item.relative);
             match path.copy_item(s, &self.root, item, t).await {
                 Ok(()) if item.dir => report.dirs += 1,
@@ -334,6 +352,9 @@ impl FolderPlan {
                 }
                 Err(e) => report.failures.push(format!("{} · {e}", path.remote)),
             }
+        }
+        if !report.cancelled {
+            t.folder_progress(self.len(), Some(self.len()));
         }
         report
     }

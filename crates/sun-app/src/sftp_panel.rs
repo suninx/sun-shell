@@ -25,6 +25,7 @@ impl Selection {
         self.indices.contains(&row)
     }
 
+    #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.indices.iter().copied()
     }
@@ -355,6 +356,12 @@ impl SftpPanel {
                 Some(SftpCommand::List {
                     path: self.cwd.clone(),
                 })
+            }
+            SftpEvent::FolderProgress { .. } => {
+                if self.pending_op_id == Some(id) {
+                    self.progress = None;
+                }
+                None
             }
             SftpEvent::Progress { label, done, total } => {
                 if self.pending_op_id.is_none_or(|p| p == id) {

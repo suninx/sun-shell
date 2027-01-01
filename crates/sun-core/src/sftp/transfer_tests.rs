@@ -574,7 +574,7 @@ async fn folder_round_trip_keeps_empty_dirs_and_groups_conflicts() {
         remote: "/dir".into(),
     };
     let notify: Notify = Arc::new(|| {});
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel = AtomicBool::new(false);
     let resume = Resume {
         path: dir.join("upload.json"),
@@ -591,6 +591,18 @@ async fn folder_round_trip_keeps_empty_dirs_and_groups_conflicts() {
     assert!(server.dirs.lock().unwrap().is_empty());
     let r = plan.copy(&s, false, &t).await;
     assert_eq!((r.files, r.dirs), (2, 3), "{r:?}");
+    let mut counts = Vec::new();
+    while let Ok(resp) = rx.try_recv() {
+        if let SftpEvent::FolderProgress {
+            processed,
+            total: Some(total),
+        } = resp.event
+        {
+            assert_eq!(total, 5);
+            counts.push(processed);
+        }
+    }
+    assert_eq!(counts, [0, 1, 2, 3, 4, 5]);
     assert!(server.dirs.lock().unwrap().contains("/dir/nested/空目录"));
     std::fs::write(local.join("file"), b"changed").unwrap();
     let plan = up.clone().scan(&s, &t).await.unwrap();
