@@ -45,6 +45,7 @@ mod jobs;
 mod pairing;
 mod policy;
 mod privacy;
+mod snippets;
 mod templates;
 mod timeline;
 mod workspace;
@@ -410,6 +411,7 @@ pub struct SunApp {
     privacy: privacy::Privacy,
     workspace: workspace::Workspace,
     templates: templates::Templates,
+    snippets: snippets::Snippets,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     grants: std::collections::BTreeMap<(u64, Uuid, String), Instant>,
@@ -771,6 +773,7 @@ impl SunApp {
             privacy: Default::default(),
             workspace: Default::default(),
             templates: Default::default(),
+            snippets: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             grants: Default::default(),
@@ -1513,12 +1516,7 @@ impl SunApp {
                 "本地 / 远程 / 动态端口转发与隧道管理",
                 icons::port_forward,
             ),
-            View::Snippets => placeholder_page(
-                ui,
-                "代码片段",
-                "保存常用命令，一键发送到终端",
-                icons::snippets,
-            ),
+            View::Snippets => self.snippets_page(ui),
             View::Logs => placeholder_page(ui, "日志", "连接与传输事件记录", icons::logs),
             View::Workspace if self.templates.open => self.templates_ui(ui),
             View::Workspace => self.workspace_ui(ui),

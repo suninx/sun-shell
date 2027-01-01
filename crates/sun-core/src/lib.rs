@@ -4,6 +4,7 @@ pub mod mcp;
 pub mod mcp_rpc;
 pub mod secret;
 pub mod sftp;
+pub mod snippets;
 pub mod ssh;
 pub mod term;
 
