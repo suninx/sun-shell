@@ -310,6 +310,7 @@ impl TerminalView {
                 let style = RunStyle {
                     fg,
                     underline: cell.underline(),
+                    italic: cell.italic(),
                     selected,
                 };
                 // 光标、选区边缘、全角字符和组合字符都是独立的排版边界。
@@ -393,6 +394,7 @@ fn cell_at(pos: Pos2, origin: Pos2, cell_w: f32, cell_h: f32, rows: u16, cols: u
 struct RunStyle {
     fg: Color32,
     underline: bool,
+    italic: bool,
     selected: bool,
 }
 
@@ -408,7 +410,29 @@ impl TextRun {
     fn paint(self, painter: &Painter, rect: Rect, font: &FontId, ligatures: bool) {
         let color = self.style.fg;
         if !self.text.trim().is_empty() {
-            let format = TextFormat::simple(font.clone(), color);
+            let mut format = TextFormat::simple(font.clone(), color);
+            format.line_height = Some(rect.height());
+            if self.style.italic {
+                let italic = theme::terminal_italic(font.size, ligatures);
+                let available = painter.ctx().fonts_mut(|fonts| {
+                    fonts.definitions().families.contains_key(&italic.family)
+                        && fonts.has_glyphs(&italic, &self.text)
+                        && (fonts.glyph_width(&italic, 'M') - fonts.glyph_width(font, 'M')).abs()
+                            < 0.01
+                });
+                if available {
+                    format.font_id = italic;
+                } else {
+                    // 缺字或字宽不匹配时，仅倾斜字形，仍使用原字体的网格尺寸。
+                    format.italics = true;
+                }
+            }
+            let wide = self.columns == 2 && !self.joinable;
+            let synthetic = format.italics;
+            if wide && synthetic {
+                // 给倾斜后的全角字形留出侧边空间。
+                format.font_id.size /= theme::TERMINAL_CJK_SCALE;
+            }
             let job = if ligatures || !self.joinable || self.columns == 1 {
                 LayoutJob::simple_format(self.text, format)
             } else {
@@ -422,7 +446,16 @@ impl TextRun {
                     ..Default::default()
                 }
             };
-            painter.galley(rect.min, painter.layout_job(job), color);
+            let galley = painter.layout_job(job);
+            let mut pos = rect.min;
+            if wide {
+                pos.x += (rect.width() - galley.size().x) * 0.5;
+            }
+            if synthetic && galley.mesh_bounds.is_positive() {
+                // egui 将字形上边缘右移高度的 1/4，补偿一半使倾斜围绕中心。
+                pos.x -= galley.mesh_bounds.height() * 0.125;
+            }
+            painter.galley(pos, galley, color);
         }
         if self.style.underline {
             let y = rect.bottom() - 1.5;
@@ -694,6 +727,83 @@ mod tests {
         let partial = frame(&ctx, &mut view, &mut term, true, vec![]);
         assert_eq!(texts(&partial)[1].galley.text(), "-");
         assert_eq!(texts(&partial)[2].galley.text(), ">x");
+    }
+
+    #[test]
+    fn italic_mixed_text_keeps_cursor_and_underline_on_vt_columns() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut term = Terminal::new(3, 20);
+        let mut view = TerminalView {
+            focus_next: true,
+            ..Default::default()
+        };
+        term.process("A\x1b[3;4mf->中e\u{301}\x1b[23mB\x1b[24mC\x1b[1;5H".as_bytes());
+        let output = frame(&ctx, &mut view, &mut term, true, vec![]);
+        let parts = texts(&output);
+        assert_eq!(
+            parts.iter().map(|t| t.galley.text()).collect::<Vec<_>>(),
+            ["A", "f->", "中", "e\u{301}", "B", "C"]
+        );
+        let regular = theme::terminal_font(14., true);
+        let italic = theme::terminal_italic(14., true);
+        let (w, h) = ctx.fonts_mut(|f| (f.glyph_width(&regular, 'M'), f.row_height(&regular)));
+        let format = |i: usize| &parts[i].galley.job.sections[0].format;
+        assert_eq!(format(0).font_id, regular);
+        assert_eq!(format(1).font_id, italic);
+        assert!(!format(1).italics);
+        assert!(format(2).italics);
+        assert_eq!(format(2).color, theme::TERM_THEMES[0].bg);
+        assert_eq!(format(4).font_id, regular);
+        assert!(!format(4).italics);
+        let origin = parts[0].pos;
+        let column = |n: f32| origin.x + w * n;
+        assert!((parts[4].pos.x - column(7.)).abs() < 0.1);
+        assert!((parts[5].pos.x - column(8.)).abs() < 0.1);
+        assert!(output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == theme::TERM_THEMES[0].cursor && (r.rect.min.x-column(4.)).abs()<0.1
+                && (r.rect.width() - 2.*w).abs()<0.1
+            )));
+        let lines = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. } => Some(points),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 4);
+        for (line, (from, to)) in lines.iter().zip([(1., 4.), (4., 6.), (6., 7.), (7., 8.)]) {
+            assert!((line[0].x - column(from)).abs() < 0.1);
+            assert!((line[1].x - column(to)).abs() < 0.1);
+            assert!((line[0].y - (origin.y + h - 1.5)).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn missing_italic_face_uses_synthesis_until_sgr_reset() {
+        // 默认 egui 字库未注册终端斜体。
+        let ctx = egui::Context::default();
+        let mut term = Terminal::new(3, 20);
+        let mut view = TerminalView::default();
+        term.process(b"R\x1b[3mfi\x1b[23mR\x1b[3mI\x1b[0mR");
+        let output = frame(&ctx, &mut view, &mut term, false, vec![]);
+        let parts = texts(&output);
+        assert_eq!(parts.len(), 5);
+        for (part, expected) in parts.iter().zip([false, true, false, true, false]) {
+            assert!(part
+                .galley
+                .job
+                .sections
+                .iter()
+                .all(|s| s.format.italics == expected));
+        }
+        assert_eq!(parts[1].galley.job.sections.len(), 2);
+        assert_eq!(term.screen().contents(), "RfiRIR");
+        assert_eq!(term.screen().cursor_position(), (0, 6));
     }
 
     #[test]

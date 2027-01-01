@@ -442,6 +442,51 @@ pub fn terminal_font(size: f32, ligatures: bool) -> egui::FontId {
     }
 }
 
+// 在两列里留出上下行和左右字形的间距。
+pub const TERMINAL_CJK_SCALE: f32 = 1.1;
+const MONO_ITALIC: &str = "sun-mono-italic";
+const LIGATURE_ITALIC: &str = "JetBrains Mono Italic";
+
+pub fn terminal_italic(size: f32, ligatures: bool) -> egui::FontId {
+    let name = if ligatures {
+        LIGATURE_ITALIC
+    } else {
+        MONO_ITALIC
+    };
+    egui::FontId::new(size, FontFamily::Name(name.into()))
+}
+
+// 集合内不假定字形顺序，只匹配当前等宽字体同字重的斜体。
+fn system_italic(regular: &FontData, path: &str, sibling: Option<&str>) -> Option<FontData> {
+    use skrifa::{attribute::Style, FontRef, MetadataProvider};
+    let weight = FontRef::from_index(regular.bytes(), regular.index)
+        .ok()?
+        .attributes()
+        .weight;
+    let data = if let Some(name) = sibling {
+        let path = std::path::Path::new(path).with_file_name(name);
+        FontData::from_owned(std::fs::read(path).ok()?)
+    } else {
+        regular.clone()
+    };
+    let face = FontRef::fonts(data.bytes()).flatten().find(|face| {
+        let attrs = face.attributes();
+        attrs.style != Style::Normal && attrs.weight == weight
+    })?;
+    Some(FontData {
+        index: face.ttc_index().unwrap_or(0),
+        ..data
+    })
+}
+
+// 斜体单独注册，不带正体回退，以便精确判断哪些字符需要合成。
+fn install_italic(fonts: &mut FontDefinitions, name: &str, data: FontData) {
+    fonts.font_data.insert(name.into(), Arc::new(data));
+    fonts
+        .families
+        .insert(FontFamily::Name(name.into()), vec![name.into()]);
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -470,29 +515,47 @@ fn install_fonts(ctx: &egui::Context) {
     );
 
     // 等宽字体：优先系统原生等宽字体（Menlo / SF Mono / Consolas / DejaVu）。
-    let mono_candidates: &[FontCandidate] = &[
-        ("/System/Library/Fonts/Menlo.ttc", 0),
-        ("/System/Library/Fonts/SFNSMono.ttf", 0),
-        ("/System/Library/Fonts/Supplemental/Menlo.ttc", 0),
-        ("C:\\Windows\\Fonts\\consola.ttf", 0),
-        ("C:\\Windows\\Fonts\\cascadia-mono.ttf", 0),
-        ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
+    let mono_candidates = [
+        ("/System/Library/Fonts/Menlo.ttc", None),
+        (
+            "/System/Library/Fonts/SFNSMono.ttf",
+            Some("SFNSMonoItalic.ttf"),
+        ),
+        ("/System/Library/Fonts/Supplemental/Menlo.ttc", None),
+        ("C:\\Windows\\Fonts\\consola.ttf", Some("consolai.ttf")),
+        (
+            "C:\\Windows\\Fonts\\cascadia-mono.ttf",
+            Some("cascadia-mono-italic.ttf"),
+        ),
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            Some("DejaVuSansMono-Oblique.ttf"),
+        ),
         (
             "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-            0,
+            Some("LiberationMono-Italic.ttf"),
         ),
-        ("/usr/share/fonts/noto/NotoSansMono-Regular.ttf", 0),
+        (
+            "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+            Some("NotoSansMono-Italic.ttf"),
+        ),
     ];
     let mut mono_family = fonts
         .families
         .get(&FontFamily::Monospace)
         .cloned()
         .unwrap_or_default();
-    if let Some((bytes, index)) = first_font_with_index(mono_candidates) {
-        let mut data = FontData::from_owned(bytes);
-        data.index = index;
+    for (path, sibling) in mono_candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let data = FontData::from_owned(bytes);
+        if let Some(italic) = system_italic(&data, path, sibling) {
+            install_italic(&mut fonts, MONO_ITALIC, italic);
+        }
         fonts.font_data.insert("sun-mono".into(), Arc::new(data));
         mono_family.insert(0, "sun-mono".into());
+        break;
     }
 
     // 中文字体：界面与终端共用，作为回退字体。
@@ -520,10 +583,10 @@ fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("sun-cjk".into(), Arc::new(prop));
         cjk_name = Some("sun-cjk".into());
 
-        // 终端用：CJK 全角字形宽度恰好等于 2 个半角单元（约 1.2 倍缩放）。
+        // 终端中文回退，绘制时在两个半角单元内居中。
         let mut mono = FontData::from_owned(bytes);
         mono.index = index;
-        mono.tweak.scale = 1.2;
+        mono.tweak.scale = TERMINAL_CJK_SCALE;
         fonts
             .font_data
             .insert("sun-cjk-mono".into(), Arc::new(mono));
@@ -534,6 +597,11 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.font_data.insert(
         name.into(),
         Arc::new(FontData::from_static(betamax_fonts::JETBRAINS_MONO)),
+    );
+    install_italic(
+        &mut fonts,
+        LIGATURE_ITALIC,
+        FontData::from_static(betamax_fonts::JETBRAINS_MONO_ITALIC),
     );
     let mut ligature_family = mono_family.clone();
     ligature_family.insert(0, name.into());
