@@ -161,60 +161,141 @@ impl EventLog {
     }
 
     pub(super) fn ui(&mut self, ui: &mut Ui) {
-        Frame::new().inner_margin(18.).show(ui, |ui| {
-            ui.heading("连接与传输日志");
-            ui.weak("仅在本次运行中保留最近 1000 条事件，已省略账号、命令和文件路径。");
-            ui.add_space(10.);
+        management::toolbar(ui, |ui| {
+            management::search(ui, &mut self.query, "搜索主机或端口");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if small_button(ui, "清空日志", !self.rows.is_empty()).clicked() {
+                    self.rows.clear();
+                }
+                management::caption(ui, format!("{} 条事件", self.rows.len()));
+            });
+        });
+        management::body(ui, "event_log", |ui| {
+            management::heading(
+                ui,
+                "连接与传输日志",
+                format!("仅在本次运行中保留最近 {LIMIT} 条事件，已省略账号、命令和文件路径。"),
+            );
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("搜索主机或端口"));
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for (h, label) in [
                     (0, "全部时间"),
                     (1, "1 小时"),
                     (24, "24 小时"),
                     (168, "7 天"),
                 ] {
-                    ui.selectable_value(&mut self.hours, h, label);
+                    if mcp_chip(ui, label, self.hours == h).clicked() {
+                        self.hours = h;
+                    }
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.outcome, None, "全部结果");
-                for o in [
-                    Outcome::Ok,
-                    Outcome::Failed,
-                    Outcome::Closed,
-                    Outcome::Cancelled,
+                ui.add_space(8.0);
+                let (divider, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(divider, 0.0, Palette::BORDER_STRONG);
+                ui.add_space(8.0);
+                for outcome in [
+                    None,
+                    Some(Outcome::Ok),
+                    Some(Outcome::Failed),
+                    Some(Outcome::Closed),
+                    Some(Outcome::Cancelled),
                 ] {
-                    ui.selectable_value(&mut self.outcome, Some(o), o.label());
-                }
-                if ui.button("清空日志").clicked() {
-                    self.rows.clear();
+                    let label = outcome.map_or("全部结果", Outcome::label);
+                    if mcp_chip(ui, label, self.outcome == outcome).clicked() {
+                        self.outcome = outcome;
+                    }
                 }
             });
-            ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let mut any = false;
-                for r in self.filtered() {
-                    any = true;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.weak(r.time.format("%m-%d %H:%M:%S").to_string());
-                        ui.colored_label(
-                            if r.outcome == Outcome::Failed {
-                                Palette::RED
-                            } else {
-                                Palette::CYAN
-                            },
-                            r.outcome.label(),
-                        );
-                        ui.strong(r.action);
-                        ui.label(&r.host);
-                        ui.weak(r.detail);
-                    });
+            ui.add_space(8.0);
+            if self.rows.is_empty() {
+                management::empty(
+                    ui,
+                    icons::logs,
+                    "暂无日志",
+                    "连接主机或传输文件后，相关事件会显示在这里",
+                    None,
+                );
+                return;
+            }
+            let mut rows = self.filtered().peekable();
+            if rows.peek().is_none() {
+                drop(rows);
+                if management::empty(
+                    ui,
+                    icons::search,
+                    "没有匹配的事件",
+                    "试试其他主机、时间范围或结果",
+                    Some("重置筛选"),
+                ) {
+                    self.hours = 0;
+                    self.outcome = None;
+                    self.query.clear();
                 }
-                if !any {
-                    ui.weak("暂无符合条件的事件");
+                return;
+            }
+            management::card(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                log_row(ui, None);
+                for row in rows {
+                    log_row(ui, Some(row));
                 }
             });
         });
+    }
+}
+
+fn log_row(ui: &mut Ui, entry: Option<&Entry>) {
+    let height = if entry.is_some() { 40.0 } else { 30.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let cells = if let Some(r) = entry {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.top(),
+            Stroke::new(1.0, Palette::BORDER),
+        );
+        let color = match r.outcome {
+            Outcome::Ok => Palette::GREEN,
+            Outcome::Failed => Palette::RED,
+            Outcome::Closed => Palette::TEXT_DIM,
+            Outcome::Cancelled => Palette::AMBER,
+        };
+        [
+            theme::medium(
+                r.time.format("%m-%d %H:%M:%S").to_string(),
+                12.0,
+                Palette::TEXT_DIM,
+            ),
+            theme::medium(&r.host, 12.5, Palette::TEXT),
+            theme::medium(r.action, 12.5, Palette::TEXT),
+            theme::medium(r.outcome.label(), 12.0, color),
+            theme::medium(
+                if r.detail.is_empty() { "—" } else { r.detail },
+                12.0,
+                Palette::TEXT_DIM,
+            ),
+        ]
+    } else {
+        ["时间", "主机", "操作", "结果", "详情"]
+            .map(|label| theme::medium(label, 12.0, Palette::TEXT_SUB))
+    };
+    let flexible = (rect.width() - 320.0).max(0.0);
+    let widths = [130.0, flexible * 0.55, 108.0, 82.0, flexible * 0.45];
+    let mut left = rect.left();
+    for (text, width) in cells.into_iter().zip(widths) {
+        let cell = Rect::from_min_size(
+            Pos2::new(left, rect.top()),
+            Vec2::new((width - 10.0).max(0.0), height),
+        );
+        ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(cell)
+                .layout(Layout::left_to_right(Align::Center)),
+        )
+        .add(egui::Label::new(text).truncate());
+        left += width;
     }
 }
 

@@ -225,6 +225,40 @@ mod tests {
     const SIZES: [Vec2; 2] = [Vec2::new(980., 640.), Vec2::new(1280., 820.)];
 
     #[test]
+    fn management_toolbars_fill_the_panel_and_empty_states_are_centered() {
+        let mut app = test_app();
+        app.keys.cache = Some(Ok(Vec::new()));
+        app.known_hosts_cache = Some(ssh::hosts::HostFile::load(
+            app.store.path().with_extension("hosts"),
+        ));
+        for (page, title) in [
+            (View::Keychain, "还没有 SSH 密钥"),
+            (View::KnownHosts, "还没有已知主机记录"),
+            (View::PortForwarding, "尚未连接 SSH 终端"),
+            (View::Snippets, "还没有代码片段"),
+            (View::Logs, "暂无日志"),
+        ] {
+            app.view = page;
+            for size in SIZES {
+                let shapes = render_at(&mut app, size, vec![]);
+                assert!(
+                    shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Rect(r) if r.fill == Palette::BG_SIDEBAR
+                        && (r.rect.left() - SIDEBAR_W).abs() < 1.
+                        && (r.rect.top() - TOP_BAR_H).abs() < 1.
+                        && (r.rect.right() - size.x).abs() < 1.
+                        && r.rect.height() >= 48.
+                    )),
+                    "{title} {size:?}"
+                );
+                let text = text_rect(&shapes, title).unwrap();
+                assert!((text.center().x - (SIDEBAR_W + size.x) / 2.).abs() < 4.);
+                assert!(text.top() > 180. && text.bottom() < size.y);
+            }
+        }
+    }
+
+    #[test]
     fn empty_state_actions_open_hosts_and_snippet_editor() {
         let mut app = test_app();
         app.view = View::PortForwarding;
@@ -319,5 +353,35 @@ mod tests {
         render(&mut app, click_at(confirm.center()));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn event_columns_align_and_unmatched_filters_can_be_reset() {
+        let mut app = test_app();
+        app.view = View::Logs;
+        let event = SessionEvent::Error("timeout".into());
+        for host in ["short.test".to_string(), "long.".repeat(30)] {
+            app.logs
+                .connection(&Profile::new("test", host, "demo"), &event, false);
+        }
+        for size in SIZES {
+            let shapes = render_at(&mut app, size, vec![]);
+            let short = text_rect(&shapes, "short.test").unwrap();
+            let long = text_rect(&shapes, "long.").unwrap();
+            let action = text_rect(&shapes, "SSH 连接").unwrap();
+            assert!((short.left() - long.left()).abs() < 3. && long.right() < action.left());
+            assert!(text_rect(&shapes, "请求超时").unwrap().right() < size.x - 16.);
+        }
+        let shapes = render(&mut app, vec![]);
+        render(
+            &mut app,
+            click_at(text_rect(&shapes, "成功").unwrap().center()),
+        );
+        let shapes = render(&mut app, vec![]);
+        render(
+            &mut app,
+            click_at(text_rect(&shapes, "重置筛选").unwrap().center()),
+        );
+        assert!(text_rect(&render(&mut app, vec![]), "short.test").is_some());
     }
 }
