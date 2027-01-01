@@ -39,6 +39,7 @@ impl Selection {
 /// 终端视图状态（每个标签页一份）。
 #[derive(Default)]
 pub struct TerminalView {
+    pub focus_next: bool,
     selection: Option<Selection>,
     dragging: bool,
     sent_size: Option<(u16, u16)>,
@@ -53,6 +54,7 @@ impl TerminalView {
         term: &mut Terminal,
         cmd_tx: &UnboundedSender<SessionCommand>,
         connected: bool,
+        allow_input: bool,
         font_size: &mut f32,
         theme: &TermTheme,
     ) -> bool {
@@ -122,7 +124,10 @@ impl TerminalView {
             }
         }
 
-        let focused = response.has_focus();
+        if allow_input && std::mem::take(&mut self.focus_next) {
+            response.request_focus();
+        }
+        let focused = allow_input && response.has_focus();
 
         // ---------- 键盘输入 ----------
         if focused && connected {

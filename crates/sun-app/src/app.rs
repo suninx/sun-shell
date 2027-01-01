@@ -48,6 +48,7 @@ mod pairing;
 mod policy;
 mod privacy;
 mod snippets;
+mod split;
 mod templates;
 mod timeline;
 mod transfers;
@@ -493,6 +494,7 @@ pub struct SunApp {
     terminal_theme: usize,
     terminal_font_size: f32,
     terminal_settings_open: bool,
+    split: Option<split::Split>,
     known_hosts_cache: Option<std::io::Result<ssh::hosts::HostFile>>,
     host_search: String,
     host_remove: Option<usize>,
@@ -889,6 +891,7 @@ impl SunApp {
             terminal_theme: 0,
             terminal_font_size: 14.0,
             terminal_settings_open: false,
+            split: None,
             known_hosts_cache: None,
             host_search: String::new(),
             host_remove: None,
@@ -1106,6 +1109,13 @@ impl SunApp {
             return;
         }
         let tab = self.tabs.remove(idx);
+        let peer = self
+            .split
+            .filter(|s| s.contains(tab.id))
+            .and_then(|s| self.tabs.iter().position(|t| s.contains(t.id)));
+        if self.split.is_some_and(|s| s.contains(tab.id)) {
+            self.split = None;
+        }
         self.logs.closed(&tab.profile, "SSH 断开", &tab.status);
         for j in self.jobs.iter_mut().filter(|j| j.tab == tab.id) {
             j.job.cancel();
@@ -1118,7 +1128,7 @@ impl SunApp {
                 self.active = if self.tabs.is_empty() {
                     None
                 } else {
-                    Some(a.min(self.tabs.len() - 1))
+                    Some(peer.unwrap_or_else(|| a.min(self.tabs.len() - 1)))
                 };
             }
             Some(a) if a > idx => self.active = Some(a - 1),
@@ -1561,6 +1571,7 @@ impl SunApp {
         }
         if let Some(i) = activate {
             self.active = Some(i);
+            self.tabs[i].view.focus_next = true;
             self.view = View::Terminal;
         }
         if let Some(i) = close {
@@ -2065,6 +2076,10 @@ impl SunApp {
                 .show(ui, |ui| self.terminal_settings_ui(ui));
         }
 
+        self.terminal_layout(ui, active);
+    }
+
+    fn terminal_pane(&mut self, ui: &mut Ui, active: usize, allow_input: bool) {
         // 终端占满剩余区域（MCP 接管时展示实时指令条 + 边框特效）
         let outer_rect = ui.available_rect_before_wrap();
         let mut toggle_brave = false;
@@ -2243,10 +2258,15 @@ impl SunApp {
                 }
 
                 Frame::new().fill(theme.bg).show(ui, |ui| {
-                    if tab
-                        .view
-                        .show(ui, &mut tab.term, &tab.cmd_tx, connected, font_size, theme)
-                        && tab.access == Access::Open
+                    if tab.view.show(
+                        ui,
+                        &mut tab.term,
+                        &tab.cmd_tx,
+                        connected,
+                        allow_input,
+                        font_size,
+                        theme,
+                    ) && tab.access == Access::Open
                         && (mcp_active || tab.mcp_brave || tab.mcp_last_client.is_some())
                     {
                         access = Some(Access::Paused);
