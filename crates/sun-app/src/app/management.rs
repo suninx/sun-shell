@@ -107,6 +107,14 @@ fn card_frame() -> Frame {
         .inner_margin(Margin::symmetric(14, 12))
 }
 
+pub(super) fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        add(ui);
+    });
+}
+
 pub(super) fn grid<T>(ui: &mut Ui, items: &[T], mut add: impl FnMut(&mut Ui, &T)) {
     let gap = 12.0;
     let cols = (((ui.available_width() + gap) / (340.0 + gap)).floor() as usize).clamp(1, 4);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::profile_editor::text_field;
 use ssh::forward::{Mode, Routes, Rule, Tunnel};
 
 #[derive(Default)]
@@ -35,139 +36,249 @@ impl Forwards {
             port: port(&self.port)?,
         })
     }
+
+    fn form(&mut self, ui: &mut Ui) {
+        management::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (n, label) in ["本地转发", "远程转发", "动态 SOCKS5"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if mcp_pill_tab(ui, label, self.mode == n as u8).clicked() {
+                        self.mode = n as u8;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.visuals_mut().weak_text_color = Some(Palette::TEXT_SUB);
+            ui.horizontal(|ui| {
+                let remote = self.mode == 1;
+                ui.label(theme::medium(
+                    if remote {
+                        "远程监听"
+                    } else {
+                        "本地监听"
+                    },
+                    12.5,
+                    Palette::TEXT_DIM,
+                ));
+                text_field(ui, None, &mut self.port, "端口", false, 92.0, 34.0);
+                if self.mode != 2 {
+                    ui.add_space(8.0);
+                    ui.label(theme::medium(
+                        if remote {
+                            "本地目标"
+                        } else {
+                            "远程目标"
+                        },
+                        12.5,
+                        Palette::TEXT_DIM,
+                    ));
+                    let width = (ui.available_width() - 230.0).clamp(120.0, 360.0);
+                    text_field(ui, None, &mut self.host, "主机名或 IP", false, width, 34.0);
+                    text_field(ui, None, &mut self.target, "端口", false, 92.0, 34.0);
+                } else {
+                    management::caption(ui, "SOCKS5 代理仅支持 TCP");
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let rule = self
+                        .rule()
+                        .filter(|r| !self.records.iter().any(|(k, _)| k == r));
+                    let kind = if rule.is_some() {
+                        ActionKind::Primary
+                    } else {
+                        ActionKind::Disabled
+                    };
+                    let create = action_button(ui, "创建规则", 96.0, 34.0, kind);
+                    if let Some(rule) = rule {
+                        if create.clicked() {
+                            self.records.push((rule, None));
+                        }
+                    } else {
+                        create.on_hover_text("请填写有效端口和所需的目标地址，避免重复规则");
+                    }
+                });
+            });
+        });
+    }
 }
 
 impl SunApp {
     pub(super) fn tunnels_page(&mut self, ui: &mut Ui) {
-        ui.heading("端口转发");
-        ui.weak("仅请求监听 127.0.0.1，规则随标签页关闭而移除。远程监听范围受服务器 GatewayPorts 设置影响。");
-        if !self
-            .tabs
-            .iter()
-            .any(|t| t.handle.is_some() || !t.forwards.records.is_empty())
-        {
-            ui.label("请先连接一个 SSH 终端。");
-            return;
-        }
+        let available = |t: &Tab| t.handle.is_some() || !t.forwards.records.is_empty();
         let mut selected = self
             .active
-            .filter(|&i| {
-                self.tabs
-                    .get(i)
-                    .is_some_and(|t| t.handle.is_some() || !t.forwards.records.is_empty())
-            })
-            .or_else(|| {
-                self.tabs
-                    .iter()
-                    .position(|t| t.handle.is_some() || !t.forwards.records.is_empty())
-            })
-            .unwrap();
-        let label = |i: usize, t: &Tab| {
-            format!(
-                "{} · {} · {}",
-                i + 1,
-                t.profile.name,
-                t.profile.display_target()
-            )
-        };
-        egui::ComboBox::from_id_salt("tunnel_session")
-            .selected_text(label(selected, &self.tabs[selected]))
-            .show_ui(ui, |ui| {
-                for (i, tab) in self.tabs.iter().enumerate() {
-                    if tab.handle.is_some() || !tab.forwards.records.is_empty() {
-                        ui.selectable_value(&mut selected, i, label(i, tab));
+            .filter(|&i| self.tabs.get(i).is_some_and(available))
+            .or_else(|| self.tabs.iter().position(available));
+        management::toolbar(ui, |ui| {
+            ui.label(theme::medium("SSH 会话", 12.5, Palette::TEXT_DIM));
+            let Some(index) = selected.as_mut() else {
+                management::caption(ui, "未连接");
+                return;
+            };
+            let label = |i: usize, t: &Tab| {
+                format!(
+                    "{} · {} · {}",
+                    i + 1,
+                    tab_title(t),
+                    t.profile.display_target()
+                )
+            };
+            let width = (ui.available_width() * 0.6).min(480.0);
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = Palette::BG_SEARCH;
+            egui::ComboBox::from_id_salt("tunnel_session")
+                .width(width)
+                .truncate()
+                .selected_text(label(*index, &self.tabs[*index]))
+                .show_ui(ui, |ui| {
+                    ui.set_max_width(width);
+                    for (i, tab) in self.tabs.iter().enumerate().filter(|(_, t)| available(t)) {
+                        ui.selectable_value(index, i, label(i, tab));
                     }
-                }
-            });
-        self.active = Some(selected);
-        let tab = &mut self.tabs[selected];
-        let f = &mut tab.forwards;
-        ui.separator();
-        ui.add_enabled_ui(tab.handle.is_some(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (n, label) in ["本地", "远程", "动态 SOCKS5"].into_iter().enumerate() {
-                    ui.selectable_value(&mut f.mode, n as u8, label);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(if f.mode == 1 {
-                    "远程监听"
-                } else {
-                    "本地监听"
                 });
-                ui.add(
-                    egui::TextEdit::singleline(&mut f.port)
-                        .desired_width(85.)
-                        .hint_text("端口"),
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                management::caption(
+                    ui,
+                    format!("{} 条规则", self.tabs[*index].forwards.records.len()),
                 );
-                if f.mode != 2 {
-                    ui.label(if f.mode == 1 {
-                        "本地目标"
-                    } else {
-                        "远程目标"
-                    });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut f.host)
-                            .desired_width(150.)
-                            .hint_text("主机名或 IP"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut f.target)
-                            .desired_width(85.)
-                            .hint_text("端口"),
-                    );
-                }
-                let rule = f.rule().filter(|r| !f.records.iter().any(|(k, _)| k == r));
-                if ui
-                    .add_enabled(rule.is_some(), egui::Button::new("创建规则"))
-                    .on_disabled_hover_text("请填写目标和有效端口，避免重复规则")
-                    .clicked()
-                {
-                    f.records.push((rule.unwrap(), None));
-                }
             });
         });
-        let mut remove = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        management::body(ui, "port_forwarding", |ui| {
+            management::heading(ui, "端口转发", "仅请求监听 127.0.0.1，关闭标签页时移除规则。远程监听范围受服务器 GatewayPorts 设置影响。");
+            let Some(selected) = selected else {
+                if management::empty(
+                    ui,
+                    icons::port_forward,
+                    "尚未连接 SSH 终端",
+                    "连接主机后，可创建本地、远程或动态 SOCKS5 转发",
+                    Some("前往主机"),
+                ) {
+                    self.view = View::Hosts;
+                }
+                return;
+            };
+            self.active = Some(selected);
+            let tab = &mut self.tabs[selected];
+            let connected = tab.handle.is_some();
+            let f = &mut tab.forwards;
+            if connected {
+                f.form(ui);
+            } else {
+                ui.colored_label(Palette::AMBER, "会话已断开，请重新连接后再创建或启动规则。");
+            }
+            if f.records.is_empty() {
+                management::empty(
+                    ui,
+                    icons::port_forward,
+                    "还没有转发规则",
+                    "选择转发方式并填写端口，创建规则后点击「启动」",
+                    None,
+                );
+                return;
+            }
+            ui.add_space(14.0);
+            ui.label(theme::semibold("转发规则", 13.0, Palette::TEXT));
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 12.0;
+            let mut remove = None;
             for (i, (rule, tunnel)) in f.records.iter_mut().enumerate() {
-                ui.separator();
                 let p = rule.port;
-                ui.strong(match &rule.mode {
+                let title = match &rule.mode {
                     Mode::Local(h, t) => format!("本地 127.0.0.1:{p} → 远程 {h}:{t}"),
                     Mode::Remote(h, t) => format!("远程 127.0.0.1:{p} → 本地 {h}:{t}"),
                     Mode::Dynamic => format!("SOCKS5 · 127.0.0.1:{p} · 仅 TCP"),
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        tunnel
-                            .as_ref()
-                            .map_or_else(|| "未启动".into(), Tunnel::status),
-                    );
-                    if let Some(task) = tunnel.as_mut().filter(|t| !t.finished()) {
-                        ui.ctx().request_repaint_after(Duration::from_millis(300));
-                        if ui.button("停止").clicked() {
-                            task.stop();
-                        }
-                    } else {
-                        if let Some(handle) = &tab.handle {
-                            if ui.button("启动").clicked() {
-                                *tunnel = Some(rule.start(
-                                    self.rt.handle(),
-                                    handle.clone(),
-                                    f.routes.clone(),
-                                ));
-                                ui.ctx().request_repaint();
+                };
+                let status = tunnel
+                    .as_ref()
+                    .map_or_else(|| "未启动".into(), Tunnel::status);
+                let color = match status.as_str() {
+                    "运行中" => Palette::GREEN,
+                    "正在启动" => Palette::AMBER,
+                    "未启动" | "已停止" => Palette::TEXT_SUB,
+                    _ => Palette::RED,
+                };
+                ui.push_id(i, |ui| {
+                    management::entry(
+                        ui,
+                        icons::port_forward,
+                        Palette::ACCENT,
+                        &title,
+                        theme::medium(status, 12.0, color),
+                        None,
+                        |ui| {
+                            if let Some(task) = tunnel.as_mut().filter(|t| !t.finished()) {
+                                ui.ctx().request_repaint_after(Duration::from_millis(300));
+                                if small_button(ui, "停止", true).clicked() {
+                                    task.stop();
+                                }
+                            } else {
+                                if small_button(ui, "移除", true).clicked() {
+                                    remove = Some(i);
+                                }
+                                if let Some(handle) = &tab.handle {
+                                    if small_button(ui, "启动", true).clicked() {
+                                        *tunnel = Some(rule.start(
+                                            self.rt.handle(),
+                                            handle.clone(),
+                                            f.routes.clone(),
+                                        ));
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
                             }
-                        }
-                        if ui.button("移除").clicked() {
-                            remove = Some(i);
-                        }
-                    }
+                        },
+                    );
                 });
             }
+            if let Some(i) = remove {
+                f.records.remove(i);
+            }
         });
-        if let Some(i) = remove {
-            f.records.remove(i);
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{click_at, test_app, text_rect};
+    use super::*;
+
+    #[test]
+    fn forwarding_form_switches_modes_and_rejects_duplicate_rules() {
+        let ctx = test_app().ctx;
+        let mut forwards = Forwards {
+            port: "1080".into(),
+            ..Default::default()
+        };
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(750., 300.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| forwards.form(ui),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let shapes = render(vec![]);
+        let create = text_rect(&shapes, "创建规则").unwrap();
+        let last = text_rect(&shapes, "远程目标").unwrap();
+        assert!(last.right() < create.left() && create.right() < 750.);
+        render(click_at(create.center()));
+        let mode = text_rect(&shapes, "动态 SOCKS5").unwrap();
+        let shapes = render(click_at(mode.center()));
+        assert!(text_rect(&shapes, "远程目标").is_none());
+        let create = text_rect(&shapes, "创建规则").unwrap().center();
+        render(click_at(create));
+        render(click_at(create));
+        assert_eq!(forwards.records.len(), 1);
+        assert_eq!(
+            forwards.records[0].0,
+            Rule {
+                mode: Mode::Dynamic,
+                port: 1080
+            }
+        );
     }
 }
