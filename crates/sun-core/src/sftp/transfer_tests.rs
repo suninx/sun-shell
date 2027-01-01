@@ -81,6 +81,10 @@ impl server::Handler for MemoryServer {
         })
     }
 
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        self.stat(id, path).await
+    }
+
     async fn fstat(&mut self, id: u32, _: SftpHandle) -> Result<Attrs, StatusCode> {
         let mut response = self.stat(id, TARGET.into()).await?;
         if self.short_read {
@@ -309,4 +313,29 @@ async fn successful_transfers_respect_overwrite_and_rename_capabilities() {
     assert_eq!(std::fs::read(&path).unwrap(), b"second");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn rename_never_replaces_an_entry_created_after_listing() {
+    let server = MemoryServer::default();
+    let session = server.session().await;
+    server.files.lock().unwrap().insert(TARGET.into(), vec![1]);
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert("/dir/new".into(), vec![2]);
+    let rename = |to: &str| SftpCommand::Rename {
+        from: TARGET.into(),
+        to: to.into(),
+    };
+    assert!(transfer(&session, rename("/dir/new"))
+        .await
+        .unwrap_err()
+        .contains("已存在"));
+    transfer(&session, rename("/dir/other")).await.unwrap();
+    let files = server.files.lock().unwrap();
+    assert_eq!(files["/dir/new"], [2]);
+    assert_eq!(files["/dir/other"], [1]);
+    assert!(!files.contains_key(TARGET));
 }

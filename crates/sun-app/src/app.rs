@@ -2405,6 +2405,7 @@ impl SunApp {
         let mut remote_goto: Option<String> = None;
         let mut toggle_new_folder = false;
         let mut confirm_delete: Option<String> = None;
+        let mut rename = None;
         let mut upload_local: Option<(std::path::PathBuf, String)> = None;
         let mut local_sort_click: Option<SortKey> = None;
         let mut remote_sort_click: Option<SortKey> = None;
@@ -2771,6 +2772,12 @@ impl SunApp {
                                                 }
                                             }
                                         }
+                                        if pane_icon_button(ui, icons::pencil, "重命名选中条目")
+                                            .clicked()
+                                            && connected
+                                        {
+                                            rename = r.selected;
+                                        }
                                         if small_button(ui, "新建文件夹", connected).clicked()
                                         {
                                             toggle_new_folder = true;
@@ -3135,6 +3142,47 @@ impl SunApp {
         if let Some(sess) = &mut self.sftp_session {
             if let Some(sel) = remote_select {
                 sess.panel.selected = Some(sel);
+            }
+            if let Some(e) = rename.and_then(|i| sess.panel.entries.get(i)) {
+                sess.panel.rename = Some((join_remote(&sess.panel.cwd, &e.name), e.name.clone()));
+                self.sftp_confirm_delete = None;
+            }
+            if connected && !selecting_host {
+                if let Some((from, mut name)) = sess.panel.rename.take() {
+                    let mut cancel = false;
+                    let mut submit = false;
+                    let modal =
+                        egui::Modal::new(Id::unique("remote_rename")).show(ui.ctx(), |ui| {
+                            ui.set_width(360.);
+                            ui.heading("重命名远端条目");
+                            ui.label(format!("{} · {}", sess.profile.display_target(), from));
+                            let field = ui.add(
+                                egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY),
+                            );
+                            if rename.is_some() {
+                                field.request_focus();
+                            }
+                            let valid = sess.panel.rename_command(&from, &name);
+                            if let Err(e) = &valid {
+                                ui.colored_label(Palette::TEXT_DIM, *e);
+                            }
+                            ui.horizontal(|ui| {
+                                cancel = small_button(ui, "取消", true).clicked();
+                                submit = small_button(ui, "重命名", valid.is_ok()).clicked()
+                                    || (field.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        && valid.is_ok());
+                            });
+                            if submit {
+                                if let Ok(cmd) = valid {
+                                    remote_cmds.push(cmd);
+                                }
+                            }
+                        });
+                    if !cancel && !submit && !modal.should_close() {
+                        sess.panel.rename = Some((from, name));
+                    }
+                }
             }
             for cmd in remote_cmds {
                 if !cmd.is_listing() && sess.panel.is_busy() {

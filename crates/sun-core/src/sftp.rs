@@ -298,6 +298,13 @@ async fn handle_command(
             emit(id, events, notify, SftpEvent::Mkdir { path });
         }
         SftpCommand::Rename { from, to } => {
+            // 使用标准 SFTP rename 保留目标，包含列表刷新后新出现的条目和悬空链接。
+            match sftp.symlink_metadata(&to).await {
+                Ok(_) => return Err(format!("目标已存在 {to}")),
+                Err(russh_sftp::client::error::Error::Status(status))
+                    if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile => {}
+                Err(e) => return Err(format!("无法检查目标 {to}: {e}")),
+            }
             sftp.rename(&from, &to)
                 .await
                 .map_err(|e| format!("重命名失败 {from} -> {to}: {e}"))?;

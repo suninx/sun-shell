@@ -1,7 +1,8 @@
 //! SFTP 状态模型：处理 SFTP 任务回传的事件，维护远端目录状态（供 SFTP 双栏页面使用）。
 
 use sun_core::sftp::{
-    basename, parent_remote, RemoteEntry, SftpCommand, SftpEvent, SftpRequest, SftpResponse,
+    basename, join_remote, parent_remote, RemoteEntry, SftpCommand, SftpEvent, SftpRequest,
+    SftpResponse,
 };
 
 /// 传输进度。
@@ -17,6 +18,8 @@ pub struct SftpPanel {
     pub cwd: String,
     pub entries: Vec<RemoteEntry>,
     pub selected: Option<usize>,
+    pub rename: Option<(String, String)>,
+    select_after_refresh: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
     pub op_error: Option<String>,
@@ -42,6 +45,8 @@ impl Default for SftpPanel {
             cwd: "/".into(),
             entries: Vec::new(),
             selected: None,
+            rename: None,
+            select_after_refresh: None,
             loading: false,
             error: None,
             op_error: None,
@@ -58,6 +63,29 @@ impl Default for SftpPanel {
 }
 
 impl SftpPanel {
+    pub fn rename_command(&self, from: &str, name: &str) -> Result<SftpCommand, &'static str> {
+        if self.is_busy() {
+            return Err("请等待当前操作完成");
+        }
+        if name.trim().is_empty() || matches!(name, "." | "..") || name.contains(['/', '\0']) {
+            return Err("请输入有效的单个文件名");
+        }
+        if !self
+            .entries
+            .iter()
+            .any(|e| join_remote(&self.cwd, &e.name) == from)
+        {
+            return Err("原条目已变化，请重新选择");
+        }
+        if self.entries.iter().any(|e| e.name == name) {
+            return Err("名称已存在，请更换名称");
+        }
+        Ok(SftpCommand::Rename {
+            from: from.into(),
+            to: join_remote(&self.cwd, name),
+        })
+    }
+
     /// 是否有目录列表或文件操作正在执行。
     pub fn is_busy(&self) -> bool {
         self.loading || self.operation_pending
@@ -127,7 +155,12 @@ impl SftpPanel {
                 self.list_seq = self.list_seq.wrapping_add(1);
                 self.cwd = path;
                 self.entries = entries;
-                self.selected = None;
+                self.rename = None;
+                self.selected = self.select_after_refresh.take().and_then(|target| {
+                    self.entries
+                        .iter()
+                        .position(|e| join_remote(&self.cwd, &e.name) == target)
+                });
                 self.loading = false;
                 self.error = None;
                 None
@@ -195,6 +228,7 @@ impl SftpPanel {
                 self.op_seq = self.op_seq.wrapping_add(1);
                 self.operation_pending = false;
                 self.status = Some(format!("已重命名为 {}", basename(&to)));
+                self.select_after_refresh = Some(to);
                 Some(SftpCommand::List {
                     path: self.cwd.clone(),
                 })
@@ -259,6 +293,57 @@ pub fn format_time(ts: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_checks_source_conflicts_and_selects_refreshed_path() {
+        let entry = |name: &str, is_dir| RemoteEntry {
+            name: name.into(),
+            is_dir,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+        };
+        let mut panel = SftpPanel {
+            entries: vec![entry("a", true), entry("b", false)],
+            ..Default::default()
+        };
+        for bad in ["", ".", "..", "a", "b", "dir/x", "\0"] {
+            assert!(panel.rename_command("/a", bad).is_err());
+        }
+        assert!(panel.rename_command("/else/a", "c").is_err());
+        let cmd = panel.rename_command("/b", "新文件").unwrap();
+        let req = panel.prepare_command(cmd);
+        assert!(panel.rename_command("/a", "c").is_err());
+        panel.handle_response(SftpResponse {
+            id: req.id,
+            event: SftpEvent::Error {
+                message: "权限不足".into(),
+                operation: true,
+            },
+        });
+        assert_eq!(panel.error.as_deref(), Some("权限不足"));
+        let cmd = panel.rename_command("/a", "c").unwrap();
+        let req = panel.prepare_command(cmd);
+        let SftpCommand::Rename { from, to } = req.command else {
+            panic!()
+        };
+        assert_eq!(to, "/c");
+        let refresh = panel
+            .handle_response(SftpResponse {
+                id: req.id,
+                event: SftpEvent::Renamed { from, to },
+            })
+            .unwrap();
+        let req = panel.prepare_command(refresh);
+        panel.handle_response(SftpResponse {
+            id: req.id,
+            event: SftpEvent::Listed {
+                path: "/".into(),
+                entries: vec![entry("b", false), entry("c", true)],
+            },
+        });
+        assert_eq!(panel.selected, Some(1));
+    }
 
     #[test]
     fn formats_sizes() {
