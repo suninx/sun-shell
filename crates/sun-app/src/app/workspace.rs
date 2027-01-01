@@ -23,8 +23,7 @@ impl SunApp {
                 if matches!(action, Action::TakeOver) {
                     self.set_access(i, Access::Revoked);
                 }
-                self.active = Some(i);
-                self.view = View::Terminal;
+                self.focus_session(i);
             }
         }
     }

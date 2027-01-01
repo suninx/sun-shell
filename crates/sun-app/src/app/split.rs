@@ -26,13 +26,19 @@ impl Split {
 impl SunApp {
     pub(super) fn terminal_layout(&mut self, ui: &mut Ui, active: usize) {
         let id = self.tabs[active].id;
+        let mut detach = false;
         ui.horizontal_wrapped(|ui| {
             for (stacked, label) in [(false, "左右分屏"), (true, "上下分屏")] {
                 ui.menu_button(label, |ui| {
-                    if self.tabs.len() == 1 {
+                    if self.tabs.iter().filter(|t| !t.detached).count() == 1 {
                         ui.weak("请先打开第二个终端标签");
                     }
-                    for (i, tab) in self.tabs.iter().enumerate().filter(|(_, t)| t.id != id) {
+                    for (i, tab) in self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.id != id && !t.detached)
+                    {
                         if ui
                             .button(format!("{} · {}", i + 1, tab_title(tab)))
                             .clicked()
@@ -47,11 +53,16 @@ impl SunApp {
                     }
                 });
             }
+            detach = ui.button("移到独立窗口").clicked();
             if self.split.is_some_and(|s| s.contains(id)) && ui.button("取消分屏").clicked() {
                 self.split = None;
                 self.tabs[active].view.focus_next = true;
             }
         });
+        if detach {
+            self.detach(active);
+            return;
+        }
         let Some(mut split) = self.split.filter(|s| s.contains(id)) else {
             return self.terminal_pane(ui, active, true);
         };

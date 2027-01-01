@@ -53,6 +53,7 @@ mod templates;
 mod timeline;
 mod transfers;
 mod tunnels;
+mod windows;
 mod workspace;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -89,6 +90,7 @@ enum Access {
 }
 
 struct Tab {
+    detached: bool,
     local: bool,
     access: Access,
     id: Uuid,
@@ -1048,6 +1050,7 @@ impl SunApp {
     ) -> Uuid {
         let tab_id = Uuid::new_v4();
         self.tabs.push(Tab {
+            detached: false,
             local: false,
             access: Access::Open,
             id: tab_id,
@@ -1152,13 +1155,20 @@ impl SunApp {
                 self.active = if self.tabs.is_empty() {
                     None
                 } else {
-                    Some(peer.unwrap_or_else(|| a.min(self.tabs.len() - 1)))
+                    peer.or_else(|| {
+                        self.tabs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, t)| !t.detached)
+                            .min_by_key(|(i, _)| i.abs_diff(a))
+                            .map(|(i, _)| i)
+                    })
                 };
             }
             Some(a) if a > idx => self.active = Some(a - 1),
             _ => {}
         }
-        if self.tabs.is_empty() {
+        if self.tabs.iter().all(|tab| tab.detached) {
             self.active = None;
             if self.view == View::Terminal {
                 self.view = View::Hosts;
@@ -1458,13 +1468,24 @@ impl SunApp {
             ui.add_space(4.0);
 
             // 终端标签页
-            for (i, tab) in tabs.iter().enumerate() {
+            for (i, tab) in tabs.iter().enumerate().filter(|(_, tab)| !tab.detached) {
                 let is_active = view == View::Terminal && active == Some(i);
                 match tab_pill(ui, tab, is_active) {
                     TabClick::Activate => activate = Some(i),
                     TabClick::Close => close = Some(i),
                     TabClick::None => {}
                 }
+            }
+
+            if tabs.iter().any(|tab| tab.detached) {
+                ui.menu_button("独立窗口", |ui| {
+                    for tab in tabs.iter().filter(|tab| tab.detached) {
+                        if ui.button(tab_title(tab)).clicked() {
+                            windows::focus(ui.ctx(), tab.id);
+                            ui.close();
+                        }
+                    }
+                });
             }
 
             // 新建按钮
@@ -2098,6 +2119,17 @@ impl SunApp {
             self.view = View::Hosts;
             return;
         };
+
+        if self.tabs[active].detached {
+            ui.label("此会话在独立窗口中");
+            if ui.button("显示窗口").clicked() {
+                windows::focus(ui.ctx(), self.tabs[active].id);
+            }
+            if ui.button("移回主窗口").clicked() {
+                self.reattach(active);
+            }
+            return;
+        }
 
         // 右侧：外观设置抽屉（由顶栏最右上角的面板按钮折叠/展开）
         if self.terminal_settings_open {
@@ -5246,6 +5278,7 @@ impl SunApp {
                     "mcp_controlled": t.is_mcp_controlled(),
                     "mcp_brave": t.mcp_brave,
                     "mcp_access": t.access,
+                    "detached":t.detached,
                     "mcp_commands_count": t.mcp_commands.len(),
                     "sftp_open": sftp_visible,
                     "rows": t.term.rows(),
@@ -5581,8 +5614,7 @@ impl SunApp {
             "focus_tab" => {
                 let idx = self.tab_index(args)?;
                 self.tabs[idx].mark_mcp(conn_id, client_label);
-                self.active = Some(idx);
-                self.view = View::Terminal;
+                self.focus_session(idx);
                 Ok(json!({ "active_tab": self.tabs[idx].id.to_string() }))
             }
 
@@ -6417,6 +6449,7 @@ impl eframe::App for SunApp {
             self.request_shot(None);
         }
         if self.privacy.enabled {
+            self.desktop_windows(&ctx);
             self.private_page(ui);
             self.pump_control(&ctx);
             self.pump_waits();
@@ -6504,6 +6537,7 @@ impl eframe::App for SunApp {
             .frame(Frame::new().fill(Palette::BG_WINDOW))
             .show(ui, |ui| self.central(ui));
 
+        self.desktop_windows(&ctx);
         self.pump_control(&ctx);
         self.pump_waits();
         self.modals(&ctx);
