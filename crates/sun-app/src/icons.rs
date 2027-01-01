@@ -207,7 +207,7 @@ pub fn hosts(painter: &Painter, rect: Rect, color: Color32) {
     );
 }
 
-/// 网格（工作区）图标：四个小方块。
+/// 网格图标：四个小方块。
 pub fn grid(painter: &Painter, rect: Rect, color: Color32) {
     let r = rect.shrink(rect.width() * 0.14);
     let gap = r.width() * 0.12;

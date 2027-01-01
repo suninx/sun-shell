@@ -1,27 +1,55 @@
 use super::*;
 use sun_core::snippets::Snippet;
 
+mod library;
+use library::{Library, Source};
+
 #[derive(Default)]
 pub(super) struct Snippets {
-    items: Vec<Snippet>,
+    library: Library,
     loaded: bool,
-    error: Option<String>,
     query: String,
-    edit: Option<Snippet>,
-    remove: Option<Uuid>,
+    edit: Option<(Source, Snippet)>,
+    remove: Option<(Source, Uuid)>,
     preview: Option<(Snippet, Uuid)>,
 }
 
 impl Snippets {
     fn load(&mut self, store: &ProfileStore) {
-        *self = Self {
-            loaded: true,
-            ..Default::default()
-        };
-        match store.load_snippets() {
-            Ok(items) => self.items = items,
-            Err(e) => self.error = Some(e.to_string()),
+        self.library = Library::load(store);
+        self.loaded = true;
+        self.clear_prompts();
+    }
+
+    pub(super) fn clear_prompts(&mut self) {
+        self.preview = None;
+        self.remove = None;
+    }
+
+    pub(super) fn edit_from_launch(
+        &mut self,
+        store: &ProfileStore,
+        launch: &timeline::Launch,
+    ) -> Result<(), String> {
+        if self.edit.is_some() {
+            return Err("请先保存或取消正在编辑的片段".into());
         }
+        self.load(store);
+        if let Some(error) = &self.library.error {
+            return Err(error.clone());
+        }
+        self.query.clear();
+        self.edit = Some((
+            Source::Snippet,
+            Snippet {
+                name: self.library.suggest_name(launch.name()),
+                text: launch.command.clone(),
+                reason: launch.reason.clone(),
+                timeout: launch.timeout,
+                ..Default::default()
+            },
+        ));
+        Ok(())
     }
 }
 
@@ -47,29 +75,46 @@ fn snippet_editor(ui: &mut Ui, edit: &mut Snippet, is_new: bool) -> (bool, bool)
             ui.visuals_mut().weak_text_color = Some(colors.text_sub);
             ui.add(
                 egui::TextEdit::singleline(&mut edit.name)
-                    .char_limit(80)
+                    .char_limit(Snippet::MAX_NAME_LEN)
                     .hint_text("输入名称，最多 80 个字符")
                     .frame(input)
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(4.0);
-            ui.label(theme::medium("终端输入", 12.5, colors.text_dim));
+            ui.label(theme::medium("说明", 12.5, colors.text_dim));
+            ui.add(
+                egui::TextEdit::singleline(&mut edit.reason)
+                    .char_limit(512)
+                    .hint_text("选填，记录命令用途")
+                    .frame(input)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.);
+            ui.label(theme::medium("命令", 12.5, colors.text_dim));
             input.show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(200.0)
+                    .max_height((ui.ctx().content_rect().height() - 480.).clamp(120., 200.))
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut edit.text)
                                 .code_editor()
-                                .hint_text("输入要发送到终端的命令")
+                                .hint_text("输入单行或多行命令")
                                 .frame(Frame::new())
-                                .desired_rows(10)
+                                .desired_rows(7)
                                 .desired_width(f32::INFINITY),
                         );
                     });
             });
-            management::caption(ui, "单行片段可直接填入终端，多行片段需预览并确认执行。");
+            ui.horizontal(|ui| {
+                ui.label(theme::medium("后台超时", 12.5, colors.text_dim));
+                ui.add(
+                    egui::DragValue::new(&mut edit.timeout)
+                        .range(1..=3600)
+                        .suffix(" 秒"),
+                );
+                management::caption(ui, "仅用于后台执行，每次运行前选择 SSH 窗口。");
+            });
             let valid = !edit.name.trim().is_empty() && !edit.text.trim().is_empty();
             actions = management::dialog_actions(ui, "保存片段", valid);
         });
@@ -120,55 +165,66 @@ impl SunApp {
                     ),
                 )
             });
+        let ssh_available = self
+            .tabs
+            .iter()
+            .any(|t| !t.local && t.status == TabStatus::Connected);
         let mut change = None;
         let mut send = None;
+        let mut timeline = false;
         management::toolbar(ui, |ui| {
             if state.edit.is_some() {
                 ui.label(theme::semibold("代码片段", 13.0, colors.text));
             } else {
-                management::search(ui, &mut state.query, "搜索名称或内容");
+                management::search(ui, &mut state.query, "搜索名称、说明或命令");
                 if small_button(ui, "重新加载", true).clicked() {
                     state.load(&self.store);
                 }
+                timeline = small_button(ui, "任务时间线", true).clicked();
             }
-            if state.error.is_none() {
+            if state.library.error.is_none() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if state.edit.is_none()
-                        && !state.items.is_empty()
+                        && state.library.len() > 0
                         && action_button(ui, "新建片段", 96.0, 32.0, ActionKind::Primary).clicked()
                     {
-                        state.edit = Some(Snippet::default());
+                        state.edit = Some((Source::Snippet, Snippet::default()));
                         state.remove = None;
                     }
-                    management::caption(ui, format!("{} 个片段", state.items.len()));
+                    management::caption(ui, format!("{} 个片段", state.library.len()));
                 });
             }
         });
-        if let Some(edit) = &mut state.edit {
-            let is_new = !state.items.iter().any(|s| s.id == edit.id);
+        if let Some((source, edit)) = &mut state.edit {
+            let is_new = !state
+                .library
+                .entries()
+                .any(|(kind, s)| kind == *source && s.id == edit.id);
             let (save, cancel) = snippet_editor(ui, edit, is_new);
             if save {
                 edit.name = edit.name.trim().into();
                 edit.text = edit.text.replace("\r\n", "\n");
-                change = Some((edit.id, Some(edit.clone())));
+                change = Some(((*source, edit.id), Some(edit.clone())));
             } else if cancel {
                 state.edit = None;
             }
         } else {
             management::body(ui, "snippets", |ui| {
-                if let Some(e) = &state.error {
-                    ui.colored_label(colors.red, e);
-                    return;
+                for error in state.library.errors() {
+                    ui.colored_label(colors.red, error);
                 }
-                if state.items.is_empty() {
+                if state.library.len() == 0 {
+                    if state.library.error.is_some() {
+                        return;
+                    }
                     if management::empty(
                         ui,
                         icons::snippets,
                         "还没有代码片段",
-                        "保存常用命令，连接终端后可以填入或预览执行",
+                        "保存常用命令，填入当前终端或在 SSH 窗口后台执行",
                         Some("新建片段"),
                     ) {
-                        state.edit = Some(Snippet::default());
+                        state.edit = Some((Source::Snippet, Snippet::default()));
                     }
                     return;
                 }
@@ -186,22 +242,31 @@ impl SunApp {
                     );
                     management::caption(
                         ui,
-                        "发送片段将暂停此终端的 AI 操作。片段加密保存在本机，请勿保存凭据。",
+                        "填入或预览执行会暂停当前终端的 AI 操作。后台执行使用独立 SSH 通道。",
                     );
                 } else {
-                    management::caption(ui, "请先连接并选中一个终端标签，再返回此页发送片段。");
+                    management::caption(
+                        ui,
+                        if ssh_available {
+                            "可选择已连接的 SSH 窗口后台执行。"
+                        } else {
+                            "连接终端后可以填入或预览执行，后台执行需要 SSH 连接。"
+                        },
+                    );
                 }
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.y = 12.0;
-                for s in &state.items {
+                for (source, s) in state.library.entries() {
+                    let key = (source, s.id);
                     if !q.is_empty()
                         && !s.name.to_lowercase().contains(&q)
                         && !s.text.to_lowercase().contains(&q)
+                        && !s.reason.to_lowercase().contains(&q)
                     {
                         continue;
                     }
                     found = true;
-                    ui.push_id(s.id, |ui| {
+                    ui.push_id(key, |ui| {
                         let first = s.text.lines().next().unwrap_or_default();
                         let mut preview = elide(first, 120);
                         if s.text.contains('\n') {
@@ -217,30 +282,45 @@ impl SunApp {
                                 .color(colors.text_dim),
                             None,
                             |ui| {
-                                if state.remove == Some(s.id) {
+                                if state.remove == Some(key) {
                                     if small_button(ui, "取消", true).clicked() {
                                         state.remove = None;
                                     }
                                     if small_button(ui, "确认删除", true).clicked() {
-                                        change = Some((s.id, None));
+                                        change = Some((key, None));
                                     }
                                     return;
                                 }
                                 if pane_icon_button(ui, icons::trash, "删除片段").clicked() {
-                                    state.remove = Some(s.id);
+                                    state.remove = Some(key);
                                 }
                                 if pane_icon_button(ui, icons::pencil, "编辑片段").clicked() {
-                                    state.edit = Some(s.clone());
+                                    state.edit = Some((source, s.clone()));
                                     state.remove = None;
                                 }
+                                let run = small_button(ui, "后台执行…", ssh_available);
+                                if !ssh_available {
+                                    run.on_hover_text("请先连接一个 SSH 终端");
+                                } else if run
+                                    .on_hover_text(format!("选择 SSH 窗口，超时 {} 秒", s.timeout))
+                                    .clicked()
+                                {
+                                    self.launch = Some(timeline::LaunchPrompt::snippet(s));
+                                }
                                 if let Some((id, _)) = &target {
-                                    if small_button(ui, "预览执行…", true).clicked() {
+                                    // 旧模板可能含有不适合直接发送到终端的控制字符。
+                                    let interactive = s.supports_input();
+                                    if small_button(ui, "预览执行…", interactive).clicked() {
                                         state.preview = Some((s.clone(), *id));
                                     }
-                                    let single = !s.text.contains('\n');
+                                    let single = interactive && !s.text.contains('\n');
                                     let fill = small_button(ui, "只填入", single);
                                     if !single {
-                                        fill.on_hover_text("多行片段需要确认执行");
+                                        fill.on_hover_text(if interactive {
+                                            "多行片段需要确认执行"
+                                        } else {
+                                            "含控制字符的命令仅支持后台执行"
+                                        });
                                     } else if fill.clicked() {
                                         send = Some((s.clone(), *id, false));
                                     }
@@ -262,20 +342,10 @@ impl SunApp {
                 }
             });
         }
-        if let Some((id, edit)) = change {
-            let mut items = state.items.clone();
-            if let Some(s) = edit {
-                if let Some(old) = items.iter_mut().find(|x| x.id == id) {
-                    *old = s;
-                } else {
-                    items.push(s);
-                }
-            } else {
-                items.retain(|x| x.id != id);
-            }
-            match self.store.save_snippets(&state.items, &items) {
+        if let Some((key, edit)) = change {
+            match state.library.change(&self.store, key, edit) {
                 Ok(()) => {
-                    state.items = items;
+                    state.query.clear();
                     state.remove = None;
                     state.edit = None;
                 }
@@ -312,6 +382,9 @@ impl SunApp {
                 self.toast("目标终端已变化，已取消执行", true);
             }
         }
+        if timeline {
+            self.show_timeline();
+        }
         if let Some((item, id, execute)) = send {
             if let Err(e) = self.send_snippet(&item, id, execute) {
                 self.toast(e.to_string(), true);
@@ -323,6 +396,49 @@ impl SunApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_from_timeline_keeps_user_names_metadata_and_unsaved_edits() {
+        use crate::app::tests::{click_at, render_at, test_app, text_rect};
+        let mut app = test_app();
+        app.view = View::Snippets;
+        let launch = timeline::Launch {
+            task: "检查 · 1234abcd".into(),
+            snippet_name: Some("检查".into()),
+            reason: "查看状态".into(),
+            command: "printf demo".into(),
+            timeout: 137,
+        };
+        app.snippets.edit_from_launch(&app.store, &launch).unwrap();
+        let (_, draft) = app.snippets.edit.as_ref().unwrap();
+        assert_eq!(draft.name, "检查");
+        assert_eq!(draft.text, launch.command);
+        assert_eq!(draft.reason, launch.reason);
+        assert_eq!(draft.timeout, launch.timeout);
+        let size = Vec2::new(980., 640.);
+        let editor = render_at(&mut app, size, vec![]);
+        let save = text_rect(&editor, "保存片段").unwrap();
+        assert!(save.bottom() < size.y, "{save:?}");
+        render_at(&mut app, size, click_at(save.center()));
+        assert!(app.snippets.edit.is_none());
+        app.snippets.edit_from_launch(&app.store, &launch).unwrap();
+        let (_, draft) = app.snippets.edit.as_mut().unwrap();
+        assert_eq!(draft.name, "检查 副本");
+        draft.name = "未保存".into();
+        let mcp = timeline::Launch {
+            snippet_name: None,
+            ..launch
+        };
+        assert!(app.snippets.edit_from_launch(&app.store, &mcp).is_err());
+        assert_eq!(app.snippets.edit.take().unwrap().1.name, "未保存");
+        app.snippets.edit_from_launch(&app.store, &mcp).unwrap();
+        assert_eq!(app.snippets.edit.unwrap().1.name, "检查 · 1234abcd");
+        let saved = app.store.load_snippets().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "检查");
+        std::fs::remove_file(app.store.path().with_extension("snippets")).unwrap();
+    }
+
     #[test]
     fn multiline_snippet_requires_preview_and_cancel_sends_nothing() {
         use super::super::tests::{click_at, render, test_app, text_rect};
@@ -336,7 +452,7 @@ mod tests {
         app.tabs[0].status = TabStatus::Connected;
         app.view = View::Snippets;
         app.snippets.loaded = true;
-        app.snippets.items.push(Snippet {
+        app.snippets.library.items.push(Snippet {
             name: "多行测试".into(),
             text: "line one\nline two".into(),
             ..Default::default()

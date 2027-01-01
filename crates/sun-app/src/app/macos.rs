@@ -383,7 +383,7 @@ mod tests {
         assert!(app.sftp_session.is_none());
         app.run_command(NewHost, focus);
         app.editor.as_mut().unwrap().working.name = "草稿".into();
-        for command in [Visit(View::Workspace), NewHost, Local] {
+        for command in [Visit(View::Sftp), NewHost, Local] {
             app.run_command(command, focus);
         }
         assert_eq!(app.view, View::Hosts);

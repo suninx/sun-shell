@@ -76,7 +76,6 @@ fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Line,
                 Run("主机", "1", Visit(View::Hosts)),
                 Run("SFTP", "2", Visit(View::Sftp)),
-                Run("工作区", "3", Visit(View::Workspace)),
                 Line,
                 Run("设置…", ",", Preferences),
                 Line,

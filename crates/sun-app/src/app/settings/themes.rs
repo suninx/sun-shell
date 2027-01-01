@@ -154,7 +154,7 @@ fn host_preview(painter: &Painter, rect: Rect, theme: AppTheme) {
         );
     }
     block(46., 5., 40., 14., p.selected);
-    for (x, w) in [(53., 26.), (96., 23.), (132., 30.)] {
+    for (x, w) in [(53., 26.), (96., 23.)] {
         block(x, 10., w, 4., ink);
     }
 

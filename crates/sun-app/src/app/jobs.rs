@@ -24,6 +24,7 @@ impl SunApp {
         args: &Value,
         owner: u64,
         label: &str,
+        snippet_name: Option<String>,
     ) -> Result<Value, String> {
         let idx = self.tab_index(args)?;
         let tab = &mut self.tabs[idx];
@@ -60,14 +61,16 @@ impl SunApp {
             Duration::from_secs(secs),
             move || ctx.request_repaint(),
         );
-        tab.mark_mcp(owner, label);
-        tab.mcp_commands.push_front(AiCommandRecord {
-            time: chrono::Local::now(),
-            client_label: label.to_owned(),
-            command: command.to_owned(),
-            enter: true,
-        });
-        tab.mcp_commands.truncate(100);
+        if owner != 0 {
+            tab.mark_mcp(owner, label);
+            tab.mcp_commands.push_front(AiCommandRecord {
+                time: chrono::Local::now(),
+                client_label: label.to_owned(),
+                command: command.to_owned(),
+                enter: true,
+            });
+            tab.mcp_commands.truncate(100);
+        }
         self.jobs.push_back(CommandTask {
             id,
             tab: tab.id,
@@ -76,9 +79,9 @@ impl SunApp {
             target: tab.profile.display_target(),
             at: chrono::Local::now(),
             launch: super::timeline::Launch {
-                tab: tab.id,
                 command: command.into(),
                 timeout: secs,
+                snippet_name,
                 task: args["task_id"]
                     .as_str()
                     .filter(|s| !s.is_empty())

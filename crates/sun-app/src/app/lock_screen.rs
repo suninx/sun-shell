@@ -276,6 +276,8 @@ impl SunApp {
         self.deny_pending(|_| true);
         self.pairs.clear_pending();
         self.launch = None;
+        self.cancel_job = None;
+        self.snippets.clear_prompts();
         egui::Popup::close_all(&self.ctx);
         self.ctx.memory_mut(|m| m.stop_text_input());
         self.screen_lock.clear_form();
@@ -497,7 +499,7 @@ mod tests {
             .check_access("send_input", &json!({"tab_id":id}))
             .is_err());
         assert!(text_rect(&shapes, "Sun Shell 已锁定").is_some());
-        for label in ["secret-", "恢复全局 MCP", "截图预览", "取消", "工作区"] {
+        for label in ["secret-", "恢复全局 MCP", "截图预览", "取消", "SFTP"] {
             assert!(text_rect(&shapes, label).is_none(), "{label}");
         }
         assert!(app.tabs[0]

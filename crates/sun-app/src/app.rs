@@ -57,13 +57,11 @@ mod reconnect;
 mod settings;
 mod snippets;
 mod split;
-mod templates;
 mod terminal_bar;
 mod timeline;
 mod transfers;
 mod tunnels;
 mod windows;
-mod workspace;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
 /// 顶栏高度（含 macOS 红绿灯所在区域）。
@@ -456,7 +454,6 @@ enum View {
     KnownHosts,
     Logs,
     Mcp,
-    Workspace,
     Terminal,
 }
 
@@ -490,12 +487,12 @@ pub struct SunApp {
     jobs: VecDeque<jobs::CommandTask>,
     waits: Vec<jobs::Wait>,
     pairs: pairing::Pairings,
-    launch: Option<timeline::Launch>,
+    launch: Option<timeline::LaunchPrompt>,
+    cancel_job: Option<Uuid>,
+    timeline_to_top: bool,
     diagnostics: diagnostics::Diagnostics,
     screenshots: privacy::Screenshots,
     screen_lock: lock_screen::LockScreen,
-    workspace: workspace::Workspace,
-    templates: templates::Templates,
     snippets: snippets::Snippets,
     logs: logs::EventLog,
     mcp_paused: bool,
@@ -911,10 +908,10 @@ impl SunApp {
             waits: Vec::new(),
             pairs: Default::default(),
             launch: None,
+            cancel_job: None,
+            timeline_to_top: false,
             diagnostics: Default::default(),
             screenshots: Default::default(),
-            workspace: Default::default(),
-            templates: Default::default(),
             snippets: Default::default(),
             logs: Default::default(),
             mcp_paused: false,
@@ -1497,15 +1494,12 @@ impl SunApp {
             #[cfg(target_os = "macos")]
             ui.add_space(MAC_TRAFFIC_LIGHTS_W);
 
-            // 应用级 pill：主机 / SFTP / 工作区
+            // 应用级导航
             if pill_button(ui, icons::hosts, "主机", view == View::Hosts).clicked() {
                 goto_view = Some(View::Hosts);
             }
             if pill_button(ui, icons::folder, "SFTP", view == View::Sftp).clicked() {
                 goto_view = Some(View::Sftp);
-            }
-            if pill_button(ui, icons::grid, "工作区", view == View::Workspace).clicked() {
-                goto_view = Some(View::Workspace);
             }
 
             lock = top_icon_button(
@@ -1745,8 +1739,6 @@ impl SunApp {
             View::PortForwarding => self.tunnels_page(ui),
             View::Snippets => self.snippets_page(ui),
             View::Logs => self.logs.ui(ui),
-            View::Workspace if self.templates.open => self.templates_ui(ui),
-            View::Workspace => self.workspace_ui(ui),
         }
     }
 
@@ -3508,6 +3500,12 @@ impl SunApp {
         }
 
         let (active_conns, _, _) = self.telemetry.snapshot();
+        let running = self.jobs.iter().filter(|j| j.job.running()).count();
+        let timeline_label = if running == 0 {
+            "时间线".to_owned()
+        } else {
+            format!("时间线 ({running})")
+        };
         let audit_tab_label = if active_conns.is_empty() {
             "连接与审计".to_string()
         } else {
@@ -3526,7 +3524,7 @@ impl SunApp {
                         (McpSubTab::Tools, "公开的工具"),
                         (McpSubTab::Clients, "客户端"),
                         (McpSubTab::Policies, "主机权限"),
-                        (McpSubTab::Timeline, "时间线"),
+                        (McpSubTab::Timeline, &timeline_label),
                         (McpSubTab::Audit, &audit_tab_label),
                     ] {
                         if mcp_pill_tab(ui, label, self.mcp_sub_tab == page).clicked() {
@@ -4977,6 +4975,7 @@ impl SunApp {
             sess.advance_transfers(ctx);
         }
         self.launch_modal(ctx);
+        self.cancel_job_modal(ctx);
         self.expire_approvals();
         self.pairing_modal(ctx);
         // MCP 工具调用授权
@@ -5276,7 +5275,7 @@ impl SunApp {
                 }
                 Ok(result)
             }
-            "exec_command" => self.start_job(args, conn_id, client_label),
+            "exec_command" => self.start_job(args, conn_id, client_label, None),
             "get_command" | "cancel_command" | "wait_output" => self.job_result(cmd, args, conn_id),
 
             "connect" => {
@@ -5384,7 +5383,11 @@ impl SunApp {
                             self.mcp_client_statuses = None;
                             View::Mcp
                         }
-                        "workspace" => View::Workspace,
+                        // 兼容旧版客户端的页面跳转请求。
+                        "workspace" => {
+                            self.mcp_sub_tab = McpSubTab::Timeline;
+                            View::Mcp
+                        }
                         "terminal" => View::Terminal,
                         other => return Err(format!("未知视图: {other}")),
                     };
@@ -8899,7 +8902,7 @@ mod tests {
                 );
             }
             app.view = view;
-            let title = "工作区";
+            let title = "SFTP";
             let before = text_rect(&render(&mut app, width, vec![]), title).unwrap();
             app.pause_all();
             let shapes = render(&mut app, width, vec![]);

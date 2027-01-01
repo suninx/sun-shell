@@ -1,4 +1,5 @@
 use super::*;
+mod sessions;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -6,6 +7,8 @@ use std::{
 };
 #[derive(Default)]
 pub(super) struct Diagnostics {
+    session_search: String,
+    active_only: bool,
     results: Vec<String>,
     pending: Option<std::sync::mpsc::Receiver<Vec<String>>>,
 }
@@ -120,6 +123,16 @@ impl SunApp {
                         .size(12.5)
                         .color(colors.amber),
                 );
+            }
+            if !self.tabs.is_empty() {
+                ui.add_space(10.);
+                egui::CollapsingHeader::new(theme::semibold(
+                    format!("终端会话 ({})", self.tabs.len()),
+                    13.,
+                    colors.text,
+                ))
+                .id_salt("overview_sessions")
+                .show(ui, |ui| self.sessions_ui(ui));
             }
             if self.mcp_paused {
                 ui.add_space(8.0);
