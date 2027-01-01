@@ -29,6 +29,7 @@ pub struct SftpPanel {
     pub op_seq: u64,
     /// 是否有文件操作正在执行，避免控制接口并发提交多个操作。
     pub operation_pending: bool,
+    pub operation: &'static str,
     /// 完成的目录列表序号，供控制接口等待刷新结果。
     pub list_seq: u64,
     /// 下一个分配给 SFTP 命令的请求序号（0 保留给启动初始化）。
@@ -54,6 +55,7 @@ impl Default for SftpPanel {
             status: None,
             op_seq: 0,
             operation_pending: false,
+            operation: "文件操作",
             list_seq: 0,
             next_req_id: 1,
             pending_list_id: None,
@@ -108,6 +110,14 @@ impl SftpPanel {
             self.error = None;
         } else {
             self.pending_op_id = Some(id);
+            self.operation = match &command {
+                SftpCommand::Upload { .. } => "上传",
+                SftpCommand::Download { .. } => "下载",
+                SftpCommand::Delete { .. } => "删除",
+                SftpCommand::Mkdir { .. } => "新建目录",
+                SftpCommand::Rename { .. } => "重命名",
+                _ => "文件操作",
+            };
             self.operation_pending = true;
             self.error = None;
             self.op_error = None;

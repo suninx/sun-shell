@@ -42,6 +42,7 @@ use crate::theme::{self, Palette, TERM_THEMES};
 mod approvals;
 mod diagnostics;
 mod jobs;
+mod logs;
 mod pairing;
 mod policy;
 mod privacy;
@@ -415,6 +416,7 @@ pub struct SunApp {
     workspace: workspace::Workspace,
     templates: templates::Templates,
     snippets: snippets::Snippets,
+    logs: logs::EventLog,
     mcp_paused: bool,
     mcp_auth_queue: VecDeque<McpAuthPrompt>,
     grants: std::collections::BTreeMap<(u64, Uuid, String), Instant>,
@@ -776,6 +778,7 @@ impl SunApp {
             workspace: Default::default(),
             templates: Default::default(),
             snippets: Default::default(),
+            logs: Default::default(),
             mcp_paused: false,
             mcp_auth_queue: VecDeque::new(),
             grants: Default::default(),
@@ -965,6 +968,7 @@ impl SunApp {
 
     fn disconnect_sftp(&mut self) {
         if let Some(old) = self.sftp_session.take() {
+            self.logs.closed(&old.profile, "SFTP 断开", &old.status);
             self.cancel_host_key_prompts(old.id);
             let _ = old.ssh_cmd_tx.send(SessionCommand::Disconnect);
         }
@@ -978,6 +982,7 @@ impl SunApp {
             return;
         }
         let tab = self.tabs.remove(idx);
+        self.logs.closed(&tab.profile, "SSH 断开", &tab.status);
         for j in self.jobs.iter_mut().filter(|j| j.tab == tab.id) {
             j.job.cancel();
         }
@@ -1063,6 +1068,7 @@ impl SunApp {
             }
             let mut got_data = false;
             while let Ok(ev) = tab.events_rx.try_recv() {
+                self.logs.connection(&tab.profile, &ev, false);
                 match ev {
                     SessionEvent::HostKeyUnknown {
                         host,
@@ -1127,6 +1133,7 @@ impl SunApp {
 
         if let Some(sess) = &mut self.sftp_session {
             while let Ok(ev) = sess.ssh_ev_rx.try_recv() {
+                self.logs.connection(&sess.profile, &ev, true);
                 match ev {
                     SessionEvent::HostKeyUnknown {
                         host,
@@ -1199,6 +1206,7 @@ impl SunApp {
                 }
             }
             while let Ok(resp) = sess.ev_rx.try_recv() {
+                self.logs.sftp(&sess.profile, &resp, sess.panel.operation);
                 if let sftp::SftpEvent::Downloaded { local, .. } = &resp.event {
                     if local.parent() == Some(self.sftp_local_dir.as_path()) {
                         self.sftp_local_loaded = false;
@@ -1518,7 +1526,7 @@ impl SunApp {
                 icons::port_forward,
             ),
             View::Snippets => self.snippets_page(ui),
-            View::Logs => placeholder_page(ui, "日志", "连接与传输事件记录", icons::logs),
+            View::Logs => self.logs.ui(ui),
             View::Workspace if self.templates.open => self.templates_ui(ui),
             View::Workspace => self.workspace_ui(ui),
         }
