@@ -113,7 +113,11 @@ impl SftpPanel {
             self.op_error = None;
             self.progress = None;
         }
-        SftpRequest { id, command }
+        SftpRequest {
+            id,
+            command,
+            cancel: Default::default(),
+        }
     }
 
     /// 命令发送失败时清理对应请求状态。

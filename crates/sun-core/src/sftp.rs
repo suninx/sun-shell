@@ -3,6 +3,7 @@
 //! 每个打开的 SFTP 面板对应一个常驻任务，串行执行命令并回传事件。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ pub struct RemoteEntry {
 }
 
 /// 界面发给 SFTP 任务的命令。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum SftpCommand {
     Home,
     List {
@@ -73,6 +74,7 @@ impl SftpCommand {
 pub struct SftpRequest {
     pub id: u64,
     pub command: SftpCommand,
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// 带请求序号的 SFTP 事件（启动自动初始化使用 `id = 0`）。
@@ -186,7 +188,8 @@ pub async fn run_sftp(
     while let Some(req) = commands.recv().await {
         let is_operation = !req.command.is_listing();
         let req_id = req.id;
-        if let Err(message) = handle_command(&session, req_id, req.command, &events, &notify).await
+        if let Err(message) =
+            handle_command(&session, req_id, req.command, &events, &notify, &req.cancel).await
         {
             emit(
                 req_id,
@@ -230,7 +233,14 @@ async fn handle_command(
     cmd: SftpCommand,
     events: &mpsc::UnboundedSender<SftpResponse>,
     notify: &Notify,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let transfer = Transfer {
+        id,
+        events,
+        notify,
+        cancel,
+    };
     match cmd {
         SftpCommand::Home => {
             let home = sftp
@@ -257,7 +267,7 @@ async fn handle_command(
             local,
             overwrite,
         } => {
-            let tmp = download(sftp, id, &remote, &local, events, notify).await?;
+            let tmp = download(sftp, &remote, &local, &transfer).await?;
             publish_download(&tmp, &local, overwrite).await?;
             emit(id, events, notify, SftpEvent::Downloaded { remote, local });
         }
@@ -271,7 +281,7 @@ async fn handle_command(
                 .map(|n| n.to_string_lossy().to_string())
                 .ok_or_else(|| "无效的本地文件路径".to_string())?;
             let remote = join_remote(&remote_dir, &name);
-            let tmp = upload(sftp, id, &local, &remote, events, notify).await?;
+            let tmp = upload(sftp, &local, &remote, &transfer).await?;
             if let Err(e) = publish_upload(sftp, &tmp, &remote, overwrite).await {
                 let _ = sftp.remove_file(&tmp).await;
                 return Err(e);
@@ -338,15 +348,33 @@ async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<RemoteEntry>, St
     Ok(entries)
 }
 
+pub const CANCELLED: &str = "传输已取消";
+
+struct Transfer<'a> {
+    id: u64,
+    events: &'a mpsc::UnboundedSender<SftpResponse>,
+    notify: &'a Notify,
+    cancel: &'a AtomicBool,
+}
+
+impl Transfer<'_> {
+    fn check(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// 写入同目录独占临时文件。传输、刷新及关闭全部成功后，调用方才发布目标。
 async fn download(
     sftp: &SftpSession,
-    id: u64,
     remote: &str,
     local: &std::path::Path,
-    events: &mpsc::UnboundedSender<SftpResponse>,
-    notify: &Notify,
+    transfer: &Transfer<'_>,
 ) -> Result<PathBuf, String> {
+    transfer.check()?;
     let mut source = sftp
         .open(remote)
         .await
@@ -367,9 +395,7 @@ async fn download(
             &mut dest,
             total,
             format!("下载 {}", basename(remote)),
-            id,
-            events,
-            notify,
+            transfer,
         )
         .await?;
         source
@@ -382,7 +408,7 @@ async fn download(
     }
     .await;
     drop(dest);
-    if let Err(e) = result {
+    if let Err(e) = result.and_then(|_| transfer.check()) {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
     }
@@ -424,12 +450,11 @@ async fn publish_download(
 
 async fn upload(
     sftp: &SftpSession,
-    id: u64,
     local: &std::path::Path,
     remote: &str,
-    events: &mpsc::UnboundedSender<SftpResponse>,
-    notify: &Notify,
+    transfer: &Transfer<'_>,
 ) -> Result<String, String> {
+    transfer.check()?;
     let mut source = tokio::fs::File::open(local)
         .await
         .map_err(|e| format!("打开本地文件失败 {}: {e}", local.display()))?;
@@ -460,16 +485,14 @@ async fn upload(
         &mut dest,
         total,
         format!("上传 {}", basename(remote)),
-        id,
-        events,
-        notify,
+        transfer,
     )
     .await;
     let close = dest
         .close()
         .await
         .map_err(|e| format!("关闭远端文件失败: {e}"));
-    if let Err(e) = result.and(close) {
+    if let Err(e) = result.and(close).and_then(|_| transfer.check()) {
         let _ = sftp.remove_file(&tmp).await;
         return Err(e);
     }
@@ -512,14 +535,14 @@ async fn copy_progress(
     dest: &mut (impl AsyncWrite + Unpin),
     total: Option<u64>,
     label: String,
-    id: u64,
-    events: &mpsc::UnboundedSender<SftpResponse>,
-    notify: &Notify,
+    transfer: &Transfer<'_>,
 ) -> Result<(), String> {
+    let (id, events, notify) = (transfer.id, transfer.events, transfer.notify);
     let mut done = 0;
     let mut last_emit = Instant::now();
     let mut buf = vec![0u8; CHUNK];
     loop {
+        transfer.check()?;
         let n = source
             .read(&mut buf)
             .await
@@ -527,6 +550,7 @@ async fn copy_progress(
         if n == 0 {
             break;
         }
+        transfer.check()?;
         dest.write_all(&buf[..n])
             .await
             .map_err(|e| format!("{label} 写入失败: {e}"))?;

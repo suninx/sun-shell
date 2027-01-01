@@ -48,6 +48,7 @@ mod privacy;
 mod snippets;
 mod templates;
 mod timeline;
+mod transfers;
 mod workspace;
 
 const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -128,6 +129,7 @@ struct SftpSession {
     ssh_cmd_tx: UnboundedSender<SessionCommand>,
     ssh_ev_rx: UnboundedReceiver<SessionEvent>,
     panel: SftpPanel,
+    transfers: transfers::Queue,
     cmd_tx: UnboundedSender<SftpRequest>,
     cmd_rx: Option<UnboundedReceiver<SftpRequest>>,
     ev_tx: Option<UnboundedSender<SftpResponse>>,
@@ -156,6 +158,7 @@ impl SftpSession {
                 _ => {}
             }
         }
+        self.transfers.receive(&resp);
         if let Some(follow) = self.panel.handle_response(resp) {
             let _ = dispatch_sftp_session(self, follow);
         }
@@ -433,7 +436,6 @@ pub struct SunApp {
     sftp_new_folder: bool,
     sftp_new_folder_name: String,
     sftp_confirm_delete: Option<String>,
-    sftp_overwrite: Option<(Uuid, SftpCommand, String)>,
     sftp_local_sort: SortState,
     sftp_remote_sort: SortState,
     sftp_session: Option<SftpSession>,
@@ -795,7 +797,6 @@ impl SunApp {
             sftp_new_folder: false,
             sftp_new_folder_name: String::new(),
             sftp_confirm_delete: None,
-            sftp_overwrite: None,
             sftp_local_sort: SortState::default(),
             sftp_remote_sort: SortState::default(),
             sftp_session: None,
@@ -949,6 +950,7 @@ impl SunApp {
             host_key_warning: None,
             ssh_cmd_tx,
             ssh_ev_rx,
+            transfers: Default::default(),
             panel: SftpPanel::default(),
             cmd_tx,
             cmd_rx: Some(cmd_rx),
@@ -962,7 +964,6 @@ impl SunApp {
     }
 
     fn disconnect_sftp(&mut self) {
-        self.sftp_overwrite = None;
         if let Some(old) = self.sftp_session.take() {
             self.cancel_host_key_prompts(old.id);
             let _ = old.ssh_cmd_tx.send(SessionCommand::Disconnect);
@@ -2357,6 +2358,9 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn sftp_page(&mut self, ui: &mut Ui) {
+        if let Some(sess) = &mut self.sftp_session {
+            sess.transfers.ui(ui, sess.status == TabStatus::Connected);
+        }
         if !self.sftp_local_loaded {
             self.refresh_local();
         }
@@ -2552,7 +2556,7 @@ impl SunApp {
                                                 }
                                             } else if ui
                                                 .add_enabled(
-                                                    can_edit && !selecting_host,
+                                                    connected && !selecting_host,
                                                     egui::Button::new("上传到远端"),
                                                 )
                                                 .clicked()
@@ -3042,7 +3046,7 @@ impl SunApp {
                                             &local_dir,
                                         ));
                                         egui::Popup::context_menu(&resp).id(menu).show(|ui| {
-                                            ui.add_enabled_ui(can_edit, |ui| {
+                                            ui.add_enabled_ui(connected, |ui| {
                                                 if ui
                                                     .button(if e.is_dir {
                                                         "打开目录"
@@ -3054,14 +3058,24 @@ impl SunApp {
                                                     open = true;
                                                     ui.close();
                                                 }
-                                                if ui.button("重命名").clicked() {
+                                                if ui
+                                                    .add_enabled(
+                                                        can_edit,
+                                                        egui::Button::new("重命名"),
+                                                    )
+                                                    .clicked()
+                                                {
                                                     rename = Some(i);
                                                     ui.close();
                                                 }
                                                 ui.separator();
                                                 if ui
-                                                    .button(
-                                                        RichText::new("删除…").color(Palette::RED),
+                                                    .add_enabled(
+                                                        can_edit,
+                                                        egui::Button::new(
+                                                            RichText::new("删除…")
+                                                                .color(Palette::RED),
+                                                        ),
                                                     )
                                                     .clicked()
                                                 {
@@ -3258,32 +3272,20 @@ impl SunApp {
                     }
                 }
             }
+            if Some(sess.id) != session_id || !connected {
+                return;
+            }
             for cmd in remote_cmds {
-                if !cmd.is_listing() && sess.panel.is_busy() {
-                    continue;
-                }
-                let conflict = match &cmd {
-                    SftpCommand::Download { local, .. } if local.symlink_metadata().is_ok() => {
-                        Some(format!("本地文件 {}", local.display()))
-                    }
-                    SftpCommand::Upload {
-                        local, remote_dir, ..
-                    } => local.file_name().and_then(|name| {
-                        let name = name.to_string_lossy();
-                        sess.panel.entries.iter().any(|e| e.name == name).then(|| {
-                            format!(
-                                "{} 的远端文件 {}",
-                                sess.profile.display_target(),
-                                join_remote(remote_dir, &name)
-                            )
-                        })
-                    }),
-                    _ => None,
-                };
-                if let Some(target) = conflict {
-                    self.sftp_overwrite = Some((sess.id, cmd, target));
-                } else {
+                if matches!(
+                    &cmd,
+                    SftpCommand::Upload { .. } | SftpCommand::Download { .. }
+                ) {
+                    sess.transfers.enqueue(cmd);
+                    ui.request_repaint();
+                } else if cmd.is_listing() || !sess.panel.is_busy() {
                     let _ = dispatch_sftp_session(sess, cmd);
+                } else {
+                    sess.panel.error = Some("请等待当前操作结束后再试".into());
                 }
             }
         }
@@ -5072,35 +5074,8 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn modals(&mut self, ctx: &egui::Context) {
-        if let Some((session_id, mut cmd, target)) = self.sftp_overwrite.take() {
-            let mut confirm = false;
-            let mut cancel = false;
-            let modal = egui::Modal::new(Id::unique("sftp_overwrite")).show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.heading("覆盖已有文件？");
-                ui.label(format!("{target} 已存在，传输成功后将替换原文件。"));
-                ui.horizontal(|ui| {
-                    cancel = small_button(ui, "取消", true).clicked();
-                    confirm = small_button(ui, "确认覆盖", true).clicked();
-                });
-            });
-            if confirm
-                && self
-                    .sftp_session
-                    .as_ref()
-                    .is_some_and(|s| s.id == session_id)
-            {
-                match &mut cmd {
-                    SftpCommand::Download { overwrite, .. }
-                    | SftpCommand::Upload { overwrite, .. } => *overwrite = true,
-                    _ => unreachable!(),
-                }
-                if let Err(e) = self.dispatch_sftp_op("开始传输…", cmd) {
-                    self.toast(e, true);
-                }
-            } else if !cancel && !confirm && !modal.should_close() {
-                self.sftp_overwrite = Some((session_id, cmd, target));
-            }
+        if let Some(sess) = &mut self.sftp_session {
+            sess.advance_transfers(ctx);
         }
         self.launch_modal(ctx);
         self.expire_approvals();
@@ -5922,7 +5897,7 @@ impl SunApp {
         if sess.status != TabStatus::Connected {
             return Err("SFTP 尚未连接，请等待连接完成或重选主机".into());
         }
-        if sess.panel.operation_pending {
+        if sess.panel.operation_pending || sess.transfers.active() {
             return Err("已有 SFTP 文件操作正在进行".into());
         }
         if sess.panel.loading {
@@ -9174,6 +9149,7 @@ mod tests {
             ssh_cmd_tx: mpsc::unbounded_channel().0,
             ssh_ev_rx: mpsc::unbounded_channel().1,
             panel,
+            transfers: Default::default(),
             cmd_tx,
             cmd_rx: None,
             ev_tx: None,
@@ -9218,6 +9194,7 @@ mod tests {
             host_key_warning: None,
             ssh_cmd_tx: mpsc::unbounded_channel().0,
             ssh_ev_rx: mpsc::unbounded_channel().1,
+            transfers: Default::default(),
             panel: SftpPanel::default(),
             cmd_tx,
             cmd_rx: None,

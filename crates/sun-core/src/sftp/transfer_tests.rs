@@ -175,7 +175,7 @@ impl server::Handler for MemoryServer {
 async fn transfer(session: &SftpSession, cmd: SftpCommand) -> Result<(), String> {
     let notify: Notify = Arc::new(|| {});
     let (tx, _rx) = mpsc::unbounded_channel();
-    handle_command(session, 1, cmd, &tx, &notify).await
+    handle_command(session, 1, cmd, &tx, &notify, &AtomicBool::new(false)).await
 }
 
 fn test_dir() -> PathBuf {
@@ -338,4 +338,44 @@ async fn rename_never_replaces_an_entry_created_after_listing() {
     assert_eq!(files["/dir/new"], [2]);
     assert_eq!(files["/dir/other"], [1]);
     assert!(!files.contains_key(TARGET));
+}
+
+#[tokio::test]
+async fn cancellation_before_publish_preserves_original_and_cleans_temporary_file() {
+    let server = MemoryServer::default();
+    server.files.lock().unwrap().insert(TARGET.into(), vec![1]);
+    let session = server.session().await;
+    let local = test_dir().join("file");
+    tokio::fs::write(&local, [2]).await.unwrap();
+    for cmd in [
+        SftpCommand::Upload {
+            local: local.clone(),
+            remote_dir: "/dir".into(),
+            overwrite: true,
+        },
+        SftpCommand::Download {
+            local: local.clone(),
+            remote: TARGET.into(),
+            overwrite: true,
+        },
+    ] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let notify: Notify = Arc::new(move || flag.store(true, Ordering::Relaxed));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert_eq!(
+            handle_command(&session, 1, cmd, &tx, &notify, &cancel)
+                .await
+                .unwrap_err(),
+            CANCELLED
+        );
+        assert_eq!(std::fs::read(&local).unwrap(), [2]);
+        assert_eq!(server.files.lock().unwrap().len(), 1);
+        assert_eq!(server.files.lock().unwrap()[TARGET], [1]);
+        assert_eq!(
+            std::fs::read_dir(local.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+    std::fs::remove_dir_all(local.parent().unwrap()).unwrap();
 }
