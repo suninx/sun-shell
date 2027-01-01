@@ -10,6 +10,23 @@ pub struct Resume {
     pub restart: bool,
 }
 
+impl Resume {
+    // 根断点已绑定会话身份、方向和两端路径，每个子文件独享断点。
+    pub(super) fn child(&self, relative: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::new()
+            .chain_update(self.path.as_os_str().as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(relative.as_bytes())
+            .finalize();
+        let key = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        Self {
+            path: self.path.with_file_name(format!("{key}.json")),
+            restart: self.restart,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 pub(super) struct Stamp {
     pub size: Option<u64>,

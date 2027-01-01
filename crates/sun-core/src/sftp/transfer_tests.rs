@@ -15,6 +15,8 @@ const TARGET: &str = "/dir/file";
 #[derive(Default, Clone)]
 struct MemoryServer {
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    dirs: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    read_dir: bool,
     fail_io: bool,
     short_read: bool,
     fail_close: bool,
@@ -59,7 +61,7 @@ impl server::Handler for MemoryServer {
         _: FileAttributes,
     ) -> Result<FileHandle, StatusCode> {
         if flags.contains(OpenFlags::WRITE) {
-            assert!(path.starts_with("/dir/.sun-shell-"));
+            assert!(path.starts_with("/dir/") && basename(&path).starts_with(".sun-shell-"));
             if flags.contains(OpenFlags::CREATE) {
                 assert!(flags.contains(OpenFlags::EXCLUDE));
                 self.files.lock().unwrap().insert(path.clone(), Vec::new());
@@ -74,12 +76,18 @@ impl server::Handler for MemoryServer {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        if self.dirs.lock().unwrap().contains(&path) {
+            let mut attrs = FileAttributes::empty();
+            attrs.set_dir(true);
+            return Ok(Attrs { id, attrs });
+        }
         let files = self.files.lock().unwrap();
         let data = files.get(&path).ok_or(StatusCode::NoSuchFile)?;
         Ok(Attrs {
             id,
             attrs: FileAttributes {
                 size: Some(data.len() as u64),
+                permissions: Some(0o100644),
                 ..Default::default()
             },
         })
@@ -89,8 +97,51 @@ impl server::Handler for MemoryServer {
         self.stat(id, path).await
     }
 
-    async fn fstat(&mut self, id: u32, _: SftpHandle) -> Result<Attrs, StatusCode> {
-        let mut response = self.stat(id, TARGET.into()).await?;
+    async fn mkdir(
+        &mut self,
+        _: u32,
+        path: String,
+        _: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        self.dirs.lock().unwrap().insert(path);
+        Err(StatusCode::Ok)
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<FileHandle, StatusCode> {
+        self.read_dir = false;
+        Ok(FileHandle {
+            id,
+            handle: path.into(),
+        })
+    }
+
+    async fn readdir(
+        &mut self,
+        id: u32,
+        h: SftpHandle,
+    ) -> Result<russh_sftp::protocol::Name, StatusCode> {
+        if std::mem::replace(&mut self.read_dir, true) {
+            return Err(StatusCode::Eof);
+        }
+        let path = std::str::from_utf8(h.as_bytes()).unwrap();
+        let dirs = self.dirs.lock().unwrap();
+        let files = self.files.lock().unwrap();
+        let names = dirs
+            .iter()
+            .chain(files.keys())
+            .filter(|s| parent_remote(s) == path)
+            .map(|s| russh_sftp::protocol::File::dummy(basename(s)))
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(russh_sftp::protocol::Name { id, files: names })
+    }
+
+    async fn fstat(&mut self, id: u32, h: SftpHandle) -> Result<Attrs, StatusCode> {
+        let mut response = self
+            .stat(id, std::str::from_utf8(h.as_bytes()).unwrap().into())
+            .await?;
         if self.short_read {
             response.attrs.size = response.attrs.size.map(|size| size + 1);
         }
@@ -502,5 +553,120 @@ async fn interrupted_transfers_verify_partial_bytes_and_resume_in_both_direction
     .await
     .unwrap();
     assert_eq!(std::fs::read(&local).unwrap(), b"changed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn folder_round_trip_keeps_empty_dirs_and_groups_conflicts() {
+    let server = MemoryServer {
+        posix: true,
+        ..Default::default()
+    };
+    let s = server.session().await;
+    let dir = test_dir();
+    let local = dir.join("dir");
+    std::fs::create_dir_all(local.join("nested/空目录")).unwrap();
+    std::fs::write(local.join("file"), b"original").unwrap();
+    std::fs::write(local.join("nested/new"), b"nested").unwrap();
+    let up = Folder {
+        upload: true,
+        local: local.clone(),
+        remote: "/dir".into(),
+    };
+    let notify: Notify = Arc::new(|| {});
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let cancel = AtomicBool::new(false);
+    let resume = Resume {
+        path: dir.join("upload.json"),
+        restart: false,
+    };
+    let t = Transfer {
+        id: 1,
+        events: &tx,
+        notify: &notify,
+        cancel: &cancel,
+        resume: Some(&resume),
+    };
+    let plan = up.clone().scan(&s, &t).await.unwrap();
+    assert!(server.dirs.lock().unwrap().is_empty());
+    let r = plan.copy(&s, false, &t).await;
+    assert_eq!((r.files, r.dirs), (2, 3), "{r:?}");
+    assert!(server.dirs.lock().unwrap().contains("/dir/nested/空目录"));
+    std::fs::write(local.join("file"), b"changed").unwrap();
+    let plan = up.clone().scan(&s, &t).await.unwrap();
+    assert_eq!(plan.conflicts, ["file", "nested/new"]);
+    let r = plan.copy(&s, false, &t).await;
+    assert_eq!(r.skipped.len(), 2);
+    assert_eq!(server.files.lock().unwrap()[TARGET], b"original");
+    let r = plan.copy(&s, true, &t).await;
+    assert_eq!(r.files, 2, "{r:?}");
+    assert_eq!(server.files.lock().unwrap()[TARGET], b"changed");
+    let down = Folder {
+        upload: false,
+        local: dir.join("out/dir"),
+        remote: "/dir".into(),
+    };
+    std::fs::create_dir(dir.join("out")).unwrap();
+    let plan = down.clone().scan(&s, &t).await.unwrap();
+    let r = plan.copy(&s, false, &t).await;
+    assert_eq!((r.files, r.dirs), (2, 3), "{r:?}");
+    assert!(down.local.join("nested/空目录").is_dir());
+    assert_eq!(
+        std::fs::read(down.local.join("nested/new")).unwrap(),
+        b"nested"
+    );
+    std::fs::remove_file(down.local.join("file")).unwrap();
+    let plan = down.clone().scan(&s, &t).await.unwrap();
+    assert_eq!(plan.conflicts, ["nested/new"]);
+    std::fs::write(down.local.join("file"), b"late").unwrap();
+    let r = plan.copy(&s, true, &t).await;
+    assert_eq!(r.failures.len(), 1);
+    assert_eq!(r.files, 1);
+    assert_eq!(std::fs::read(down.local.join("file")).unwrap(), b"late");
+    cancel.store(true, Ordering::Relaxed);
+    assert!(plan.copy(&s, true, &t).await.cancelled);
+    assert_eq!(down.scan(&s, &t).await.unwrap_err(), CANCELLED);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_does_not_follow_links_or_replace_wrong_types() {
+    let server = MemoryServer::default();
+    let s = server.session().await;
+    let dir = test_dir();
+    let root = Folder {
+        upload: true,
+        local: dir.join("dir"),
+        remote: "/dir".into(),
+    };
+    std::fs::create_dir_all(root.local.join("nested")).unwrap();
+    std::fs::write(root.local.join("nested/file"), b"original").unwrap();
+    std::fs::write(root.local.join("ok"), b"good").unwrap();
+    std::fs::write(root.local.join("blocked"), b"wrong type").unwrap();
+    std::os::unix::fs::symlink(&dir, root.local.join("link")).unwrap();
+    server
+        .dirs
+        .lock()
+        .unwrap()
+        .extend(["/dir".into(), "/dir/blocked".into()]);
+    let notify: Notify = Arc::new(|| {});
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let t = Transfer {
+        id: 1,
+        events: &tx,
+        notify: &notify,
+        cancel: &AtomicBool::new(false),
+        resume: None,
+    };
+    let plan = root.clone().scan(&s, &t).await.unwrap();
+    assert_eq!(plan.failures.len(), 2);
+    std::fs::rename(root.local.join("nested"), dir.join("moved")).unwrap();
+    std::os::unix::fs::symlink(dir.join("moved"), root.local.join("nested")).unwrap();
+    let r = plan.copy(&s, true, &t).await;
+    assert_eq!(r.files, 1, "{r:?}");
+    assert_eq!(r.failures.len(), 4);
+    assert_eq!(server.files.lock().unwrap().len(), 1);
+    assert_eq!(server.files.lock().unwrap()["/dir/ok"], b"good");
     std::fs::remove_dir_all(dir).unwrap();
 }

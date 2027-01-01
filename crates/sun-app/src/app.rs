@@ -294,6 +294,7 @@ struct Toast {
 #[derive(Clone)]
 struct LocalEntry {
     name: String,
+    transferable: bool,
     is_dir: bool,
     size: u64,
     modified: Option<std::time::SystemTime>,
@@ -1384,7 +1385,17 @@ impl SunApp {
             }
             while let Ok(resp) = sess.ev_rx.try_recv() {
                 self.logs.sftp(&sess.profile, &resp, sess.panel.operation);
-                if let sftp::SftpEvent::Downloaded { local, .. } = &resp.event {
+                if let sftp::SftpEvent::Downloaded { local, .. }
+                | sftp::SftpEvent::FolderDone {
+                    root:
+                        sftp::Folder {
+                            upload: false,
+                            local,
+                            ..
+                        },
+                    ..
+                } = &resp.event
+                {
                     if local.parent() == Some(self.sftp_local_dir.as_path()) {
                         self.sftp_local_loaded = false;
                     }
@@ -2538,10 +2549,7 @@ impl SunApp {
                                             ui,
                                             "上传",
                                             &local_selected,
-                                            can_transfer
-                                                && local_selected
-                                                    .iter()
-                                                    .all(|i| !local_entries[i].is_dir),
+                                            can_transfer,
                                         );
                                     });
                                 },
@@ -2609,18 +2617,18 @@ impl SunApp {
                                             remote.as_ref().map(|r| &r.cwd),
                                         ));
                                         egui::Popup::context_menu(&resp).id(menu).show(|ui| {
-                                            if e.is_dir {
-                                                if ui.button("打开目录").clicked() {
-                                                    local_enter = Some(e.name.clone());
-                                                    ui.close();
-                                                }
-                                            } else if ui
+                                            if e.is_dir && ui.button("打开目录").clicked() {
+                                                local_enter = Some(e.name.clone());
+                                                ui.close();
+                                            }
+                                            if ui
                                                 .add_enabled(
-                                                    can_transfer
-                                                        && local_selected
-                                                            .iter()
-                                                            .all(|i| !local_entries[i].is_dir),
-                                                    egui::Button::new("上传到远端"),
+                                                    can_transfer,
+                                                    egui::Button::new(if e.is_dir {
+                                                        "上传目录到远端"
+                                                    } else {
+                                                        "上传到远端"
+                                                    }),
                                                 )
                                                 .clicked()
                                             {
@@ -2630,10 +2638,9 @@ impl SunApp {
                                         });
                                         if resp.double_clicked()
                                             && local_selected.single() == Some(i)
+                                            && e.is_dir
                                         {
-                                            if e.is_dir {
-                                                local_enter = Some(e.name.clone());
-                                            }
+                                            local_enter = Some(e.name.clone());
                                         }
                                     }
                                 });
@@ -2888,10 +2895,7 @@ impl SunApp {
                                             ui,
                                             "下载",
                                             &remote_selected,
-                                            can_transfer
-                                                && remote_selected
-                                                    .iter()
-                                                    .all(|i| !r.entries[i].is_dir),
+                                            can_transfer,
                                         );
                                         if small_button(ui, "新建文件夹", connected).clicked()
                                         {
@@ -3133,18 +3137,18 @@ impl SunApp {
                                         ));
                                         egui::Popup::context_menu(&resp).id(menu).show(|ui| {
                                             ui.add_enabled_ui(connected, |ui| {
-                                                if e.is_dir {
-                                                    if ui.button("打开目录").clicked() {
-                                                        open = true;
-                                                        ui.close();
-                                                    }
-                                                } else if ui
+                                                if e.is_dir && ui.button("打开目录").clicked() {
+                                                    open = true;
+                                                    ui.close();
+                                                }
+                                                if ui
                                                     .add_enabled(
-                                                        can_transfer
-                                                            && remote_selected
-                                                                .iter()
-                                                                .all(|i| !r.entries[i].is_dir),
-                                                        egui::Button::new("下载到本地"),
+                                                        can_transfer,
+                                                        egui::Button::new(if e.is_dir {
+                                                            "下载目录到本地"
+                                                        } else {
+                                                            "下载到本地"
+                                                        }),
                                                     )
                                                     .clicked()
                                                 {
@@ -3266,18 +3270,45 @@ impl SunApp {
         }
         if let Some(r) = &remote {
             if upload {
-                remote_cmds.extend(local_selected.iter().map(|i| SftpCommand::Upload {
-                    local: local_dir.join(&local_entries[i].name),
-                    remote_dir: r.cwd.clone(),
-                    overwrite: false,
-                }));
+                for i in local_selected.iter() {
+                    let e = &local_entries[i];
+                    if !e.transferable {
+                        self.toast(
+                            format!("无法上传链接、特殊文件或无效文件名 · {}", e.name),
+                            true,
+                        );
+                        continue;
+                    }
+                    remote_cmds.push(transfers::upload_command(
+                        local_dir.join(&e.name),
+                        &r.cwd,
+                        e.is_dir,
+                    ));
+                }
             }
             if download {
-                remote_cmds.extend(remote_selected.iter().map(|i| SftpCommand::Download {
-                    remote: join_remote(&r.cwd, &r.entries[i].name),
-                    local: local_dir.join(&r.entries[i].name),
-                    overwrite: false,
-                }));
+                for i in remote_selected.iter() {
+                    let e = &r.entries[i];
+                    if !sftp::transfer_name(&e.name) || e.is_symlink {
+                        self.toast(format!("无法下载链接或无效文件名 · {}", e.name), true);
+                        continue;
+                    }
+                    let remote = join_remote(&r.cwd, &e.name);
+                    let local = local_dir.join(&e.name);
+                    remote_cmds.push(if e.is_dir {
+                        SftpCommand::ScanFolder(sftp::Folder {
+                            upload: false,
+                            remote,
+                            local,
+                        })
+                    } else {
+                        SftpCommand::Download {
+                            remote,
+                            local,
+                            overwrite: false,
+                        }
+                    });
+                }
             }
         }
         self.sftp_local_selected = local_selected;
@@ -3375,7 +3406,9 @@ impl SunApp {
             for cmd in remote_cmds {
                 if matches!(
                     &cmd,
-                    SftpCommand::Upload { .. } | SftpCommand::Download { .. }
+                    SftpCommand::Upload { .. }
+                        | SftpCommand::Download { .. }
+                        | SftpCommand::ScanFolder(_)
                 ) {
                     sess.transfers.enqueue(cmd);
                     ui.request_repaint();
@@ -7365,6 +7398,8 @@ fn read_local_dir(dir: &std::path::Path) -> Vec<LocalEntry> {
             let Ok(meta) = entry.metadata() else { continue };
             let is_dir = meta.is_dir();
             out.push(LocalEntry {
+                transferable: (meta.is_file() || is_dir)
+                    && entry.file_name().to_str().is_some_and(sftp::transfer_name),
                 name,
                 is_dir,
                 size: if is_dir { 0 } else { meta.len() },

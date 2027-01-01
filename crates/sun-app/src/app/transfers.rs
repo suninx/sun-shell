@@ -10,10 +10,13 @@ struct Job {
     cmd: SftpCommand,
     state: State,
     restart: bool,
+    report: Option<Arc<sftp::FolderReport>>,
+    details: bool,
 }
 enum State {
     Waiting,
-    Running(u64, Arc<AtomicBool>),
+    Scanned(Arc<sftp::FolderPlan>),
+    Running(u64, Arc<AtomicBool>, bool),
     Finished,
     Cancelled,
     Failed(String),
@@ -21,12 +24,15 @@ enum State {
 
 impl Job {
     fn active(&self) -> bool {
-        matches!(self.state, State::Waiting | State::Running(..))
+        matches!(
+            self.state,
+            State::Waiting | State::Scanned(_) | State::Running(..)
+        )
     }
     fn cancel(&mut self) {
         match &self.state {
-            State::Running(_, flag) => flag.store(true, Ordering::Relaxed),
-            State::Waiting => self.state = State::Cancelled,
+            State::Running(_, flag, _) => flag.store(true, Ordering::Relaxed),
+            State::Waiting | State::Scanned(_) => self.state = State::Cancelled,
             _ => {}
         }
     }
@@ -36,14 +42,24 @@ impl Job {
                 SftpCommand::Upload { overwrite, .. } | SftpCommand::Download { overwrite, .. } => {
                     *overwrite = false
                 }
+                SftpCommand::ScanFolder(_) => {}
                 _ => return,
             }
+            self.report = None;
+            self.details = false;
             self.restart = restart;
             self.state = State::Waiting;
         }
     }
     fn label(&self) -> String {
         match &self.cmd {
+            SftpCommand::ScanFolder(root) => {
+                if root.upload {
+                    format!("上传目录 {} → {}", root.local.display(), root.remote)
+                } else {
+                    format!("下载目录 {} → {}", root.remote, root.local.display())
+                }
+            }
             SftpCommand::Upload {
                 local, remote_dir, ..
             } => format!("上传 {} → {remote_dir}", local.display()),
@@ -91,17 +107,36 @@ impl Queue {
             cmd,
             state: State::Waiting,
             restart: false,
+            report: None,
+            details: false,
         });
     }
     pub(super) fn receive(&mut self, r: &SftpResponse) {
         let Some(j) = self
             .0
             .iter_mut()
-            .find(|j| matches!(j.state,State::Running(id,_) if id==r.id))
+            .find(|j| matches!(j.state,State::Running(id,_,_) if id==r.id))
         else {
             return;
         };
         j.state = match &r.event {
+            SftpEvent::FolderReady(plan) => {
+                if matches!(&j.state,State::Running(_,flag,_) if flag.load(Ordering::Relaxed)) {
+                    State::Cancelled
+                } else {
+                    State::Scanned(plan.clone())
+                }
+            }
+            SftpEvent::FolderDone { report, .. } => {
+                j.report = Some(report.clone());
+                if report.cancelled {
+                    State::Cancelled
+                } else if !report.failures.is_empty() {
+                    State::Failed("部分条目未传输".into())
+                } else {
+                    State::Finished
+                }
+            }
             SftpEvent::Uploaded { .. } | SftpEvent::Downloaded { .. } => State::Finished,
             SftpEvent::Error {
                 operation: true,
@@ -136,9 +171,13 @@ impl Queue {
                                 ui.horizontal(|ui| {
                                     let (text, color) = match &j.state {
                                         State::Waiting => ("等待中", Palette::TEXT_DIM),
-                                        State::Running(_, flag) if flag.load(Ordering::Relaxed) => {
+                                        State::Scanned(_) => ("已扫描", Palette::TEXT_DIM),
+                                        State::Running(_, flag, _)
+                                            if flag.load(Ordering::Relaxed) =>
+                                        {
                                             ("正在取消", Palette::AMBER)
                                         }
+                                        State::Running(_, _, true) => ("扫描中", Palette::CYAN),
                                         State::Running(..) => ("传输中", Palette::CYAN),
                                         State::Finished => ("已完成", Palette::TEXT),
                                         State::Cancelled => ("已取消", Palette::TEXT_DIM),
@@ -166,6 +205,12 @@ impl Queue {
                                     {
                                         j.retry(true);
                                     }
+                                    if let Some(report) = &j.report {
+                                        if ui.small_button("详情").clicked() {
+                                            j.details = true;
+                                        }
+                                        ui.label(report.summary());
+                                    }
                                     let mut label = j.label();
                                     if let State::Failed(e) = &j.state {
                                         label.push_str(&format!(" · {e}"));
@@ -177,6 +222,34 @@ impl Queue {
                         }
                     });
             });
+        for j in &mut self.0 {
+            if !j.details {
+                continue;
+            }
+            if let Some(report) = &j.report {
+                let modal =
+                    egui::Modal::new(Id::unique(("folder_report", j.id))).show(ui.ctx(), |ui| {
+                        ui.set_width(450.);
+                        ui.heading("目录传输结果");
+                        ui.label(j.label());
+                        ui.label(report.summary());
+                        egui::ScrollArea::vertical()
+                            .max_height(240.)
+                            .show(ui, |ui| {
+                                for message in &report.failures {
+                                    ui.colored_label(Palette::RED, message);
+                                }
+                                for path in &report.skipped {
+                                    ui.label(format!("已跳过 · {path}"));
+                                }
+                            });
+                        if ui.button("关闭").clicked() {
+                            ui.close();
+                        }
+                    });
+                j.details = !modal.should_close();
+            }
+        }
     }
 }
 
@@ -188,6 +261,7 @@ fn checkpoint_path(p: &Profile, cmd: &SftpCommand) -> std::path::PathBuf {
             local, remote_dir, ..
         } => (true, local, remote_dir),
         SftpCommand::Download { local, remote, .. } => (false, local, remote),
+        SftpCommand::ScanFolder(root) => (root.upload, &root.local, &root.remote),
         _ => unreachable!(),
     };
     let mut hash = Sha256::new();
@@ -230,7 +304,7 @@ impl SftpSession {
             .transfers
             .0
             .iter_mut()
-            .find(|j| matches!(j.state, State::Waiting))
+            .find(|j| matches!(j.state, State::Waiting | State::Scanned(_)))
         else {
             return;
         };
@@ -262,13 +336,63 @@ impl SftpSession {
                 _ => unreachable!(),
             }
         }
-        let mut req = self.panel.prepare_command(j.cmd.clone());
+        let command = if let State::Scanned(plan) = &j.state {
+            let mut overwrite = Some(false);
+            if !plan.conflicts.is_empty() {
+                overwrite = None;
+                let mut cancel = false;
+                let modal =
+                    egui::Modal::new(Id::unique(("folder_confirm", j.id))).show(ctx, |ui| {
+                        ui.set_width(460.);
+                        ui.heading(format!("发现 {} 个同名文件", plan.conflicts.len()));
+                        ui.label(self.profile.display_target());
+                        ui.label(j.label());
+                        ui.label(format!(
+                            "共 {} 项，同名目录自动合并。覆盖仅适用于下面列出的普通文件。",
+                            plan.len()
+                        ));
+                        egui::ScrollArea::vertical()
+                            .max_height(220.)
+                            .show(ui, |ui| {
+                                for path in &plan.conflicts {
+                                    ui.label(path);
+                                }
+                                for message in &plan.failures {
+                                    ui.colored_label(Palette::RED, message);
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            cancel = small_button(ui, "取消", true).clicked();
+                            if small_button(ui, "跳过同名", true).clicked() {
+                                overwrite = Some(false);
+                            }
+                            if small_button(ui, "确认覆盖", true).clicked() {
+                                overwrite = Some(true);
+                            }
+                        });
+                    });
+                if cancel || (modal.should_close() && overwrite.is_none()) {
+                    j.cancel();
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+            let Some(overwrite) = overwrite else { return };
+            SftpCommand::CopyFolder {
+                plan: plan.clone(),
+                overwrite,
+            }
+        } else {
+            j.cmd.clone()
+        };
+        let scanning = matches!(command, SftpCommand::ScanFolder(_));
+        let mut req = self.panel.prepare_command(command);
         req.resume = Some(sftp::Resume {
             path: checkpoint_path(&self.profile, &j.cmd),
             restart: j.restart,
         });
         let id = req.id;
-        j.state = State::Running(id, req.cancel.clone());
+        j.state = State::Running(id, req.cancel.clone(), scanning);
         if self.cmd_tx.send(req).is_err() {
             let err = "传输通道已关闭".to_string();
             self.panel.fail_command(id, false, err.clone());
@@ -278,21 +402,41 @@ impl SftpSession {
     }
 }
 
+pub(super) fn upload_command(local: std::path::PathBuf, dir: &str, is_dir: bool) -> SftpCommand {
+    if is_dir {
+        let remote = join_remote(
+            dir,
+            &local.file_name().unwrap_or_default().to_string_lossy(),
+        );
+        SftpCommand::ScanFolder(sftp::Folder {
+            upload: true,
+            local,
+            remote,
+        })
+    } else {
+        SftpCommand::Upload {
+            local,
+            remote_dir: dir.into(),
+            overwrite: false,
+        }
+    }
+}
+
 impl Queue {
     fn drop_files(&mut self, paths: Vec<std::path::PathBuf>, dir: &str) -> usize {
         let mut skipped = 0;
         for local in paths {
-            if !local.symlink_metadata().is_ok_and(|m| m.is_file())
-                || local.file_name().and_then(|s| s.to_str()).is_none()
+            let meta = local.symlink_metadata();
+            if !meta.as_ref().is_ok_and(|m| m.is_file() || m.is_dir())
+                || !local
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(sftp::transfer_name)
             {
                 skipped += 1;
                 continue;
             }
-            self.enqueue(SftpCommand::Upload {
-                local,
-                remote_dir: dir.into(),
-                overwrite: false,
-            });
+            self.enqueue(upload_command(local, dir, meta.is_ok_and(|m| m.is_dir())));
         }
         skipped
     }
@@ -374,7 +518,7 @@ impl SunApp {
             let mut yes = false;
             let mut no = false;
             let modal = egui::Modal::new(Id::unique(("drop", sess.id))).show(ui.ctx(), |ui| {
-                ui.heading(format!("上传 {} 个文件？", paths.len()));
+                ui.heading(format!("上传 {} 项？", paths.len()));
                 ui.label(format!("{} · {}", sess.profile.display_target(), dir));
                 ui.horizontal(|ui| {
                     no = ui.button("取消").clicked();
@@ -391,7 +535,7 @@ impl SunApp {
         }
         let skipped = sess.transfers.drop_files(paths, &dir);
         if skipped > 0 {
-            self.toast(format!("已跳过 {skipped} 个目录、链接或无效文件"), true);
+            self.toast(format!("已跳过 {skipped} 个链接或无效文件"), true);
         }
         ui.request_repaint();
     }
@@ -433,6 +577,7 @@ mod tests {
         for suffix in ["z", "b", "a"] {
             app.sftp_local_entries.push(LocalEntry {
                 name: format!("from-{suffix}"),
+                transferable: true,
                 is_dir: false,
                 size: 0,
                 modified: None,
@@ -494,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_queues_only_regular_files_without_implicit_overwrite() {
+    fn drop_queues_files_and_folders_without_implicit_overwrite() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let first = dir.join("example");
@@ -505,9 +650,12 @@ mod tests {
                 vec![first.clone(), dir.clone(), dir.join("missing")],
                 "/chosen"
             ),
-            2
+            1
         );
-        assert_eq!(q.0.len(), 1);
+        assert_eq!(q.0.len(), 2);
+        assert!(
+            matches!(&q.0[1].cmd,SftpCommand::ScanFolder(root) if root.upload && root.local==dir)
+        );
         assert!(
             matches!(&q.0[0].cmd,SftpCommand::Upload{local,remote_dir,overwrite:false} if local==&first && remote_dir=="/chosen")
         );

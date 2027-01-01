@@ -177,6 +177,9 @@ impl SftpPanel {
         } else {
             self.pending_op_id = Some(id);
             self.operation = match &command {
+                SftpCommand::ScanFolder(_) => "扫描目录",
+                SftpCommand::CopyFolder { plan, .. } if plan.root().upload => "上传目录",
+                SftpCommand::CopyFolder { .. } => "下载目录",
                 SftpCommand::Upload { .. } => "上传",
                 SftpCommand::Download { .. } => "下载",
                 SftpCommand::Delete { .. } => "删除",
@@ -272,6 +275,32 @@ impl SftpPanel {
                 Some(SftpCommand::List {
                     path: self.cwd.clone(),
                 })
+            }
+            SftpEvent::FolderReady(_) | SftpEvent::FolderDone { .. } => {
+                if self.pending_op_id != Some(id) {
+                    return None;
+                }
+                self.pending_op_id = None;
+                self.operation_pending = false;
+                self.progress = None;
+                self.op_seq = self.op_seq.wrapping_add(1);
+                if let SftpEvent::FolderDone { root, report } = resp.event {
+                    self.status = Some(format!(
+                        "{} · {}",
+                        if report.cancelled {
+                            "已取消"
+                        } else {
+                            self.operation
+                        },
+                        report.summary()
+                    ));
+                    if root.upload && !self.loading {
+                        return Some(SftpCommand::List {
+                            path: self.cwd.clone(),
+                        });
+                    }
+                }
+                None
             }
             SftpEvent::TreePreview(plan) => {
                 if self.pending_op_id != Some(id) {

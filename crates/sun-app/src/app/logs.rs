@@ -122,6 +122,26 @@ impl EventLog {
     pub(super) fn sftp(&mut self, p: &Profile, r: &SftpResponse, operation: &'static str) {
         let action = match &r.event {
             SftpEvent::Listed { .. } if r.id == 0 => "SFTP 连接",
+            SftpEvent::FolderDone { report, .. } => {
+                let outcome = if report.cancelled {
+                    Outcome::Cancelled
+                } else if report.failures.is_empty() {
+                    Outcome::Ok
+                } else {
+                    Outcome::Failed
+                };
+                self.add(
+                    p,
+                    operation,
+                    outcome,
+                    if report.failures.is_empty() {
+                        ""
+                    } else {
+                        "存在未传输条目"
+                    },
+                );
+                return;
+            }
             SftpEvent::Downloaded { .. } => "下载",
             SftpEvent::Uploaded { .. } => "上传",
             SftpEvent::Deleted { .. } => "删除",

@@ -14,6 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::ssh::ClientHandler;
+mod folder;
+pub use folder::{transfer_name, Folder, FolderPlan, FolderReport};
 mod resume;
 mod tree;
 pub use resume::Resume;
@@ -40,6 +42,11 @@ pub struct RemoteEntry {
 /// 界面发给 SFTP 任务的命令。
 #[derive(Clone, Debug)]
 pub enum SftpCommand {
+    ScanFolder(Folder),
+    CopyFolder {
+        plan: Arc<FolderPlan>,
+        overwrite: bool,
+    },
     PreviewTree {
         path: String,
     },
@@ -98,6 +105,11 @@ pub struct SftpResponse {
 /// SFTP 任务回传给界面的事件。
 #[derive(Debug)]
 pub enum SftpEvent {
+    FolderReady(Arc<FolderPlan>),
+    FolderDone {
+        root: Folder,
+        report: Arc<FolderReport>,
+    },
     TreePreview(DeletePlan),
     /// 子系统就绪，附带远端家目录。
     Ready {
@@ -264,6 +276,22 @@ async fn handle_command(
         resume,
     };
     match cmd {
+        SftpCommand::ScanFolder(root) => {
+            let plan = root.scan(sftp, &transfer).await?;
+            emit(id, events, notify, SftpEvent::FolderReady(Arc::new(plan)));
+        }
+        SftpCommand::CopyFolder { plan, overwrite } => {
+            let report = plan.copy(sftp, overwrite, &transfer).await;
+            emit(
+                id,
+                events,
+                notify,
+                SftpEvent::FolderDone {
+                    root: plan.root().clone(),
+                    report: Arc::new(report),
+                },
+            );
+        }
         SftpCommand::PreviewTree { path } => {
             let plan = DeletePlan::scan(sftp, path).await?;
             emit(id, events, notify, SftpEvent::TreePreview(plan));
@@ -312,11 +340,7 @@ async fn handle_command(
                 .map(|n| n.to_string_lossy().to_string())
                 .ok_or_else(|| "无效的本地文件路径".to_string())?;
             let remote = join_remote(&remote_dir, &name);
-            let tmp = upload(sftp, &local, &remote, &transfer).await?;
-            if let Err(e) = publish_upload(sftp, &tmp, &remote, overwrite).await {
-                let _ = sftp.remove_file(&tmp).await;
-                return Err(e);
-            }
+            upload_file(sftp, &local, &remote, overwrite, &transfer).await?;
             emit(id, events, notify, SftpEvent::Uploaded { name, remote });
         }
         SftpCommand::Delete { path, is_dir } => {
@@ -533,6 +557,21 @@ async fn publish_download(
         let _ = tokio::fs::remove_file(tmp).await;
     }
     result.map_err(|e| format!("保存下载文件失败 {}: {e}", local.display()))
+}
+
+async fn upload_file(
+    sftp: &SftpSession,
+    local: &std::path::Path,
+    remote: &str,
+    overwrite: bool,
+    transfer: &Transfer<'_>,
+) -> Result<(), String> {
+    let tmp = upload(sftp, local, remote, transfer).await?;
+    if let Err(e) = publish_upload(sftp, &tmp, remote, overwrite).await {
+        let _ = sftp.remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 async fn upload(

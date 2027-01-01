@@ -13,12 +13,12 @@ pub struct DeletePlan {
     entries: Vec<(String, Kind)>,
 }
 
-fn component(name: &str) -> bool {
+pub(super) fn component(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && !name.contains(['/', '\\', '\0'])
         && !name.chars().any(char::is_control)
 }
-fn valid(path: &str) -> bool {
+pub(super) fn valid(path: &str) -> bool {
     path.strip_prefix('/')
         .is_some_and(|s| s.split('/').all(component))
 }
@@ -39,7 +39,7 @@ async fn inspect(s: &SftpSession, path: &str) -> Result<Kind, String> {
     })
 }
 
-async fn check_parents(s: &SftpSession, path: &str) -> Result<(), String> {
+pub(super) async fn check_parents(s: &SftpSession, path: &str) -> Result<(), String> {
     for (i, _) in path.match_indices('/').skip(1) {
         if inspect(s, &path[..i]).await? != Kind::Dir {
             return Err(format!("上级目录已变化或包含链接 {}", &path[..i]));
