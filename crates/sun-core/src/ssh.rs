@@ -86,6 +86,8 @@ pub enum SessionEvent {
     Closed {
         reason: String,
     },
+    /// TCP 连接失败、握手网络超时或交互期间底层连接丢失。
+    NetworkError(String),
     /// 连接 / 认证 / 协议错误。
     Error(String),
 }
@@ -232,16 +234,39 @@ pub async fn run_session(
     events: mpsc::UnboundedSender<SessionEvent>,
     notify: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let result = session_inner(params, commands, &events, &notify).await;
-    match result {
-        Ok(reason) => {
-            let _ = events.send(SessionEvent::Closed { reason });
-        }
-        Err(err) => {
-            let _ = events.send(SessionEvent::Error(err));
+    let event = match session_inner(params, commands, &events, &notify).await {
+        Ok(reason) => SessionEvent::Closed { reason },
+        Err(Failure::Network(message)) => SessionEvent::NetworkError(message),
+        Err(Failure::Other(message)) => SessionEvent::Error(message),
+    };
+    let _ = events.send(event);
+    notify();
+}
+
+// 仅将明确的网络故障标为可重试。主机密钥、认证和协议错误均停止重试。
+enum Failure {
+    Network(String),
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl Failure {
+    fn context(self, prefix: String) -> Self {
+        match self {
+            Self::Network(e) => Self::Network(format!("{prefix} · {e}")),
+            Self::Other(e) => Self::Other(format!("{prefix} · {e}")),
         }
     }
-    notify();
+    fn message(self) -> String {
+        match self {
+            Self::Network(e) | Self::Other(e) => e,
+        }
+    }
 }
 
 /// 仅建立 SSH 连接并完成认证供 SFTP 面板使用（不申请 PTY/shell）。
@@ -252,8 +277,9 @@ pub async fn run_sftp_session(
     notify: Arc<dyn Fn() + Send + Sync>,
 ) {
     let result: Result<String, String> = async {
-        let Some((handle, routes)) =
-            establish_handle(&params, &mut commands, &events, &notify).await?
+        let Some((handle, routes)) = establish_handle(&params, &mut commands, &events, &notify)
+            .await
+            .map_err(Failure::message)?
         else {
             return Ok("连接已取消".to_string());
         };
@@ -293,22 +319,22 @@ async fn establish_handle(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
     events: &mpsc::UnboundedSender<SessionEvent>,
     notify: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<Option<(Arc<ClientHandle>, forward::Routes)>, String> {
+) -> Result<Option<(Arc<ClientHandle>, forward::Routes)>, Failure> {
     let Some(jump) = params.jump.as_deref() else {
         return connect_one(params, None, commands, events, notify).await;
     };
     if jump.jump.is_some() {
-        return Err("不支持多级跳板机".into());
+        return Err(Failure::Other("不支持多级跳板机".into()));
     }
     let Some((handle, _)) = connect_one(jump, None, commands, events, notify)
         .await
-        .map_err(|e| format!("跳板机 {} · {e}", jump.host))?
+        .map_err(|e| e.context(format!("跳板机 {}", jump.host)))?
     else {
         return Ok(None);
     };
     connect_one(params, Some(handle), commands, events, notify)
         .await
-        .map_err(|e| format!("目标主机 {} · {e}", params.host))
+        .map_err(|e| e.context(format!("目标主机 {}", params.host)))
 }
 
 trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
@@ -320,7 +346,7 @@ async fn connect_one(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
     events: &mpsc::UnboundedSender<SessionEvent>,
     notify: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<Option<(Arc<ClientHandle>, forward::Routes)>, String> {
+) -> Result<Option<(Arc<ClientHandle>, forward::Routes)>, Failure> {
     let mut cfg = client::Config::default();
     cfg.keepalive_interval = Some(Duration::from_secs(30));
     cfg.keepalive_max = 3;
@@ -348,15 +374,17 @@ async fn connect_one(
             proxy.channel_open_direct_tcpip(&params.host, params.port.into(), "127.0.0.1", 0),
         )
         .await
-        .map_err(|_| "跳板机打开目标通道超时")?
-        .map_err(|e| format!("跳板机无法打开目标通道 · {e}"))?;
+        .map_err(|_| Failure::Network("跳板机打开目标通道超时".into()))?
+        .map_err(|e| Failure::Network(format!("跳板机无法打开目标通道 · {e}")))?;
         Box::new(channel.into_stream())
     } else {
         let addr = (params.host.as_str(), params.port);
         let socket = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
-            .map_err(|_| format!("连接 {}:{} 超时", params.host, params.port))?
-            .map_err(|e| format!("连接 {}:{} 失败: {e}", params.host, params.port))?;
+            .map_err(|_| Failure::Network(format!("连接 {}:{} 超时", params.host, params.port)))?
+            .map_err(|e| {
+                Failure::Network(format!("连接 {}:{} 失败: {e}", params.host, params.port))
+            })?;
         if config.nodelay {
             let _ = socket.set_nodelay(true);
         }
@@ -385,19 +413,23 @@ async fn connect_one(
                 }
                 last_tick = now;
                 if remaining.is_zero() {
-                    return Err(format!("连接 {}:{} 握手超时", params.host, params.port));
+                    return Err(Failure::Network(format!("连接 {}:{} 握手超时", params.host, params.port)));
                 }
             }
         }
     };
-    let mut handle = result.map_err(|e| match e {
-        russh::Error::UnknownKey => {
-            format!(
+    let mut handle = result.map_err(|e| {
+        let message = format!("连接 {}:{} 失败: {e}", params.host, params.port);
+        match e {
+            russh::Error::UnknownKey => Failure::Other(format!(
                 "{}:{} 主机密钥校验未通过，连接已拒绝",
                 params.host, params.port
-            )
+            )),
+            russh::Error::IO(_) | russh::Error::ConnectionTimeout | russh::Error::HUP => {
+                Failure::Network(message)
+            }
+            _ => Failure::Other(message),
         }
-        other => format!("连接 {}:{} 失败: {other}", params.host, params.port),
     })?;
 
     authenticate(&mut handle, params).await?;
@@ -429,7 +461,7 @@ async fn session_inner(
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
     events: &mpsc::UnboundedSender<SessionEvent>,
     notify: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let Some((handle, routes)) = establish_handle(&params, &mut commands, events, notify).await?
     else {
         return Ok("连接已取消".to_string());
@@ -487,50 +519,43 @@ async fn session_inner(
     notify();
 
     let (mut read_half, write_half) = channel.split();
-    let (disconnect_tx, mut disconnect_rx) = oneshot::channel::<()>();
-
-    // 输入任务：把界面指令写给远端。
-    let input_task = tokio::spawn(async move {
-        let mut disconnect_tx = Some(disconnect_tx);
+    // 与读取循环并行轮询。返回 true 只代表写入失败，主动关闭不重连。
+    let input = async move {
         while let Some(cmd) = commands.recv().await {
             match cmd {
                 SessionCommand::Input(data) => {
                     if write_half.data_bytes(data).await.is_err() {
-                        break;
+                        return true;
                     }
                 }
                 SessionCommand::Resize { rows, cols } => {
-                    let _ = write_half
+                    if write_half
                         .window_change(cols as u32, rows as u32, 0, 0)
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        return true;
+                    }
                 }
                 SessionCommand::Disconnect => {
                     let _ =
                         tokio::time::timeout(Duration::from_millis(200), write_half.eof()).await;
                     let _ =
                         tokio::time::timeout(Duration::from_millis(200), write_half.close()).await;
-                    if let Some(tx) = disconnect_tx.take() {
-                        let _ = tx.send(());
-                    }
                     break;
                 }
             }
         }
-        if let Some(tx) = disconnect_tx.take() {
-            let _ = tx.send(());
-        }
-    });
+        false
+    };
+    tokio::pin!(input);
 
     // 读取循环。
     let mut exit_code: Option<u32> = None;
     let mut exit_signal: Option<String> = None;
-    let mut disconnected_by_user = false;
-    loop {
+    let lost = loop {
         tokio::select! {
-            _ = &mut disconnect_rx => {
-                disconnected_by_user = true;
-                break;
-            }
+            failed = &mut input => break failed,
             msg = read_half.wait() => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
@@ -547,30 +572,26 @@ async fn session_inner(
                     Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
                         exit_signal = Some(format!("{signal_name:?}"));
                     }
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    // SSH EOF / CLOSE 是远端主动结束 shell；底层传输丢失时接收端直接关闭。
+                    Some(ChannelMsg::Eof | ChannelMsg::Close) => break false,
+                    None => break true,
                     Some(_) => {}
                 }
             }
         }
-    }
-
-    input_task.abort();
+    };
     let _ = tokio::time::timeout(
         Duration::from_millis(500),
         handle.disconnect(Disconnect::ByApplication, "", "en"),
     )
     .await;
 
-    let reason = if disconnected_by_user {
-        "连接已断开".to_string()
-    } else {
-        match (exit_code, exit_signal) {
-            (Some(code), _) => format!("会话已结束 (退出码 {code})"),
-            (None, Some(sig)) => format!("会话被信号终止 ({sig})"),
-            _ => "连接已断开".to_string(),
-        }
-    };
-    Ok(reason)
+    match (exit_code, exit_signal) {
+        (Some(code), _) => Ok(format!("会话已结束 (退出码 {code})")),
+        (None, Some(sig)) => Ok(format!("会话被信号终止 ({sig})")),
+        _ if lost => Err(Failure::Network("SSH 网络连接已中断".into())),
+        _ => Ok("连接已断开".into()),
+    }
 }
 
 /// 依次尝试可用的认证方式。

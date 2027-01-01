@@ -109,6 +109,9 @@ impl EventLog {
                 Outcome::Closed,
                 "会话结束",
             ),
+            SessionEvent::NetworkError(_) => {
+                self.add(p, action, Outcome::Failed, "网络连接中断或超时")
+            }
             SessionEvent::Error(e) => self.add(p, action, Outcome::Failed, reason(e)),
             SessionEvent::HostKeyMismatch { .. } => {
                 self.add(p, "主机校验", Outcome::Failed, "主机密钥已变更")

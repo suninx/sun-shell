@@ -48,6 +48,7 @@ mod management;
 mod pairing;
 mod policy;
 mod privacy;
+mod reconnect;
 mod snippets;
 mod split;
 mod templates;
@@ -100,6 +101,8 @@ struct Tab {
     term: Terminal,
     cmd_tx: UnboundedSender<SessionCommand>,
     events_rx: UnboundedReceiver<SessionEvent>,
+    reconnect: Option<reconnect::Reconnect>,
+    just_reconnected: bool,
     status: TabStatus,
     host_key_warning: Option<String>,
     handle: Option<Arc<ClientHandle>>,
@@ -1028,9 +1031,11 @@ impl SunApp {
             move || ctx.request_repaint()
         });
         self.rt
-            .spawn(ssh::run_session(params, cmd_rx, ev_tx, notify));
+            .spawn(ssh::run_session(params.clone(), cmd_rx, ev_tx, notify));
 
-        self.attach_tab(profile, cmd_tx, ev_rx)
+        let id = self.attach_tab(profile, cmd_tx, ev_rx);
+        self.tabs.last_mut().unwrap().reconnect = Some(reconnect::Reconnect::new(params));
+        id
     }
 
     fn open_local(&mut self) {
@@ -1062,6 +1067,8 @@ impl SunApp {
             term: Terminal::new(24, 80),
             cmd_tx,
             events_rx: ev_rx,
+            reconnect: None,
+            just_reconnected: false,
             status: TabStatus::Connecting,
             host_key_warning: None,
             handle: None,
@@ -1137,7 +1144,7 @@ impl SunApp {
         if idx >= self.tabs.len() {
             return;
         }
-        let tab = self.tabs.remove(idx);
+        let mut tab = self.tabs.remove(idx);
         let peer = self
             .split
             .filter(|s| s.contains(tab.id))
@@ -1152,7 +1159,7 @@ impl SunApp {
             j.job.cancel();
         }
         self.cancel_host_key_prompts(tab.id);
-        let _ = tab.cmd_tx.send(SessionCommand::Disconnect);
+        tab.stop_session();
         // tab 被 drop 后，命令通道关闭，会话与 SFTP 任务会自行退出。
         match self.active {
             Some(a) if a == idx => {
@@ -1230,6 +1237,7 @@ impl SunApp {
         let mut prompts: Vec<HostKeyPrompt> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
 
+        let mut reset_sessions = Vec::new();
         let active_conns = self.telemetry.active_conn_ids();
         let now = Instant::now();
         for tab in &mut self.tabs {
@@ -1238,6 +1246,7 @@ impl SunApp {
             if tab.mcp_pulse_until.is_some_and(|t| now >= t) {
                 tab.mcp_pulse_until = None;
             }
+            tab.just_reconnected = false;
             let mut got_data = false;
             while let Ok(ev) = tab.events_rx.try_recv() {
                 if !tab.local {
@@ -1284,6 +1293,14 @@ impl SunApp {
                         warnings.push(message);
                     }
                     SessionEvent::Connected { handle, routes } => {
+                        if tab.reconnect.as_mut().is_some_and(|r| r.connected(now)) {
+                            reset_sessions.push(tab.id);
+                            tab.term = Terminal::new(tab.term.rows(), tab.term.cols());
+                            tab.view = TerminalView::default();
+                            tab.view.focus_next = true;
+                            tab.just_reconnected = true;
+                            ctx.request_repaint();
+                        }
                         tab.forwards.routes = routes;
                         tab.status = TabStatus::Connected;
                         tab.handle = Some(handle);
@@ -1292,23 +1309,33 @@ impl SunApp {
                         tab.term.process(&bytes);
                         got_data = true;
                     }
+                    SessionEvent::NetworkError(reason) => {
+                        reset_sessions.push(tab.id);
+                        tab.network_error(now, reason);
+                    }
                     SessionEvent::Closed { reason } => {
+                        tab.reconnect = None;
                         tab.status = TabStatus::Closed(reason);
                         tab.handle = None;
                         tab.forwards.stop_all();
                     }
                     SessionEvent::Error(msg) => {
+                        tab.reconnect = None;
                         tab.status = TabStatus::Failed(msg);
                         tab.handle = None;
                         tab.forwards.stop_all();
                     }
                 }
             }
+            tab.advance_reconnect(now, &rt, &ctx);
             if got_data && tab.is_mcp_controlled() {
                 tab.term.scroll_to_bottom();
             }
         }
 
+        for id in reset_sessions {
+            self.clear_session_work(id);
+        }
         if let Some(sess) = &mut self.sftp_session {
             while let Ok(ev) = sess.ssh_ev_rx.try_recv() {
                 self.logs.connection(&sess.profile, &ev, true);
@@ -1374,7 +1401,7 @@ impl SunApp {
                             sess.panel.error = Some(reason);
                         }
                     }
-                    SessionEvent::Error(msg) => {
+                    SessionEvent::Error(msg) | SessionEvent::NetworkError(msg) => {
                         sess.status = TabStatus::Failed(msg.clone());
                         sess.panel.loading = false;
                         sess.panel.operation_pending = false;
@@ -1619,7 +1646,7 @@ impl SunApp {
         }
         if disconnect {
             if let Some(i) = active.filter(|i| *i < self.tabs.len()) {
-                let _ = self.tabs[i].cmd_tx.send(SessionCommand::Disconnect);
+                self.disconnect_tab(i);
             }
         }
         if let Some(i) = activate {
@@ -2192,7 +2219,7 @@ impl SunApp {
                         &mut tab.term,
                         &tab.cmd_tx,
                         connected,
-                        allow_input,
+                        allow_input && !tab.just_reconnected,
                         font_size,
                         self.terminal_ligatures,
                         theme,
@@ -5546,7 +5573,7 @@ impl SunApp {
 
             "disconnect" => {
                 let idx = self.tab_index(args)?;
-                let _ = self.tabs[idx].cmd_tx.send(SessionCommand::Disconnect);
+                self.disconnect_tab(idx);
                 Ok(json!({ "disconnected": true }))
             }
 

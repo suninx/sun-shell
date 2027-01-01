@@ -26,6 +26,31 @@ impl server::Handler for TestServer {
         assert_eq!(password, self.0);
         Ok(server::Auth::Accept)
     }
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        id: russh::ChannelId,
+        session: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(id)?;
+        session.data(id, b"ready".to_vec())?;
+        if self.0 == "exit" {
+            session.exit_status_request(id, 0)?;
+            session.eof(id)?;
+            session.close(id)?;
+        }
+        Ok(())
+    }
+
     async fn tcpip_forward(
         &mut self,
         address: &str,
@@ -175,4 +200,85 @@ async fn exercise_tunnels(handle: Arc<ClientHandle>, routes: forward::Routes) {
     wait_for(&remote, "运行中").await;
     remote.stop();
     wait_for(&remote, "已停止").await;
+}
+
+#[tokio::test]
+async fn ssh_transport_loss_is_distinct_from_exit_and_manual_close() {
+    for action in ["drop", "exit", "manual"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (socket_tx, socket_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let stream = stream.into_std().unwrap();
+            socket_tx.send(stream.try_clone().unwrap()).unwrap();
+            let session = server::run_stream(
+                config(),
+                TcpStream::from_std(stream).unwrap(),
+                TestServer(action),
+            )
+            .await
+            .unwrap();
+            let _ = session.await;
+        });
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let params = SessionParams {
+            host: "127.0.0.1".into(),
+            port,
+            username: action.into(),
+            password: Some(action.into()),
+            use_agent: false,
+            forward_agent: false,
+            forward_x11: false,
+            jump: None,
+            key_path: None,
+            passphrase: None,
+            rows: 24,
+            cols: 80,
+            known_hosts: path.clone(),
+        };
+        let (tx, commands) = mpsc::unbounded_channel();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_session(params, commands, events, Arc::new(|| {})));
+        let socket = tokio::time::timeout(Duration::from_secs(5), socket_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ready = false;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                SessionEvent::HostKeyUnknown { reply, .. } => reply.send(true).unwrap(),
+                SessionEvent::Connected { .. } => {}
+                SessionEvent::Data(data) => {
+                    assert_eq!(data, b"ready");
+                    ready = true;
+                    match action {
+                        "drop" => socket.shutdown(std::net::Shutdown::Both).unwrap(),
+                        "manual" => tx.send(SessionCommand::Disconnect).unwrap(),
+                        _ => {}
+                    }
+                }
+                SessionEvent::Closed { reason } => {
+                    assert_ne!(action, "drop", "{reason}");
+                    if action == "exit" {
+                        assert!(reason.contains("退出码 0"));
+                    }
+                    break;
+                }
+                SessionEvent::NetworkError(e) => {
+                    assert_eq!(action, "drop", "{e}");
+                    break;
+                }
+                SessionEvent::Error(e) => panic!("{e}"),
+                _ => panic!("unexpected event"),
+            }
+        }
+        assert!(ready);
+        task.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 }

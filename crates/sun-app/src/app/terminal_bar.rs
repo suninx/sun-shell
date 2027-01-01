@@ -10,6 +10,7 @@ pub(super) enum PaneAction {
     Dock,
     Access(Access),
     Interrupt,
+    CancelReconnect,
     Brave,
     History,
     PauseAll,
@@ -150,7 +151,26 @@ impl SunApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
-                    if !tab.local {
+                    if let Some(label) = tab
+                        .reconnect
+                        .as_ref()
+                        .and_then(|r| r.label(Instant::now(), width < 230.))
+                    {
+                        if tool(
+                            ui,
+                            icons::stop,
+                            if width >= 360. { "取消重连" } else { "" },
+                            "取消自动重连",
+                            Some(Palette::AMBER),
+                        )
+                        .clicked()
+                        {
+                            action = PaneAction::CancelReconnect;
+                        }
+                        ui.add_space(5.);
+                        ui.label(theme::medium(label, 12., Palette::AMBER));
+                        ui.add_space(6.);
+                    } else if !tab.local {
                         action = self.ai_controls(ui, tab);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -193,6 +213,7 @@ impl SunApp {
             PaneAction::Dock => self.reattach(idx),
             PaneAction::Access(next) => self.set_access(idx, next),
             PaneAction::Interrupt => self.interrupt_tab(idx),
+            PaneAction::CancelReconnect => self.disconnect_tab(idx),
             PaneAction::PauseAll => self.pause_all(),
             PaneAction::History => {
                 self.tabs[idx].mcp_history_open = !self.tabs[idx].mcp_history_open
@@ -439,6 +460,14 @@ fn history_label(tab: &Tab) -> String {
 
 fn session_label(ui: &mut Ui, tab: &Tab, split: bool, focused: bool) -> bool {
     let (color, status) = match tab.status {
+        TabStatus::Connecting
+            if tab
+                .reconnect
+                .as_ref()
+                .is_some_and(reconnect::Reconnect::active) =>
+        {
+            (Palette::AMBER, "网络中断")
+        }
         TabStatus::Connecting => (Palette::AMBER, "连接中…"),
         TabStatus::Connected => (Palette::GREEN, "已连接"),
         TabStatus::Closed(_) => (Palette::TEXT_FAINT, "已结束"),
