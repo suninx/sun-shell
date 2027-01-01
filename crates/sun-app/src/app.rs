@@ -648,6 +648,7 @@ fn build_session_params(profile: &Profile) -> SessionParams {
         username: profile.username.clone(),
         use_agent: matches!(profile.auth, AuthMethod::Agent),
         forward_agent: profile.forward_agent,
+        forward_x11: profile.forward_x11,
         jump: None,
         password: profile
             .password
@@ -703,6 +704,7 @@ fn build_profile_from_args(existing: Option<Profile>, args: &Value) -> Result<Pr
     }
     if previous_target != (profile.host.clone(), profile.port, profile.username.clone()) {
         profile.forward_agent = false;
+        profile.forward_x11 = false;
     }
     if let Some(group) = args.get("group").and_then(|v| v.as_str()) {
         profile.group = Some(group.to_string()).filter(|g| !g.is_empty());
@@ -2135,6 +2137,14 @@ impl SunApp {
                 || !tab.mcp_commands.is_empty();
 
             ui.push_id(tab.id, |ui| {
+                if connected && tab.profile.forward_x11 {
+                    ui.colored_label(Palette::AMBER, "X11 转发已启用");
+                }
+                if !tab.local {
+                    if let TabStatus::Failed(msg) = &tab.status {
+                        ui.colored_label(Palette::RED, msg);
+                    }
+                }
                 if connected && tab.profile.forward_agent {
                     ui.colored_label(Palette::AMBER, "SSH Agent 转发已启用");
                 }

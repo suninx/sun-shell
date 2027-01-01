@@ -43,6 +43,8 @@ pub struct Profile {
     #[serde(default)]
     pub forward_agent: bool,
     #[serde(default)]
+    pub forward_x11: bool,
+    #[serde(default)]
     pub auth: AuthMethod,
     /// 密码。仅当 `save_secret == true` 时才会写入磁盘。
     #[serde(default)]
@@ -83,6 +85,7 @@ impl Profile {
             username: username.into(),
             jump_id: None,
             forward_agent: false,
+            forward_x11: false,
             auth: AuthMethod::Password,
             password: None,
             save_secret: false,

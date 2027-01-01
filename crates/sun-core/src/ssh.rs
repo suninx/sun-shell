@@ -36,6 +36,7 @@ pub struct SessionParams {
     pub username: String,
     pub use_agent: bool,
     pub forward_agent: bool,
+    pub forward_x11: bool,
     pub jump: Option<Box<SessionParams>>,
     pub password: Option<String>,
     pub key_path: Option<String>,
@@ -114,6 +115,7 @@ pub mod hosts;
 #[cfg(test)]
 mod jump_tests;
 pub mod keys;
+mod x11;
 
 /// 客户端回调处理器：负责主机密钥校验。
 pub struct ClientHandler {
@@ -129,6 +131,18 @@ pub struct ClientHandler {
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _: &str,
+        _: u32,
+        reply: client::ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.routes.x11.incoming(channel, reply);
+        Ok(())
+    }
 
     async fn server_channel_open_agent_forward(
         &mut self,
@@ -441,6 +455,11 @@ async fn session_inner(
                     tokio::io::copy_bidirectional(&mut socket, &mut channel.into_stream()).await;
             }
         }))
+    } else {
+        None
+    };
+    let _x11 = if params.forward_x11 {
+        Some(x11::start(&mut channel, &routes.x11).await?)
     } else {
         None
     };

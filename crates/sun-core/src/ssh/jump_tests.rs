@@ -91,6 +91,7 @@ async fn prompt_for_each_host_and_authenticate_independently() {
         password: Some("jump".into()),
         use_agent: false,
         forward_agent: false,
+        forward_x11: false,
         jump: None,
         key_path: None,
         passphrase: None,

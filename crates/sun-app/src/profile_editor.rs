@@ -510,6 +510,13 @@ impl ProfileEditor {
                                     "仅对可信主机启用。连接期间，远端可以请求本机 Agent 签名。",
                                 );
                             }
+                            ui.checkbox(&mut self.working.forward_x11, "转发本机 X11 显示");
+                            if self.working.forward_x11 {
+                                ui.colored_label(
+                                    Palette::AMBER,
+                                    "仅对可信主机启用。需要本地 X Server 和 Xauthority 授权。",
+                                );
+                            }
                             if self.auth_kind != AuthKind::Agent {
                                 ui.checkbox(
                                     &mut self.working.save_secret,

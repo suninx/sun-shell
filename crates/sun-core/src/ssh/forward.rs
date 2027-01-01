@@ -16,6 +16,7 @@ type Listeners = HashMap<u32, mpsc::Sender<Incoming>>;
 pub struct Routes {
     listeners: Arc<Mutex<Listeners>>,
     pub(super) agent: Service,
+    pub(super) x11: Service,
 }
 
 /// 只有终端会话拿到服务器确认后才注册服务。守卫销毁会终止正在处理的连接。

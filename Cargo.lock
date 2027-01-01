@@ -3809,6 +3809,7 @@ dependencies = [
  "anyhow",
  "base64",
  "dirs",
+ "gethostname",
  "portable-pty",
  "rand",
  "russh",
@@ -3819,6 +3820,7 @@ dependencies = [
  "toml_edit",
  "uuid",
  "vt100",
+ "x11rb-protocol",
 ]
 
 [[package]]

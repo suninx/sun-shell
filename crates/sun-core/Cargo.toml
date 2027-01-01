@@ -21,3 +21,5 @@ base64.workspace = true
 rand = "0.10"
 
 portable-pty = "0.9"
+x11rb-protocol = "0.13"
+gethostname = "1"
