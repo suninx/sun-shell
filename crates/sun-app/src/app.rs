@@ -46,6 +46,8 @@ mod jobs;
 mod keys;
 mod local_files;
 mod logs;
+#[cfg(target_os = "macos")]
+mod macos;
 mod management;
 mod pairing;
 mod policy;
@@ -471,6 +473,8 @@ const NAV_ITEMS: [NavItem; 7] = [
 /// 应用主体。
 pub struct SunApp {
     ctx: egui::Context,
+    #[cfg(target_os = "macos")]
+    menu: Option<macos::Menu>,
     rt: tokio::runtime::Runtime,
     store: ProfileStore,
     tabs: Vec<Tab>,
@@ -829,6 +833,10 @@ impl SunApp {
             ProfileStore::load(),
             McpSettings::load(),
         );
+        #[cfg(target_os = "macos")]
+        {
+            app.menu = Some(macos::Menu::install(&app.ctx));
+        }
         let port = if control::env_control_forced() {
             Some(sun_core::control::control_port())
         } else {
@@ -877,6 +885,8 @@ impl SunApp {
         let mcp_port_input = mcp_settings.port.to_string();
         SunApp {
             ctx,
+            #[cfg(target_os = "macos")]
+            menu: None,
             rt,
             store,
             tabs: Vec::new(),
@@ -1641,7 +1651,7 @@ impl SunApp {
             self.request_shot(None);
         }
         if let Some(v) = goto_view {
-            self.view = v;
+            self.visit(v);
         }
         if toggle_dock {
             self.terminal_settings_open = !self.terminal_settings_open;
@@ -1688,6 +1698,16 @@ impl SunApp {
     // 左侧导航栏
     // ------------------------------------------------------------------
 
+    fn visit(&mut self, view: View) {
+        self.view = view;
+        match view {
+            View::KnownHosts => self.known_hosts_cache = None,
+            View::Keychain => self.keys.cache = None,
+            View::Mcp => self.mcp_client_statuses = None,
+            _ => {}
+        }
+    }
+
     fn nav_sidebar(&mut self, ui: &mut Ui) {
         // 与主机页头部搜索框（inner_margin top 12）齐平：面板 top 10 + 2 = 12，
         // 导航项高 36px（与搜索框同高），不做垂直收缩。
@@ -1721,13 +1741,7 @@ impl SunApp {
                 color,
             );
             if resp.on_hover_text(label).clicked() {
-                self.view = view;
-                match view {
-                    View::KnownHosts => self.known_hosts_cache = None,
-                    View::Keychain => self.keys.cache = None,
-                    View::Mcp => self.mcp_client_statuses = None,
-                    _ => {}
-                }
+                self.visit(view);
             }
         }
     }
@@ -6291,6 +6305,8 @@ impl eframe::App for SunApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.pump_events();
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "macos")]
+        self.run_menu_commands();
         if ctx.input_mut(|i| {
             i.consume_key(
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -6317,6 +6333,8 @@ impl eframe::App for SunApp {
             self.pump_control(&ctx);
             self.pump_waits();
             self.screenshot_ui(&ctx);
+            #[cfg(target_os = "macos")]
+            self.update_menu();
             return;
         }
         // 深色终端与顶栏同色，浅色终端沿用状态栏底色，保证按钮对比度。
@@ -6421,6 +6439,8 @@ impl eframe::App for SunApp {
         self.modals(&ctx);
         self.render_toast(&ctx, toast_offset);
         self.screenshot_ui(&ctx);
+        #[cfg(target_os = "macos")]
+        self.update_menu();
     }
 }
 

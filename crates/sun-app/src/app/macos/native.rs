@@ -1,0 +1,286 @@
+//! AppKit 在主线程上持有菜单，NSMenuItem 的 target 是弱引用。
+use super::{Command, Focus, State, View};
+use eframe::egui;
+use objc2::rc::Retained;
+use objc2::runtime::Sel;
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSEventModifierFlags as Flags, NSMenu, NSMenuItem, NSMenuItemValidation,
+    NSWindow,
+};
+use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
+use std::cell::{Cell, RefCell};
+
+pub(super) fn open_url(url: &str) -> bool {
+    objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))
+        .is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url))
+}
+
+enum Item {
+    Run(&'static str, &'static str, Command),
+    System(&'static str, &'static str, Sel),
+    Services,
+    Line,
+}
+
+fn menus() -> Vec<(&'static str, Vec<Item>)> {
+    use Command::*;
+    use Item::*;
+    vec![
+        (
+            "Sun Shell",
+            vec![
+                System("关于 Sun Shell", "", sel!(orderFrontStandardAboutPanel:)),
+                Run(
+                    "查看发布版本…",
+                    "",
+                    Url("https://github.com/suninx/sun-shell/releases"),
+                ),
+                Line,
+                Run("主机", "1", Visit(View::Hosts)),
+                Run("SFTP", "2", Visit(View::Sftp)),
+                Run("工作区", "3", Visit(View::Workspace)),
+                Line,
+                Services,
+                Line,
+                System("隐藏 Sun Shell", "h", sel!(hide:)),
+                System("隐藏其他应用", "Option+h", sel!(hideOtherApplications:)),
+                System("显示全部", "", sel!(unhideAllApplications:)),
+                Line,
+                System("退出 Sun Shell", "q", sel!(terminate:)),
+            ],
+        ),
+        (
+            "文件",
+            vec![
+                Run("新建主机…", "n", NewHost),
+                Run("新建本地终端", "l", Local),
+                Line,
+                Run("关闭当前标签", "w", Close),
+            ],
+        ),
+        (
+            "显示",
+            vec![
+                Run("密钥", "", Visit(View::Keychain)),
+                Run("端口转发", "", Visit(View::PortForwarding)),
+                Run("代码片段", "", Visit(View::Snippets)),
+                Run("已知主机", "", Visit(View::KnownHosts)),
+                Run("日志", "", Visit(View::Logs)),
+                Run("MCP", "", Visit(View::Mcp)),
+                Line,
+                Run("终端外观面板", ".", Appearance),
+                Run("隐私模式", "Shift+p", Privacy),
+                Run("截图预览…", "Shift+s", Screenshot),
+                Run("全局暂停 MCP", "Shift+Esc", Pause),
+                Line,
+                System("进入全屏幕", "Ctrl+f", sel!(toggleFullScreen:)),
+            ],
+        ),
+        (
+            "窗口",
+            vec![
+                System("最小化", "m", sel!(performMiniaturize:)),
+                System("缩放", "", sel!(performZoom:)),
+                Line,
+                Run("显示主窗口", "", MainWindow),
+                Run("上一个标签", "Shift+[", Previous),
+                Run("下一个标签", "Shift+]", Next),
+                Line,
+                Run("移到独立窗口", "", Detach),
+                Run("移回主窗口", "", Reattach),
+                Line,
+                System("前置全部窗口", "", sel!(arrangeInFront:)),
+            ],
+        ),
+        (
+            "帮助",
+            vec![
+                Run(
+                    "Sun Shell 使用文档",
+                    "",
+                    Url("https://github.com/suninx/sun-shell#readme"),
+                ),
+                Run(
+                    "反馈问题…",
+                    "",
+                    Url("https://github.com/suninx/sun-shell/issues"),
+                ),
+            ],
+        ),
+    ]
+}
+
+struct Handler {
+    ctx: egui::Context,
+    commands: Vec<Command>,
+    state: Cell<State>,
+    pending: RefCell<Vec<(Command, Focus)>>,
+}
+
+impl Handler {
+    fn command(&self, item: &NSMenuItem) -> Option<Command> {
+        self.commands.get(item.tag() as usize).copied()
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject 无额外继承要求。目标和所有回调都只在 AppKit 主线程使用。
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Handler]
+    struct SunShellMenuTarget;
+
+    unsafe impl NSObjectProtocol for SunShellMenuTarget {}
+
+    unsafe impl NSMenuItemValidation for SunShellMenuTarget {
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, item: &NSMenuItem) -> bool {
+            let handler = self.ivars();
+            handler.command(item).is_some_and(|command| {
+                let state = handler.state.get();
+                item.setState(state.checked(command) as isize);
+                if command == Command::Close {
+                    let title = if matches!(state.focus, Focus::Detached(_)) {
+                        "关闭当前窗口"
+                    } else {
+                        "关闭当前标签"
+                    };
+                    item.setTitle(&NSString::from_str(title));
+                }
+                state.enabled(command)
+            })
+        }
+    }
+
+    impl SunShellMenuTarget {
+        #[unsafe(method(sunShellAction:))]
+        fn perform(&self, item: &NSMenuItem) {
+            let handler = self.ivars();
+            if let Some(command) = handler.command(item) {
+                let state = handler.state.get();
+                if state.enabled(command) {
+                    handler.pending.borrow_mut().push((command, state.focus));
+                    handler.ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+        }
+    }
+);
+
+pub(in crate::app) struct Menu(Retained<SunShellMenuTarget>);
+
+impl Menu {
+    pub(in crate::app) fn install(ctx: &egui::Context) -> Self {
+        let mtm = MainThreadMarker::new().expect("AppKit 菜单须在主线程创建");
+        // Sun Shell 自行管理会话标签，系统合并窗口会额外产生一套无关的标签操作。
+        NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+        let app = NSApplication::sharedApplication(mtm);
+        let bar = NSMenu::new(mtm);
+        let mut items = Vec::new();
+        let mut commands = Vec::new();
+        for (name, entries) in menus() {
+            let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(name));
+            let top = NSMenuItem::new(mtm);
+            top.setTitle(&NSString::from_str(name));
+            top.setSubmenu(Some(&menu));
+            bar.addItem(&top);
+            for entry in entries {
+                let (title, key, action) = match entry {
+                    Item::Line => {
+                        menu.addItem(&NSMenuItem::separatorItem(mtm));
+                        continue;
+                    }
+                    Item::Services => {
+                        let services = NSMenu::new(mtm);
+                        let item = NSMenuItem::new(mtm);
+                        item.setTitle(&NSString::from_str("服务"));
+                        item.setSubmenu(Some(&services));
+                        menu.addItem(&item);
+                        app.setServicesMenu(Some(&services));
+                        continue;
+                    }
+                    Item::System(name, key, selector) => (name, key, selector),
+                    Item::Run(name, key, _) => (name, key, sel!(sunShellAction:)),
+                };
+                let (flags, key) = equivalent(key);
+                // SAFETY: 系统菜单使用 AppKit 标准单参数 action，其余绑定下方菜单目标。
+                let item = unsafe {
+                    menu.addItemWithTitle_action_keyEquivalent(
+                        &NSString::from_str(title),
+                        Some(action),
+                        &NSString::from_str(key),
+                    )
+                };
+                item.setKeyEquivalentModifierMask(flags);
+                if let Item::Run(_, _, command) = entry {
+                    item.setTag(commands.len() as isize);
+                    commands.push(command);
+                    items.push(item);
+                }
+            }
+            match name {
+                "窗口" => app.setWindowsMenu(Some(&menu)),
+                "帮助" => app.setHelpMenu(Some(&menu)),
+                _ => {}
+            }
+        }
+        let target = SunShellMenuTarget::alloc(mtm).set_ivars(Handler {
+            ctx: ctx.clone(),
+            commands,
+            state: Cell::default(),
+            pending: RefCell::default(),
+        });
+        // SAFETY: 调用 NSObject.init。Menu 随 SunApp 存活，保持弱引用的 action 目标有效。
+        let target: Retained<SunShellMenuTarget> = unsafe { msg_send![super(target), init] };
+        for item in items {
+            // SAFETY: 上面只收集了 action 为 sunShellAction: 的菜单项。
+            unsafe { item.setTarget(Some(&target)) };
+        }
+        app.setMainMenu(Some(&bar));
+        Self(target)
+    }
+
+    pub(super) fn update(&self, state: State) {
+        self.0.ivars().state.set(state);
+    }
+
+    pub(super) fn take(&self) -> Vec<(Command, Focus)> {
+        self.0.ivars().pending.take()
+    }
+}
+
+fn equivalent(shortcut: &str) -> (Flags, &str) {
+    let (extra, key) = match shortcut.split_once('+') {
+        Some(("Shift", key)) => (Flags::Shift, key),
+        Some(("Ctrl", key)) => (Flags::Control, key),
+        Some(("Option", key)) => (Flags::Option, key),
+        _ => (Flags::empty(), shortcut),
+    };
+    (
+        Flags::Command | extra,
+        if key == "Esc" { "\x1b" } else { key },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn menu_keys_are_unique_and_include_command() {
+        let mut keys = std::collections::HashSet::new();
+        for (_, items) in menus() {
+            for item in items {
+                if let Item::Run(_, shortcut, _) | Item::System(_, shortcut, _) = item {
+                    if shortcut.is_empty() {
+                        continue;
+                    }
+                    let (flags, key) = equivalent(shortcut);
+                    assert!(flags.contains(Flags::Command));
+                    assert_eq!(key.chars().count(), 1);
+                    assert!(keys.insert((flags.bits(), key)), "{shortcut}");
+                }
+            }
+        }
+    }
+}

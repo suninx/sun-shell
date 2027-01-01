@@ -2,7 +2,7 @@
 use super::*;
 use egui::{ViewportCommand, ViewportId};
 
-fn viewport(id: Uuid) -> ViewportId {
+pub(super) fn viewport(id: Uuid) -> ViewportId {
     ViewportId::from_hash_of(("terminal", id))
 }
 pub(super) fn focus(ctx: &egui::Context, id: Uuid) {
