@@ -489,7 +489,9 @@ pub struct SunApp {
     terminal_theme: usize,
     terminal_font_size: f32,
     terminal_settings_open: bool,
-    known_hosts_cache: Option<Vec<(String, String, String)>>,
+    known_hosts_cache: Option<std::io::Result<ssh::hosts::HostFile>>,
+    host_search: String,
+    host_remove: Option<usize>,
     keychain_cache: Option<Vec<(String, u64)>>,
     sftp_local_dir: std::path::PathBuf,
     sftp_local_entries: Vec<LocalEntry>,
@@ -852,6 +854,8 @@ impl SunApp {
             terminal_font_size: 14.0,
             terminal_settings_open: false,
             known_hosts_cache: None,
+            host_search: String::new(),
+            host_remove: None,
             keychain_cache: None,
             sftp_local_dir: dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
             sftp_local_entries: Vec::new(),
@@ -3388,139 +3392,86 @@ impl SunApp {
     // ------------------------------------------------------------------
 
     fn known_hosts_page(&mut self, ui: &mut Ui) {
-        if self.known_hosts_cache.is_none() {
-            self.known_hosts_cache = Some(load_known_hosts_entries());
-        }
-        let entries = self.known_hosts_cache.clone().unwrap_or_default();
         let path = known_hosts_file_path();
-        let mut refresh = false;
-
-        // 工具栏色带
-        Frame::new()
-            .fill(Palette::BG_SIDEBAR)
-            .inner_margin(Margin::symmetric(16, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if small_button(ui, "刷新", true).clicked() {
-                        refresh = true;
+        if self.known_hosts_cache.is_none() {
+            self.host_remove = None;
+            self.known_hosts_cache = Some(ssh::hosts::HostFile::load(path.clone()));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("已知主机");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.host_search).hint_text("搜索主机、算法或指纹"),
+            );
+            if small_button(ui, "刷新", true).clicked() {
+                self.known_hosts_cache = None;
+            }
+        });
+        ui.weak(path.display().to_string());
+        let file = match &self.known_hosts_cache {
+            Some(Ok(file)) => file,
+            Some(Err(e)) => {
+                ui.label(format!("读取失败 · {e}"));
+                return;
+            }
+            None => return,
+        };
+        let query = self.host_search.trim().to_lowercase();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut count = 0;
+            for (index, r) in file.records().iter().enumerate() {
+                if ![&r.host, &r.algorithm, &r.fingerprint]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query))
+                {
+                    continue;
+                }
+                count += 1;
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(&r.host);
+                    ui.weak(format!("{} · 第 {} 行", r.algorithm, r.line));
+                    if ui.button("复制指纹").clicked() {
+                        ui.ctx().copy_text(r.fingerprint.clone());
                     }
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("{} 条记录", entries.len()))
-                            .size(12.0)
-                            .color(Palette::TEXT_SUB),
-                    );
+                    if ui.button("移除…").clicked() {
+                        self.host_remove = Some(index);
+                    }
+                });
+                ui.monospace(&r.fingerprint);
+            }
+            ui.weak(format!(
+                "显示 {count} / {} 条普通主机记录",
+                file.records().len()
+            ));
+        });
+        if let Some(index) = self.host_remove {
+            let r = &file.records()[index];
+            let mut confirm = false;
+            let modal = egui::Modal::new(Id::unique("remove_host")).show(ui.ctx(), |ui| {
+                ui.set_width(430.);
+                ui.heading("移除这条主机记录？");
+                ui.label(format!("第 {} 行 · {} · {}", r.line, r.host, r.algorithm));
+                ui.monospace(&r.fingerprint);
+                ui.label("同一行列出的所有别名也会移除。下次连接前请通过可信渠道核对服务器指纹。");
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.host_remove = None;
+                    }
+                    confirm = ui.button("确认移除").clicked();
                 });
             });
-
-        Frame::new()
-            .inner_margin(Margin::symmetric(16, 0))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("known_hosts_list")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        ui.add_space(14.0);
-                        ui.label(theme::semibold("已知主机", 13.0, Palette::TEXT));
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "来自 {} · 主机密钥校验通过后自动写入",
-                                path.display()
-                            ))
-                            .size(11.5)
-                            .color(Palette::TEXT_SUB),
-                        );
-                        ui.add_space(10.0);
-                        if entries.is_empty() {
-                            ui.add_space(60.0);
-                            ui.vertical_centered(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-                                ui.painter().rect_filled(rect, 14.0, Palette::BG_CARD);
-                                icons::shield(ui.painter(), rect.shrink(17.0), Palette::TEXT_SUB);
-                                ui.add_space(14.0);
-                                ui.label(theme::semibold(
-                                    "还没有已知主机记录",
-                                    15.0,
-                                    Palette::TEXT,
-                                ));
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("首次连接并确认指纹后，会记录在这里")
-                                        .size(12.0)
-                                        .color(Palette::TEXT_SUB),
-                                );
-                            });
-                            return;
-                        }
-                        let gap = 12.0;
-                        let avail = ui.available_width();
-                        let cols = (((avail + gap) / (340.0 + gap)).floor() as usize).clamp(1, 4);
-                        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
-                            .floor()
-                            .max(220.0);
-                        for chunk in entries.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for (host, key_type, key) in chunk {
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(card_w, 60.0),
-                                        Sense::click(),
-                                    );
-                                    let t =
-                                        theme::anim(ui, ("kh_card", host.as_str()), resp.hovered());
-                                    let painter = ui.painter_at(rect);
-                                    painter.rect_filled(
-                                        rect,
-                                        8.0,
-                                        theme::lerp_color(
-                                            Palette::BG_CARD,
-                                            Palette::BG_CARD_HOVER,
-                                            t,
-                                        ),
-                                    );
-                                    let tile = Rect::from_min_size(
-                                        Pos2::new(rect.min.x + 14.0, rect.center().y - 16.0),
-                                        Vec2::splat(32.0),
-                                    );
-                                    painter.rect_filled(
-                                        tile,
-                                        8.0,
-                                        Color32::from_rgb(0x3B, 0x55, 0x9E),
-                                    );
-                                    icons::shield(&painter, tile.shrink(8.0), Color32::WHITE);
-                                    let text_x = tile.max.x + 12.0;
-                                    let max_chars = (((rect.max.x - text_x - 12.0) / 13.0).floor()
-                                        as usize)
-                                        .max(5);
-                                    painter.text(
-                                        Pos2::new(text_x, rect.center().y - 9.0),
-                                        Align2::LEFT_CENTER,
-                                        elide(host, max_chars),
-                                        theme::font_semibold(13.0),
-                                        Palette::TEXT,
-                                    );
-                                    painter.text(
-                                        Pos2::new(text_x, rect.center().y + 9.0),
-                                        Align2::LEFT_CENTER,
-                                        elide(&format!("{key_type} · {key}"), max_chars + 6),
-                                        theme::font_medium(11.5),
-                                        Palette::TEXT_SUB,
-                                    );
-                                    let resp =
-                                        resp.on_hover_text(format!("{host}\n{key_type} {key}"));
-                                    let _ = resp;
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                        ui.add_space(8.0);
-                    });
-            });
-        if refresh {
-            self.known_hosts_cache = None;
+            if modal.should_close() {
+                self.host_remove = None;
+            }
+            if confirm {
+                let result = file.remove(index);
+                self.known_hosts_cache = None;
+                self.host_remove = None;
+                match result {
+                    Ok(()) => self.toast("已移除主机记录", false),
+                    Err(e) => self.toast(format!("移除失败 · {e}"), true),
+                }
+            }
         }
     }
 
@@ -7228,29 +7179,6 @@ fn known_hosts_file_path() -> std::path::PathBuf {
         .unwrap_or_else(known_hosts_path)
 }
 
-/// 读取 known_hosts 条目：(主机, 密钥类型, 公钥)。
-fn load_known_hosts_entries() -> Vec<(String, String, String)> {
-    let Ok(text) = std::fs::read_to_string(known_hosts_file_path()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut it = line.split_whitespace();
-        let host = it.next().unwrap_or("");
-        let key_type = it.next().unwrap_or("");
-        let key = it.next().unwrap_or("");
-        if host.is_empty() || key_type.is_empty() || key.is_empty() {
-            continue;
-        }
-        out.push((host.to_string(), key_type.to_string(), key.to_string()));
-    }
-    out
-}
-
 /// 列出 ~/.ssh 下的密钥文件：(文件名, 大小)。
 fn load_ssh_keys() -> Vec<(String, u64)> {
     let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")) else {
@@ -7929,7 +7857,7 @@ fn host_key_modal(ctx: &egui::Context, prompt: &HostKeyPrompt) -> Option<bool> {
         if prompt.mismatch {
             ui.label(
                 RichText::new(
-                    "如果确认服务器重装或更换了密钥，请先手动删除 ~/.ssh/known_hosts 中对应条目，再重新连接。",
+                    "如果确认服务器重装或更换了密钥，请到「已知主机」核对指纹并移除对应记录，再重新连接。",
                 )
                 .size(12.0)
                 .color(Palette::TEXT_SUB),

@@ -85,6 +85,7 @@ pub fn persist_known_host_key(
     key: &PublicKey,
     known_hosts: &Path,
 ) -> Result<(), String> {
+    let _guard = hosts::EDIT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = known_hosts.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建 known_hosts 目录 {} 失败: {e}", parent.display()))?;
@@ -95,6 +96,8 @@ pub fn persist_known_host_key(
 
 /// 供上层共享的客户端连接句柄类型。
 pub type ClientHandle = Handle<ClientHandler>;
+
+pub mod hosts;
 
 /// 客户端回调处理器：负责主机密钥校验。
 pub struct ClientHandler {
