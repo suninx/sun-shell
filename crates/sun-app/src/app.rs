@@ -44,6 +44,7 @@ mod diagnostics;
 mod jobs;
 mod keys;
 mod logs;
+mod management;
 mod pairing;
 mod policy;
 mod privacy;

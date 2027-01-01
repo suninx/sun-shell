@@ -618,7 +618,7 @@ fn section_title(ui: &mut Ui, text: &str) {
 
 /// 表单输入框：36px 高、10px 圆角、与卡片同底、1px #424558 描边、聚焦变 #2192F7。
 /// 占位符颜色来自全局 `weak_text_color`（#5B5E73），垂直居中、左内边距 10px。
-fn text_field(
+pub(crate) fn text_field(
     ui: &mut Ui,
     icon: Option<fn(&Painter, Rect, Color32)>,
     value: &mut String,
