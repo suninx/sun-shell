@@ -8,6 +8,7 @@ pub(super) use native::{shortcuts, Menu};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Visit(View),
+    Editing(Edit),
     Preferences,
     Shortcuts,
     NewHost,
@@ -30,8 +31,56 @@ enum Focus {
     #[default]
     None,
     Main(Option<Uuid>),
+    Text(Id),
     Detached(Uuid),
     Settings,
+}
+
+impl Focus {
+    fn terminal(self) -> Option<Uuid> {
+        match self {
+            Self::Main(id) => id,
+            Self::Detached(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+}
+
+impl Edit {
+    fn text_event(self) -> Option<egui::Event> {
+        use egui::{Event, Key, Modifiers};
+        let key = match self {
+            Self::Copy => return Some(Event::Copy),
+            Self::Cut => return Some(Event::Cut),
+            Self::Paste => return native::paste(),
+            Self::SelectAll => Key::A,
+            Self::Undo | Self::Redo => Key::Z,
+            Self::Delete => Key::Delete,
+        };
+        Some(Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                command: self != Self::Delete,
+                mac_cmd: self != Self::Delete,
+                shift: self == Self::Redo,
+                ..Default::default()
+            },
+        })
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -41,6 +90,8 @@ struct State {
     privacy: bool,
     modal: bool,
     editing_host: bool,
+    selected: bool,
+    terminal_input: bool,
     multiple_tabs: bool,
     appearance: bool,
 }
@@ -52,6 +103,19 @@ impl State {
         let can_navigate = !self.privacy && !self.modal && !self.editing_host;
         match command {
             Privacy | Pause | MainWindow | Url(_) => true,
+            Editing(edit) if !self.privacy && matches!(self.focus, Focus::Text(_)) => match edit {
+                Edit::Copy | Edit::Cut | Edit::Delete => self.selected,
+                _ => true,
+            },
+            Editing(edit) if !self.privacy && !self.modal && self.focus.terminal().is_some() => {
+                match edit {
+                    Edit::Copy => self.selected,
+                    Edit::SelectAll => true,
+                    Edit::Paste => self.terminal_input,
+                    _ => false,
+                }
+            }
+            Editing(_) => false,
             Screenshot => !self.modal,
             Preferences | Shortcuts => !self.modal && !self.privacy,
             Visit(_) | NewHost | Local => can_navigate,
@@ -79,12 +143,22 @@ impl State {
 
 impl SunApp {
     fn menu_state(&self) -> State {
+        let mut selected = false;
+        let mut terminal_input = false;
         let focus = if self.ctx.input(|i| i.focused) {
-            let tab = self
-                .active
-                .and_then(|i| self.tabs.get(i))
-                .filter(|t| self.view == View::Terminal && !t.detached);
-            Focus::Main(tab.map(|t| t.id))
+            let text = self.ctx.memory(|m| m.focused()).and_then(|id| {
+                egui::text_edit::TextEditState::load(&self.ctx, id).map(|state| (id, state))
+            });
+            if let Some((id, state)) = text {
+                selected = state.cursor.char_range().is_some_and(|r| !r.is_empty());
+                Focus::Text(id)
+            } else {
+                let tab = self
+                    .active
+                    .and_then(|i| self.tabs.get(i))
+                    .filter(|t| self.view == View::Terminal && !t.detached);
+                Focus::Main(tab.map(|t| t.id))
+            }
         } else if self.settings.is_some() && self.ctx.input_for(settings::viewport(), |i| i.focused)
         {
             Focus::Settings
@@ -94,7 +168,16 @@ impl SunApp {
                 .find(|t| t.detached && self.ctx.input_for(windows::viewport(t.id), |i| i.focused))
                 .map_or(Focus::None, |t| Focus::Detached(t.id))
         };
+        if let Some(id) = focus.terminal() {
+            if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+                selected = tab.view.has_selection();
+                terminal_input =
+                    tab.view.focused && tab.status == TabStatus::Connected && !tab.just_reconnected;
+            }
+        }
         State {
+            selected,
+            terminal_input,
             focus,
             view: Some(self.view),
             privacy: self.privacy.enabled,
@@ -115,9 +198,58 @@ impl SunApp {
     }
 
     pub(super) fn run_menu_commands(&mut self) {
-        let Some(menu) = &self.menu else { return };
+        let Some(menu) = &mut self.menu else { return };
+        // 上一帧没有绘制目标窗格时丢弃请求，不能把粘贴延迟到重连或下一次切换。
+        menu.paste_to = None;
         for (command, focus) in menu.take() {
             self.run_command(command, focus);
+        }
+    }
+
+    fn edit_focused(&mut self, focus: Focus, edit: Edit) {
+        if let Focus::Text(_) = focus {
+            if let Some(event) = edit.text_event() {
+                self.ctx.input_mut(|i| i.events.push(event));
+            }
+            return;
+        }
+        let Some(id) = focus.terminal() else { return };
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        match edit {
+            Edit::SelectAll => tab.view.select_screen(&tab.term),
+            Edit::Copy => {
+                // 菜单复制没有选区时不应向 Shell 发送中断。
+                if let Some(text) = tab.view.take_selection(&tab.term) {
+                    self.ctx.copy_text(text);
+                }
+            }
+            Edit::Paste => {
+                if let Some(menu) = &mut self.menu {
+                    menu.paste_to = Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 独立终端和主窗口有各自的输入队列。只在绘制目标窗格时投递粘贴事件，
+    /// 沿用终端的换行转换、括号粘贴和人工输入暂停 AI 的逻辑。
+    pub(super) fn menu_paste(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(menu) = &mut self.menu else { return };
+        let tab = &self.tabs[i];
+        if menu.paste_to == Some(tab.id) {
+            menu.paste_to = None;
+            if tab.view.focused
+                && ctx.input(|i| i.focused)
+                && !tab.just_reconnected
+                && tab.status == TabStatus::Connected
+            {
+                if let Some(event) = native::paste() {
+                    ctx.input_mut(|i| i.events.push(event));
+                }
+            }
         }
     }
 
@@ -136,7 +268,7 @@ impl SunApp {
         }
         match command {
             Visit(_) | NewHost | Local | MainWindow | Screenshot => {
-                if !matches!(state.focus, Focus::Main(_)) {
+                if !matches!(state.focus, Focus::Main(_) | Focus::Text(_)) {
                     self.show_main_window();
                 }
                 match command {
@@ -158,6 +290,7 @@ impl SunApp {
             }
             // 原生菜单跟踪期间会话可能已经被关闭。绝不按旧下标操作新标签。
             _ if state.focus != focus => {}
+            Editing(edit) => self.edit_focused(focus, edit),
             Close if focus == Focus::Settings => self.settings = None,
             Appearance => self.toggle_appearance(),
             Previous | Next => {
@@ -184,8 +317,11 @@ impl SunApp {
                         self.close_tab(i);
                         if matches!(focus, Focus::Detached(_)) {
                             self.show_main_window();
-                        } else if let Some(i) = self.active {
-                            self.tabs[i].view.focus_next = true;
+                        }
+                        if self.view == View::Terminal {
+                            if let Some(i) = self.active {
+                                self.tabs[i].view.focus_next = true;
+                            }
                         }
                     }
                 }
@@ -233,11 +369,142 @@ mod tests {
                 focus: Focus::Main(Some(Uuid::new_v4())),
                 ..state
             };
-            for command in [Close, Detach, Local, Visit(View::Logs)] {
+            for command in [
+                Close,
+                Detach,
+                Local,
+                Visit(View::Logs),
+                Editing(Edit::SelectAll),
+                Editing(Edit::Paste),
+            ] {
                 assert!(!state.enabled(command));
             }
             assert!(state.enabled(Pause) && state.enabled(Privacy));
         }
+    }
+
+    #[test]
+    fn edit_commands_follow_the_focused_text_field() {
+        let mut app = test_app();
+        let id = Id::unique("menu_text");
+        let mut text = String::from("菜单 test");
+        let frame = |app: &mut SunApp, text: &mut String, command: Option<(Edit, Id)>| {
+            let mut output = app.ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+                if let Some((edit, target)) = command {
+                    app.run_command(Editing(edit), Focus::Text(target));
+                }
+                ui.add(egui::TextEdit::singleline(text).id(id))
+                    .request_focus();
+            });
+            output.textures_delta.clear();
+            output.platform_output.commands
+        };
+        frame(&mut app, &mut text, None);
+        assert_eq!(app.menu_state().focus, Focus::Text(id));
+        frame(&mut app, &mut text, Some((Edit::SelectAll, id)));
+        assert!(app.menu_state().enabled(Editing(Edit::Cut)));
+        frame(&mut app, &mut text, Some((Edit::Delete, id.with("old"))));
+        assert_eq!(text, "菜单 test");
+        let commands = frame(&mut app, &mut text, Some((Edit::Cut, id)));
+        assert!(commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(s) if s == "菜单 test")));
+        assert!(text.is_empty());
+        assert!(!app.menu_state().enabled(Editing(Edit::Copy)));
+        frame(&mut app, &mut text, Some((Edit::Undo, id)));
+        assert_eq!(text, "菜单 test");
+        frame(&mut app, &mut text, Some((Edit::Redo, id)));
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn terminal_commands_require_the_original_session_and_live_input() {
+        let mut app = test_app();
+        app.ctx.input_mut(|i| i.focused = true);
+        for name in ["one", "two"] {
+            app.attach_tab(
+                Profile::new(name, name, "me"),
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().1,
+            );
+        }
+        let focus = app.menu_state().focus;
+        assert!(!app.menu_state().enabled(Editing(Edit::Paste)));
+        app.tabs[1].status = TabStatus::Connected;
+        assert!(!app.menu_state().enabled(Editing(Edit::Paste)));
+        app.tabs[1].view.focused = true;
+        assert!(app.menu_state().enabled(Editing(Edit::Paste)));
+        app.tabs[1].just_reconnected = true;
+        assert!(!app.menu_state().enabled(Editing(Edit::Paste)));
+        assert!(!app.menu_state().enabled(Editing(Edit::Copy)));
+        app.tabs[1].term.process("一行\r\nsecond".as_bytes());
+        app.run_command(Editing(Edit::SelectAll), focus);
+        assert!(app.menu_state().enabled(Editing(Edit::Copy)));
+        assert!(!app.menu_state().enabled(Editing(Edit::Cut)));
+        app.focus_session(0);
+        app.run_command(Editing(Edit::SelectAll), focus);
+        assert!(!app.tabs[0].view.has_selection());
+        let tab = &mut app.tabs[1];
+        assert_eq!(
+            tab.view.take_selection(&tab.term).as_deref(),
+            Some("一行\nsecond")
+        );
+        assert!(!tab.view.has_selection());
+    }
+
+    #[test]
+    fn disabled_clipboard_shortcuts_never_interrupt_the_shell() {
+        use super::super::tests::render;
+        let mut app = test_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_events_tx, events_rx) = mpsc::unbounded_channel();
+        app.attach_tab(Profile::new("one", "one", "me"), tx, events_rx);
+        app.tabs[0].status = TabStatus::Connected;
+        app.focus_session(0);
+        render(&mut app, vec![]);
+        assert!(app.tabs[0].view.focused);
+        app.run_command(Appearance, app.menu_state().focus);
+        render(&mut app, vec![egui::Event::Copy, egui::Event::Cut]);
+        assert!(app.tabs[0].view.focused);
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(!matches!(cmd, SessionCommand::Input(_)));
+        }
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        assert!(matches!(rx.try_recv(), Ok(SessionCommand::Input(bytes)) if bytes == [3]));
+    }
+
+    #[test]
+    fn main_terminal_recovers_focus_after_detach_and_privacy() {
+        use super::super::tests::render;
+        let mut app = test_app();
+        for name in ["one", "two"] {
+            app.attach_tab(
+                Profile::new(name, name, "me"),
+                mpsc::unbounded_channel().0,
+                mpsc::unbounded_channel().1,
+            );
+        }
+        app.focus_session(1);
+        render(&mut app, vec![]);
+        app.run_command(Detach, app.menu_state().focus);
+        assert!(app.tabs[1].detached && app.tabs[0].view.focus_next);
+        app.close_tab(1);
+        render(&mut app, vec![]);
+        assert!(app.tabs[0].view.focused);
+        for _ in 0..2 {
+            app.run_command(Privacy, app.menu_state().focus);
+            render(&mut app, vec![]);
+        }
+        assert!(!app.privacy.enabled && app.tabs[0].view.focused);
     }
 
     #[test]

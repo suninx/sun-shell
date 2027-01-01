@@ -28,7 +28,10 @@ impl SunApp {
             self.split = None;
         }
         self.active = self.tabs.iter().position(|t| !t.detached);
-        if self.active.is_none() {
+        if let Some(next) = self.active {
+            // 主窗口换了活动标签，切回该窗口时应能直接输入。
+            self.tabs[next].view.focus_next = true;
+        } else {
             self.view = View::Hosts;
         }
         self.ctx.request_repaint();

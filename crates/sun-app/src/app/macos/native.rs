@@ -1,15 +1,25 @@
 //! AppKit 在主线程上持有菜单，NSMenuItem 的 target 是弱引用。
-use super::{Command, Focus, State, View};
+use super::{Command, Edit, Focus, State, View};
 use eframe::egui;
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSEventModifierFlags as Flags, NSMenu, NSMenuItem, NSMenuItemValidation,
-    NSWindow,
+    NSApplication, NSEventModifierFlags as Flags, NSImage, NSMenu, NSMenuItem,
+    NSMenuItemValidation, NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
 use std::cell::{Cell, RefCell};
+
+/// 只在用户选择粘贴且焦点核对通过后读取纯文本，校验菜单时不访问剪贴板。
+pub(super) fn paste() -> Option<egui::Event> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    // SAFETY: 该字符串常量在所有支持的 macOS 版本均可用。
+    let text =
+        NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeString })?;
+    let text = text.to_string().replace("\r\n", "\n");
+    (!text.is_empty()).then_some(egui::Event::Paste(text))
+}
 
 pub(super) fn open_url(url: &str) -> bool {
     objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))
@@ -21,6 +31,31 @@ enum Item {
     System(&'static str, &'static str, Sel),
     Services,
     Line,
+}
+
+// 自定义 action 不会自动带上系统编辑菜单的图标。旧版系统或缺少符号时保留文字。
+fn symbol(command: Command) -> Option<Retained<NSImage>> {
+    use Command::*;
+    let name = match command {
+        Editing(Edit::Undo) => "arrow.uturn.backward",
+        Editing(Edit::Redo) => "arrow.uturn.forward",
+        Editing(Edit::Cut) => "scissors",
+        Editing(Edit::Copy) => "doc.on.doc",
+        Editing(Edit::Paste) => "doc.on.clipboard",
+        Editing(Edit::Delete) => "trash",
+        NewHost => "plus.rectangle",
+        Local => "terminal",
+        Preferences => "gearshape",
+        Shortcuts => "keyboard",
+        Detach => "arrow.up.right.square",
+        Reattach => "arrow.down.left.square",
+        _ => return None,
+    };
+    if objc2::available!(macos = 11.0) {
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+    } else {
+        None
+    }
 }
 
 fn menus() -> Vec<(&'static str, Vec<Item>)> {
@@ -59,6 +94,20 @@ fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Run("新建本地终端", "l", Local),
                 Line,
                 Run("关闭当前标签", "w", Close),
+            ],
+        ),
+        (
+            "编辑",
+            vec![
+                Run("撤销", "z", Editing(Edit::Undo)),
+                Run("重做", "Shift+z", Editing(Edit::Redo)),
+                Line,
+                Run("剪切", "x", Editing(Edit::Cut)),
+                Run("复制", "c", Editing(Edit::Copy)),
+                Run("粘贴", "v", Editing(Edit::Paste)),
+                Run("删除", "", Editing(Edit::Delete)),
+                Line,
+                Run("全选", "a", Editing(Edit::SelectAll)),
             ],
         ),
         (
@@ -180,6 +229,10 @@ define_class!(
                     };
                     item.setTitle(&NSString::from_str(title));
                 }
+                if command == Command::Editing(Edit::SelectAll) {
+                    let title = if state.focus.terminal().is_some() { "全选当前屏幕" } else { "全选" };
+                    item.setTitle(&NSString::from_str(title));
+                }
                 state.enabled(command)
             })
         }
@@ -200,7 +253,10 @@ define_class!(
     }
 );
 
-pub(in crate::app) struct Menu(Retained<SunShellMenuTarget>);
+pub(in crate::app) struct Menu {
+    target: Retained<SunShellMenuTarget>,
+    pub(super) paste_to: Option<super::Uuid>,
+}
 
 impl Menu {
     pub(in crate::app) fn install(ctx: &egui::Context) -> Self {
@@ -246,6 +302,9 @@ impl Menu {
                 };
                 item.setKeyEquivalentModifierMask(flags);
                 if let Item::Run(_, _, command) = entry {
+                    if let Some(image) = symbol(command) {
+                        item.setImage(Some(&image));
+                    }
                     item.setTag(commands.len() as isize);
                     commands.push(command);
                     items.push(item);
@@ -270,15 +329,18 @@ impl Menu {
             unsafe { item.setTarget(Some(&target)) };
         }
         app.setMainMenu(Some(&bar));
-        Self(target)
+        Self {
+            target,
+            paste_to: None,
+        }
     }
 
     pub(super) fn update(&self, state: State) {
-        self.0.ivars().state.set(state);
+        self.target.ivars().state.set(state);
     }
 
     pub(super) fn take(&self) -> Vec<(Command, Focus)> {
-        self.0.ivars().pending.take()
+        self.target.ivars().pending.take()
     }
 }
 

@@ -2184,6 +2184,10 @@ impl SunApp {
         active: usize,
         allow_input: bool,
     ) -> terminal_bar::PaneAction {
+        #[cfg(target_os = "macos")]
+        if allow_input {
+            self.menu_paste(ui.ctx(), active);
+        }
         let action = self.terminal_bar(ui, active, allow_input);
         let outer_rect = ui.available_rect_before_wrap();
         let mut pause = false;
@@ -2391,7 +2395,7 @@ impl SunApp {
                     theme::lerp_color(Palette::TEXT_FAINT, Palette::TEXT, t),
                 );
                 if resp.on_hover_text("关闭").clicked() {
-                    self.terminal_settings_open = false;
+                    self.toggle_appearance();
                 }
             });
         });

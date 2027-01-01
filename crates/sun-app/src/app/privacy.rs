@@ -69,6 +69,13 @@ impl SunApp {
             self.deny_pending(|_| true);
             self.pairs.clear_pending();
             self.launch = None;
+        } else {
+            // 隐私页替换了原有的终端控件。仅在回到对应窗口时恢复活动窗格的焦点。
+            for (i, tab) in self.tabs.iter_mut().enumerate() {
+                if tab.detached || (self.view == View::Terminal && self.active == Some(i)) {
+                    tab.view.focus_next = true;
+                }
+            }
         }
         self.ctx.request_repaint();
     }

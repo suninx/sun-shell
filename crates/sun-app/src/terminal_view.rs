@@ -24,6 +24,14 @@ pub struct Selection {
 }
 
 impl Selection {
+    #[cfg(target_os = "macos")]
+    fn screen(term: &Terminal) -> Self {
+        Self {
+            start: (0, 0),
+            end: (term.rows().saturating_sub(1), term.cols().saturating_sub(1)),
+        }
+    }
+
     fn normalized(a: (u16, u16), b: (u16, u16)) -> Self {
         if a <= b {
             Selection { start: a, end: b }
@@ -53,6 +61,8 @@ impl Selection {
 #[derive(Default)]
 pub struct TerminalView {
     pub focus_next: bool,
+    #[cfg(target_os = "macos")]
+    pub focused: bool,
     selection: Option<Selection>,
     drag_anchor: Option<(u16, u16)>,
     sent_size: Option<(u16, u16)>,
@@ -141,6 +151,10 @@ impl TerminalView {
             response.request_focus();
         }
         let focused = allow_input && response.has_focus();
+        #[cfg(target_os = "macos")]
+        {
+            self.focused = focused;
+        }
 
         // ---------- 键盘输入 ----------
         if focused && connected {
@@ -172,25 +186,18 @@ impl TerminalView {
                             out.extend_from_slice(normalized.as_bytes());
                         }
                     }
-                    Event::Copy => {
-                        // macOS: Cmd+C；其他平台: Ctrl+C。有选区则复制，否则发送中断信号。
-                        if self.selection.is_some() {
-                            if let Some(text) = self.selection_text(term) {
-                                ui.ctx().copy_text(text);
-                            }
-                            self.selection = None;
-                        } else {
-                            out.push(0x03);
+                    Event::Copy | Event::Cut => {
+                        // 菜单项禁用后，AppKit 仍可能把快捷键交给 winit。
+                        // macOS 的 Ctrl+C/X 由下方 Key 处理，⌘C/X 不能产生控制字符。
+                        if cfg!(target_os = "macos") && event == Event::Cut {
+                            continue;
                         }
-                    }
-                    Event::Cut => {
                         if self.selection.is_some() {
-                            if let Some(text) = self.selection_text(term) {
+                            if let Some(text) = self.take_selection(term) {
                                 ui.ctx().copy_text(text);
                             }
-                            self.selection = None;
-                        } else {
-                            out.push(0x18);
+                        } else if !cfg!(target_os = "macos") {
+                            out.push(if event == Event::Copy { 0x03 } else { 0x18 });
                         }
                     }
                     Event::Key {
@@ -202,9 +209,8 @@ impl TerminalView {
                         // 复制：非 macOS 的 Ctrl+Shift+C / 全平台的 Cmd+Shift+C
                         if key == Key::C && modifiers.shift && (modifiers.ctrl || modifiers.command)
                         {
-                            if let Some(text) = self.selection_text(term) {
+                            if let Some(text) = self.take_selection(term) {
                                 ui.ctx().copy_text(text);
-                                self.selection = None;
                             }
                             continue;
                         }
@@ -369,10 +375,32 @@ impl TerminalView {
         sent
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn select_screen(&mut self, term: &Terminal) {
+        self.selection = Some(Selection::screen(term));
+    }
+
+    pub fn take_selection(&mut self, term: &Terminal) -> Option<String> {
+        let text = self.selection_text(term);
+        self.selection = None;
+        text
+    }
+
     /// 提取当前选区的文本。
     pub fn selection_text(&self, term: &Terminal) -> Option<String> {
         let sel = self.selection?;
         let screen = term.screen();
+        // 全选不把终端下方的空白行一起复制，避免粘贴时多出一串回车。
+        #[cfg(target_os = "macos")]
+        if sel == Selection::screen(term) {
+            let text = screen.contents();
+            return (!text.is_empty()).then_some(text);
+        }
         // 选区包含末格，vt100 的 end_col 为开区间。
         let end_col = sel.end.1.saturating_add(1).min(term.cols());
         let text = screen.contents_between(sel.start.0, sel.start.1, sel.end.0, end_col);
