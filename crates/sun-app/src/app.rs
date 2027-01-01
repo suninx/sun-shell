@@ -3574,74 +3574,129 @@ impl SunApp {
 
     fn known_hosts_page(&mut self, ui: &mut Ui) {
         let path = known_hosts_file_path();
-        if self.known_hosts_cache.is_none() {
-            self.host_remove = None;
-            self.known_hosts_cache = Some(ssh::hosts::HostFile::load(path.clone()));
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("已知主机");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.host_search).hint_text("搜索主机、算法或指纹"),
-            );
+        management::toolbar(ui, |ui| {
+            management::search(ui, &mut self.host_search, "搜索主机、算法或指纹");
             if small_button(ui, "刷新", true).clicked() {
                 self.known_hosts_cache = None;
             }
-        });
-        ui.weak(path.display().to_string());
-        let file = match &self.known_hosts_cache {
-            Some(Ok(file)) => file,
-            Some(Err(e)) => {
-                ui.label(format!("读取失败 · {e}"));
-                return;
+            if self.known_hosts_cache.is_none() {
+                self.host_remove = None;
+                self.known_hosts_cache = Some(ssh::hosts::HostFile::load(path.clone()));
             }
-            None => return,
-        };
-        let query = self.host_search.trim().to_lowercase();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let mut count = 0;
-            for (index, r) in file.records().iter().enumerate() {
-                if ![&r.host, &r.algorithm, &r.fingerprint]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&query))
-                {
-                    continue;
-                }
-                count += 1;
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(&r.host);
-                    ui.weak(format!("{} · 第 {} 行", r.algorithm, r.line));
-                    if ui.button("复制指纹").clicked() {
-                        ui.ctx().copy_text(r.fingerprint.clone());
-                    }
-                    if ui.button("移除…").clicked() {
-                        self.host_remove = Some(index);
-                    }
+            if let Some(Ok(file)) = &self.known_hosts_cache {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    management::caption(ui, format!("{} 条普通主机记录", file.records().len()));
                 });
-                ui.monospace(&r.fingerprint);
             }
-            ui.weak(format!(
-                "显示 {count} / {} 条普通主机记录",
-                file.records().len()
-            ));
         });
-        if let Some(index) = self.host_remove {
-            let r = &file.records()[index];
-            let mut confirm = false;
-            let modal = egui::Modal::new(Id::unique("remove_host")).show(ui.ctx(), |ui| {
-                ui.set_width(430.);
-                ui.heading("移除这条主机记录？");
-                ui.label(format!("第 {} 行 · {} · {}", r.line, r.host, r.algorithm));
-                ui.monospace(&r.fingerprint);
-                ui.label("同一行列出的所有别名也会移除。下次连接前请通过可信渠道核对服务器指纹。");
-                ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
-                        self.host_remove = None;
-                    }
-                    confirm = ui.button("确认移除").clicked();
+        let mut copied = false;
+        management::body(ui, "known_hosts_list", |ui| {
+            let file = match &self.known_hosts_cache {
+                Some(Ok(file)) => file,
+                Some(Err(e)) => {
+                    ui.colored_label(Palette::RED, format!("读取 {} 失败 · {e}", path.display()));
+                    return;
+                }
+                None => return,
+            };
+            let query = self.host_search.trim().to_lowercase();
+            let matches: Vec<_> = file
+                .records()
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    query.is_empty()
+                        || [&r.host, &r.algorithm, &r.fingerprint]
+                            .iter()
+                            .any(|s| s.to_lowercase().contains(&query))
+                })
+                .collect();
+            let title = if query.is_empty() {
+                "已知主机".into()
+            } else {
+                format!("已知主机 · 匹配 {} 条", matches.len())
+            };
+            management::heading(
+                ui,
+                &title,
+                format!("来自 {} · 主机密钥校验通过后自动写入", path.display()),
+            );
+            if file.records().is_empty() {
+                management::empty(
+                    ui,
+                    icons::shield,
+                    "还没有已知主机记录",
+                    "首次连接并确认指纹后，会记录在这里",
+                    None,
+                );
+            } else if matches.is_empty()
+                && management::empty(
+                    ui,
+                    icons::search,
+                    "没有匹配的主机",
+                    "试试其他主机名、算法或指纹",
+                    Some("清空搜索"),
+                )
+            {
+                self.host_search.clear();
+            }
+            // 使用原记录索引，筛选后的卡片位置不能用作移除依据。
+            management::grid(ui, &matches, |ui, &(index, r)| {
+                ui.push_id(index, |ui| {
+                    management::entry(
+                        ui,
+                        icons::shield,
+                        Color32::from_rgb(0x3B, 0x55, 0x9E),
+                        &r.host,
+                        theme::medium(
+                            format!("{} · 第 {} 行", r.algorithm, r.line),
+                            11.5,
+                            Palette::TEXT_SUB,
+                        ),
+                        Some(&r.fingerprint),
+                        |ui| {
+                            if pane_icon_button(ui, icons::trash, "移除主机记录").clicked() {
+                                self.host_remove = Some(index);
+                            }
+                            if small_button(ui, "复制指纹", true).clicked() {
+                                ui.ctx().copy_text(r.fingerprint.clone());
+                                copied = true;
+                            }
+                        },
+                    );
                 });
             });
-            if modal.should_close() {
+        });
+        if copied {
+            self.toast("已复制主机指纹", false);
+        }
+        if let (Some(index), Some(Ok(file))) = (self.host_remove, &self.known_hosts_cache) {
+            let r = &file.records()[index];
+            let mut confirm = false;
+            let mut cancel = false;
+            let modal = management::dialog(ui, "remove_host").show(ui.ctx(), |ui| {
+                ui.set_width(430.0);
+                management::dialog_title(ui, icons::shield, "移除这条主机记录？");
+                management::caption(ui, format!("第 {} 行 · {}", r.line, r.algorithm));
+                egui::ScrollArea::vertical()
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(theme::semibold(&r.host, 13.0, Palette::TEXT)).wrap(),
+                        );
+                    });
+                mcp_code_row(ui, &r.fingerprint);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "同一行的所有别名也会移除。下次连接前，请通过可信渠道核对服务器指纹。",
+                    )
+                    .size(12.5)
+                    .color(Palette::TEXT_DIM),
+                );
+                (confirm, cancel) = management::dialog_actions(ui, "确认移除", true);
+            });
+            if cancel || modal.should_close() {
                 self.host_remove = None;
             }
             if confirm {

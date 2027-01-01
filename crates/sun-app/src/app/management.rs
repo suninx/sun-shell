@@ -17,6 +17,40 @@ pub(super) fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         });
 }
 
+pub(super) fn search(ui: &mut Ui, query: &mut String, hint: &str) {
+    let width = (ui.available_width() * 0.45).min(400.0);
+    Frame::new()
+        .fill(Palette::BG_SEARCH)
+        .corner_radius(8.0)
+        .inner_margin(Margin::symmetric(10, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(width - 20.0, 32.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    icons::search(ui.painter(), icon, Palette::TEXT_DIM);
+                    ui.visuals_mut().weak_text_color = Some(Palette::PLACEHOLDER_LIGHT);
+                    let show_clear = !query.is_empty();
+                    let extra = if show_clear { 32.0 } else { 0.0 };
+                    let response = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .id_salt(hint)
+                            .frame(Frame::new())
+                            .align(Align2::LEFT_CENTER)
+                            .hint_text(hint)
+                            .text_color(Palette::TEXT)
+                            .desired_width(ui.available_width() - extra),
+                    );
+                    if show_clear && pane_icon_button(ui, icons::close, "清空搜索").clicked() {
+                        query.clear();
+                        response.request_focus();
+                    }
+                },
+            );
+        });
+}
+
 pub(super) fn body(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     Frame::new()
         .inner_margin(Margin::symmetric(16, 0))
@@ -227,5 +261,30 @@ mod tests {
         );
         assert!(app.view == View::Hosts);
         assert_eq!(app.editor.unwrap().key_path, "demo-0");
+    }
+
+    #[test]
+    fn filtered_host_confirmation_targets_the_original_record() {
+        let mut app = test_app();
+        let path = app.store.path().with_extension("known_hosts");
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+        let first = format!("first {key}\n# comment\n");
+        std::fs::write(&path, format!("{first}second,alias {key}\n")).unwrap();
+        app.view = View::KnownHosts;
+        app.host_search = "alias".into();
+        app.known_hosts_cache = Some(ssh::hosts::HostFile::load(path.clone()));
+        let shapes = render(&mut app, vec![]);
+        assert!(text_rect(&shapes, "second,alias").is_some());
+        assert!(text_rect(&shapes, "first").is_none());
+        let copy = text_rect(&shapes, "复制指纹").unwrap();
+        render(&mut app, click_at(copy.right_center() + Vec2::new(28., 0.)));
+        assert_eq!(app.host_remove, Some(1));
+        let prompt = render(&mut app, vec![]);
+        assert!(text_rect(&prompt, "第 3 行").is_some());
+        let confirm = text_rect(&prompt, "确认移除").unwrap();
+        render(&mut app, click_at(confirm.center()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        std::fs::remove_file(path).unwrap();
     }
 }
