@@ -9,6 +9,7 @@ struct Job {
     id: Uuid,
     cmd: SftpCommand,
     state: State,
+    restart: bool,
 }
 enum State {
     Waiting,
@@ -29,7 +30,7 @@ impl Job {
             _ => {}
         }
     }
-    fn retry(&mut self) {
+    fn retry(&mut self, restart: bool) {
         if matches!(self.state, State::Cancelled | State::Failed(_)) {
             match &mut self.cmd {
                 SftpCommand::Upload { overwrite, .. } | SftpCommand::Download { overwrite, .. } => {
@@ -37,6 +38,7 @@ impl Job {
                 }
                 _ => return,
             }
+            self.restart = restart;
             self.state = State::Waiting;
         }
     }
@@ -88,6 +90,7 @@ impl Queue {
             id: Uuid::new_v4(),
             cmd,
             state: State::Waiting,
+            restart: false,
         });
     }
     pub(super) fn receive(&mut self, r: &SftpResponse) {
@@ -147,9 +150,21 @@ impl Queue {
                                     }
                                     if connected
                                         && matches!(j.state, State::Failed(_) | State::Cancelled)
-                                        && ui.small_button("重试").clicked()
+                                        && ui
+                                            .small_button("重试")
+                                            .on_hover_text("若有断点，先校验再续传")
+                                            .clicked()
                                     {
-                                        j.retry();
+                                        j.retry(false);
+                                    }
+                                    if connected
+                                        && matches!(j.state, State::Failed(_))
+                                        && ui
+                                            .small_button("从头传输")
+                                            .on_hover_text("放弃旧断点，重新传输")
+                                            .clicked()
+                                    {
+                                        j.retry(true);
                                     }
                                     let mut label = j.label();
                                     if let State::Failed(e) = &j.state {
@@ -165,13 +180,45 @@ impl Queue {
     }
 }
 
+// 同一配置、身份、方向和两端完整路径才能复用断点。文件名不包含账号和源路径。
+fn checkpoint_path(p: &Profile, cmd: &SftpCommand) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let (upload, local, remote) = match cmd {
+        SftpCommand::Upload {
+            local, remote_dir, ..
+        } => (true, local, remote_dir),
+        SftpCommand::Download { local, remote, .. } => (false, local, remote),
+        _ => unreachable!(),
+    };
+    let mut hash = Sha256::new();
+    for v in [
+        p.id.as_bytes(),
+        p.username.as_bytes(),
+        p.host.as_bytes(),
+        &p.port.to_be_bytes(),
+        &[u8::from(upload)],
+        local.as_os_str().as_encoded_bytes(),
+        remote.as_bytes(),
+    ] {
+        hash.update((v.len() as u64).to_be_bytes());
+        hash.update(v);
+    }
+    let key = hash
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    sun_core::config::config_dir()
+        .join("transfers")
+        .join(format!("{key}.json"))
+}
+
 impl SftpSession {
     pub(super) fn advance_transfers(&mut self, ctx: &egui::Context) {
         if self.status != TabStatus::Connected {
             if self.status != TabStatus::Connecting {
                 for j in self.transfers.0.iter_mut().filter(|j| j.active()) {
-                    j.cancel();
-                    j.state = State::Failed("连接已断开，任务已停止".into());
+                    j.state = State::Failed("连接已断开，重新连接后传输同一文件可续传".into());
                 }
             }
             return;
@@ -215,7 +262,11 @@ impl SftpSession {
                 _ => unreachable!(),
             }
         }
-        let req = self.panel.prepare_command(j.cmd.clone());
+        let mut req = self.panel.prepare_command(j.cmd.clone());
+        req.resume = Some(sftp::Resume {
+            path: checkpoint_path(&self.profile, &j.cmd),
+            restart: j.restart,
+        });
         let id = req.id;
         j.state = State::Running(id, req.cancel.clone());
         if self.cmd_tx.send(req).is_err() {
@@ -371,6 +422,25 @@ mod tests {
         )
     }
     #[test]
+    fn resume_identity_includes_both_paths_and_login() {
+        let mut p = Profile::new("dev", "host", "u");
+        let a = SftpCommand::Download {
+            remote: "/one".into(),
+            local: "/local".into(),
+            overwrite: true,
+        };
+        let b = SftpCommand::Download {
+            remote: "/two".into(),
+            local: "/local".into(),
+            overwrite: true,
+        };
+        let key = checkpoint_path(&p, &a);
+        assert_ne!(key, checkpoint_path(&p, &b));
+        p.username = "other".into();
+        assert_ne!(key, checkpoint_path(&p, &a));
+    }
+
+    #[test]
     fn drop_queues_only_regular_files_without_implicit_overwrite() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
@@ -430,7 +500,7 @@ mod tests {
             },
         });
         assert!(matches!(s.transfers.0[1].state, State::Failed(_)));
-        s.transfers.0[1].retry();
+        s.transfers.0[1].retry(false);
         s.advance_transfers(&ctx);
         let req = rx.try_recv().unwrap();
         drop(s);

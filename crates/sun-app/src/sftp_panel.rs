@@ -127,6 +127,7 @@ impl SftpPanel {
             id,
             command,
             cancel: Default::default(),
+            resume: None,
         }
     }
 

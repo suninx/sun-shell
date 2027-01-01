@@ -14,6 +14,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::ssh::ClientHandler;
+mod resume;
+pub use resume::Resume;
+use resume::{verify_prefix, Checkpoint, Stamp};
+use tokio::io::AsyncSeekExt;
 
 /// 传输分块大小（读写缓冲）。
 const CHUNK: usize = 256 * 1024;
@@ -75,6 +79,7 @@ pub struct SftpRequest {
     pub id: u64,
     pub command: SftpCommand,
     pub cancel: Arc<AtomicBool>,
+    pub resume: Option<Resume>,
 }
 
 /// 带请求序号的 SFTP 事件（启动自动初始化使用 `id = 0`）。
@@ -188,8 +193,16 @@ pub async fn run_sftp(
     while let Some(req) = commands.recv().await {
         let is_operation = !req.command.is_listing();
         let req_id = req.id;
-        if let Err(message) =
-            handle_command(&session, req_id, req.command, &events, &notify, &req.cancel).await
+        if let Err(message) = handle_command(
+            &session,
+            req_id,
+            req.command,
+            &events,
+            &notify,
+            &req.cancel,
+            req.resume.as_ref(),
+        )
+        .await
         {
             emit(
                 req_id,
@@ -234,12 +247,14 @@ async fn handle_command(
     events: &mpsc::UnboundedSender<SftpResponse>,
     notify: &Notify,
     cancel: &AtomicBool,
+    resume: Option<&Resume>,
 ) -> Result<(), String> {
     let transfer = Transfer {
         id,
         events,
         notify,
         cancel,
+        resume,
     };
     match cmd {
         SftpCommand::Home => {
@@ -355,6 +370,7 @@ struct Transfer<'a> {
     events: &'a mpsc::UnboundedSender<SftpResponse>,
     notify: &'a Notify,
     cancel: &'a AtomicBool,
+    resume: Option<&'a Resume>,
 }
 
 impl Transfer<'_> {
@@ -379,10 +395,39 @@ async fn download(
         .open(remote)
         .await
         .map_err(|e| format!("打开远端文件失败 {remote}: {e}"))?;
-    let total = source.metadata().await.ok().and_then(|m| m.size);
-    let tmp = local.with_file_name(format!(".sun-shell-{}.part", uuid::Uuid::new_v4()));
+    let stamp = Stamp::remote(source.metadata().await.ok());
+    let total = stamp.size;
+    let cp = Checkpoint::open(transfer.resume, stamp)?;
+    let tmp = local.with_file_name(cp.name());
+    let mut offset = 0;
+    let mut reuse = false;
+    if cp.existing {
+        match tokio::fs::symlink_metadata(&tmp).await {
+            Ok(m) if m.is_file() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if m.nlink() != 1 {
+                        return Err("续传文件存在其他硬链接，拒绝写入".into());
+                    }
+                }
+                offset = m.len();
+                reuse = true;
+            }
+            Ok(_) => return Err("续传目标不是普通文件".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if cp.restart && reuse {
+            reuse = false;
+            tokio::fs::remove_file(&tmp)
+                .await
+                .map_err(|e| e.to_string())?;
+            offset = 0;
+        }
+    }
     let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true).read(reuse).create_new(!reuse);
     #[cfg(unix)]
     options.mode(0o600);
     let mut dest = options
@@ -390,14 +435,36 @@ async fn download(
         .await
         .map_err(|e| format!("创建本地临时文件失败 {}: {e}", tmp.display()))?;
     let result = async {
+        if reuse {
+            let m = dest.metadata().await.map_err(|e| e.to_string())?;
+            if !m.is_file() || m.len() != offset {
+                return Err(resume::CHANGED.into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let path_info = tokio::fs::symlink_metadata(&tmp)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if m.nlink() != 1 || (m.ino(), m.dev()) != (path_info.ino(), path_info.dev()) {
+                    return Err(resume::CHANGED.into());
+                }
+            }
+        }
+        cp.save()?;
+        verify_prefix(&mut source, &mut dest, offset, total, transfer).await?;
         copy_progress(
             &mut source,
             &mut dest,
             total,
             format!("下载 {}", basename(remote)),
             transfer,
+            offset,
         )
         .await?;
+        if transfer.resume.is_some() && stamp != Stamp::remote(source.metadata().await.ok()) {
+            return Err(resume::CHANGED.into());
+        }
         source
             .close()
             .await
@@ -409,9 +476,13 @@ async fn download(
     .await;
     drop(dest);
     if let Err(e) = result.and_then(|_| transfer.check()) {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        if !cp.keep(&e) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            cp.clear();
+        }
         return Err(e);
     }
+    cp.clear();
     Ok(tmp)
 }
 
@@ -458,8 +529,10 @@ async fn upload(
     let mut source = tokio::fs::File::open(local)
         .await
         .map_err(|e| format!("打开本地文件失败 {}: {e}", local.display()))?;
-    let total = source.metadata().await.ok().map(|m| m.len());
-    let tmp = format!(".sun-shell-{}.part", uuid::Uuid::new_v4());
+    let stamp = Stamp::local(source.metadata().await.map_err(|e| e.to_string())?);
+    let total = stamp.size;
+    let cp = Checkpoint::open(transfer.resume, stamp)?;
+    let tmp = cp.name();
     let tmp = match remote.rsplit_once('/') {
         Some((dir, _)) => format!("{dir}/{tmp}"),
         None => tmp,
@@ -472,30 +545,72 @@ async fn upload(
         .ok()
         .and_then(|m| m.permissions)
         .map(|m| m & 0o777);
+    let mut offset = 0;
+    let mut flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    if cp.existing {
+        match sftp.symlink_metadata(&tmp).await {
+            Ok(m) if !m.is_symlink() && !m.is_dir() => {
+                if cp.restart {
+                    sftp.remove_file(&tmp)
+                        .await
+                        .map_err(|e| format!("清理断点失败 {e}"))?;
+                } else {
+                    offset = m.size.ok_or("无法读取续传长度")?;
+                    let mut part = sftp
+                        .open(&tmp)
+                        .await
+                        .map_err(|e| format!("无法打开续传文件 {e}"))?;
+                    verify_prefix(&mut source, &mut part, offset, total, transfer).await?;
+                    part.close().await.map_err(|e| e.to_string())?;
+                    flags = OpenFlags::WRITE;
+                }
+            }
+            Ok(_) => return Err("续传目标不是普通文件".into()),
+            Err(russh_sftp::client::error::Error::Status(s))
+                if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile => {}
+            Err(e) => return Err(format!("读取断点失败 {e}")),
+        }
+    }
     let mut dest = sftp
-        .open_with_flags_and_attributes(
-            &tmp,
-            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-            attrs,
-        )
+        .open_with_flags_and_attributes(&tmp, flags, attrs)
         .await
         .map_err(|e| format!("创建远端临时文件失败 {tmp}: {e}"))?;
-    let result = copy_progress(
-        &mut source,
-        &mut dest,
-        total,
-        format!("上传 {}", basename(remote)),
-        transfer,
-    )
+    let result = async {
+        cp.save()?;
+        if offset > 0 {
+            dest.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        copy_progress(
+            &mut source,
+            &mut dest,
+            total,
+            format!("上传 {}", basename(remote)),
+            transfer,
+            offset,
+        )
+        .await?;
+        if transfer.resume.is_some()
+            && stamp != Stamp::local(source.metadata().await.map_err(|e| e.to_string())?)
+        {
+            return Err(resume::CHANGED.into());
+        }
+        Ok(())
+    }
     .await;
     let close = dest
         .close()
         .await
         .map_err(|e| format!("关闭远端文件失败: {e}"));
     if let Err(e) = result.and(close).and_then(|_| transfer.check()) {
-        let _ = sftp.remove_file(&tmp).await;
+        if !cp.keep(&e) {
+            let _ = sftp.remove_file(&tmp).await;
+            cp.clear();
+        }
         return Err(e);
     }
+    cp.clear();
     Ok(tmp)
 }
 
@@ -536,9 +651,9 @@ async fn copy_progress(
     total: Option<u64>,
     label: String,
     transfer: &Transfer<'_>,
+    mut done: u64,
 ) -> Result<(), String> {
     let (id, events, notify) = (transfer.id, transfer.events, transfer.notify);
-    let mut done = 0;
     let mut last_emit = Instant::now();
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -573,7 +688,7 @@ async fn copy_progress(
         .await
         .map_err(|e| format!("{label} 写入失败: {e}"))?;
     if let Some(expected) = total {
-        if done < expected {
+        if done != expected {
             return Err(format!(
                 "{label} 传输不完整，预期 {expected} 字节，实际 {done} 字节"
             ));

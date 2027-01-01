@@ -59,9 +59,13 @@ impl server::Handler for MemoryServer {
         _: FileAttributes,
     ) -> Result<FileHandle, StatusCode> {
         if flags.contains(OpenFlags::WRITE) {
-            assert!(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE));
             assert!(path.starts_with("/dir/.sun-shell-"));
-            self.files.lock().unwrap().insert(path.clone(), Vec::new());
+            if flags.contains(OpenFlags::CREATE) {
+                assert!(flags.contains(OpenFlags::EXCLUDE));
+                self.files.lock().unwrap().insert(path.clone(), Vec::new());
+            } else {
+                assert!(self.files.lock().unwrap().contains_key(&path));
+            }
         }
         Ok(FileHandle {
             id,
@@ -96,7 +100,7 @@ impl server::Handler for MemoryServer {
     async fn read(
         &mut self,
         id: u32,
-        _: SftpHandle,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
@@ -104,7 +108,7 @@ impl server::Handler for MemoryServer {
             return Err(StatusCode::Failure);
         }
         let files = self.files.lock().unwrap();
-        let data = &files[TARGET];
+        let data = &files[std::str::from_utf8(handle.as_bytes()).unwrap()];
         let start = offset as usize;
         if start >= data.len() {
             return Err(StatusCode::Eof);
@@ -175,7 +179,7 @@ impl server::Handler for MemoryServer {
 async fn transfer(session: &SftpSession, cmd: SftpCommand) -> Result<(), String> {
     let notify: Notify = Arc::new(|| {});
     let (tx, _rx) = mpsc::unbounded_channel();
-    handle_command(session, 1, cmd, &tx, &notify, &AtomicBool::new(false)).await
+    handle_command(session, 1, cmd, &tx, &notify, &AtomicBool::new(false), None).await
 }
 
 fn test_dir() -> PathBuf {
@@ -364,7 +368,7 @@ async fn cancellation_before_publish_preserves_original_and_cleans_temporary_fil
         let notify: Notify = Arc::new(move || flag.store(true, Ordering::Relaxed));
         let (tx, _rx) = mpsc::unbounded_channel();
         assert_eq!(
-            handle_command(&session, 1, cmd, &tx, &notify, &cancel)
+            handle_command(&session, 1, cmd, &tx, &notify, &cancel, None)
                 .await
                 .unwrap_err(),
             CANCELLED
@@ -378,4 +382,125 @@ async fn cancellation_before_publish_preserves_original_and_cleans_temporary_fil
         );
     }
     std::fs::remove_dir_all(local.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_transfers_verify_partial_bytes_and_resume_in_both_directions() {
+    let dir = test_dir();
+    let local = dir.join("file");
+    let mut resume = Resume {
+        path: dir.join("record.json"),
+        restart: false,
+    };
+    let server = MemoryServer {
+        posix: true,
+        ..Default::default()
+    };
+    let session = server.session().await;
+    let notify: Notify = Arc::new(|| {});
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = AtomicBool::new(false);
+    let data = b"original-data";
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert(TARGET.into(), data.to_vec());
+    std::fs::write(&local, b"preserve").unwrap();
+    let download = || SftpCommand::Download {
+        remote: TARGET.into(),
+        local: local.clone(),
+        overwrite: true,
+    };
+    let stamp = Stamp::remote(session.metadata(TARGET).await.ok());
+    let part = {
+        let cp = Checkpoint::open(Some(&resume), stamp).unwrap();
+        cp.save().unwrap();
+        dir.join(cp.name())
+    };
+    std::fs::write(&part, b"broken").unwrap();
+    let err = handle_command(
+        &session,
+        1,
+        download(),
+        &tx,
+        &notify,
+        &cancel,
+        Some(&resume),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("从头传输"));
+    assert_eq!(std::fs::read(&local).unwrap(), b"preserve");
+    std::fs::write(&part, &data[..4]).unwrap();
+    handle_command(
+        &session,
+        2,
+        download(),
+        &tx,
+        &notify,
+        &cancel,
+        Some(&resume),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&local).unwrap(), data);
+    assert!(!resume.path.exists());
+    assert!(matches!(
+        rx.try_recv().unwrap().event,
+        SftpEvent::Progress { done: 4, .. }
+    ));
+    let upload = || SftpCommand::Upload {
+        local: local.clone(),
+        remote_dir: "/dir".into(),
+        overwrite: true,
+    };
+    let tmp = {
+        let cp = Checkpoint::open(
+            Some(&resume),
+            Stamp::local(std::fs::metadata(&local).unwrap()),
+        )
+        .unwrap();
+        cp.save().unwrap();
+        format!("/dir/{}", cp.name())
+    };
+    server.files.lock().unwrap().insert(tmp, data[..5].to_vec());
+    handle_command(&session, 3, upload(), &tx, &notify, &cancel, Some(&resume))
+        .await
+        .unwrap();
+    assert_eq!(server.files.lock().unwrap()[TARGET], data);
+    assert!(!resume.path.exists());
+    let cp = Checkpoint::open(Some(&resume), stamp).unwrap();
+    cp.save().unwrap();
+    drop(cp);
+    server
+        .files
+        .lock()
+        .unwrap()
+        .insert(TARGET.into(), b"changed".to_vec());
+    assert!(handle_command(
+        &session,
+        4,
+        download(),
+        &tx,
+        &notify,
+        &cancel,
+        Some(&resume)
+    )
+    .await
+    .is_err());
+    resume.restart = true;
+    handle_command(
+        &session,
+        5,
+        download(),
+        &tx,
+        &notify,
+        &cancel,
+        Some(&resume),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&local).unwrap(), b"changed");
+    std::fs::remove_dir_all(dir).unwrap();
 }
