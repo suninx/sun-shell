@@ -2395,6 +2395,12 @@ impl SunApp {
         let local_entries = self.sftp_local_entries.clone();
         let local_selected = self.sftp_local_selected;
 
+        let session_id = self.sftp_session.as_ref().map(|s| s.id);
+        let can_edit = connected
+            && self
+                .sftp_session
+                .as_ref()
+                .is_some_and(|s| !s.panel.is_busy());
         let mut local_select: Option<usize> = None;
         let mut local_enter: Option<String> = None;
         let mut local_goto: Option<std::path::PathBuf> = None;
@@ -2528,9 +2534,40 @@ impl SunApp {
                                             kind_text,
                                             local_selected == Some(i),
                                         );
-                                        if resp.clicked() {
+                                        if resp.clicked() || resp.secondary_clicked() {
                                             local_select = Some(i);
                                         }
+                                        // 菜单与文件路径、会话和目标目录绑定，不跟随排序后的行号。
+                                        let menu = Id::unique((
+                                            "local_menu",
+                                            &local_dir,
+                                            &e.name,
+                                            e.is_dir,
+                                            session_id,
+                                            remote.as_ref().map(|r| &r.cwd),
+                                        ));
+                                        egui::Popup::context_menu(&resp).id(menu).show(|ui| {
+                                            if e.is_dir {
+                                                if ui.button("打开目录").clicked() {
+                                                    local_enter = Some(e.name.clone());
+                                                    ui.close();
+                                                }
+                                            } else if ui
+                                                .add_enabled(
+                                                    can_edit && !selecting_host,
+                                                    egui::Button::new("上传到远端"),
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(r) = &remote {
+                                                    upload_local = Some((
+                                                        local_dir.join(&e.name),
+                                                        r.cwd.clone(),
+                                                    ));
+                                                }
+                                                ui.close();
+                                            }
+                                        });
                                         if resp.double_clicked() {
                                             local_select = Some(i);
                                             if e.is_dir {
@@ -2994,10 +3031,49 @@ impl SunApp {
                                             kind_text,
                                             r.selected == Some(i),
                                         );
-                                        if resp.clicked() {
+                                        if resp.clicked() || resp.secondary_clicked() {
                                             remote_select = Some(i);
                                         }
-                                        if resp.double_clicked() {
+                                        let mut open = resp.double_clicked();
+                                        let menu = Id::unique((
+                                            "remote_menu",
+                                            session_id,
+                                            &r.cwd,
+                                            &e.name,
+                                            e.is_dir,
+                                            &local_dir,
+                                        ));
+                                        egui::Popup::context_menu(&resp).id(menu).show(|ui| {
+                                            ui.add_enabled_ui(can_edit, |ui| {
+                                                if ui
+                                                    .button(if e.is_dir {
+                                                        "打开目录"
+                                                    } else {
+                                                        "下载到本地"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    open = true;
+                                                    ui.close();
+                                                }
+                                                if ui.button("重命名").clicked() {
+                                                    rename = Some(i);
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                                if ui
+                                                    .button(
+                                                        RichText::new("删除…").color(Palette::RED),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    confirm_delete =
+                                                        Some(join_remote(&r.cwd, &e.name));
+                                                    ui.close();
+                                                }
+                                            });
+                                        });
+                                        if open {
                                             remote_select = Some(i);
                                             if e.is_dir {
                                                 remote_cmds.push(SftpCommand::List {
@@ -9071,6 +9147,58 @@ mod tests {
             if rows == term.rows() && cols == term.cols())
         );
         test_frame(&mut app);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn sftp_context_menu_uses_clicked_row_after_sort_and_confirms_delete() {
+        let mut app = test_app();
+        app.view = View::Sftp;
+        app.sftp_local_loaded = true;
+        app.sftp_selecting_host = false;
+        let (cmd_tx, mut rx) = mpsc::unbounded_channel();
+        let mut panel = SftpPanel::default();
+        for (name, is_dir) in [("z-file", false), ("a-dir", true)] {
+            panel.entries.push(sftp::RemoteEntry {
+                name: name.into(),
+                is_dir,
+                is_symlink: false,
+                size: 0,
+                modified: None,
+            });
+        }
+        panel.selected = Some(0);
+        app.sftp_session = Some(SftpSession {
+            id: Uuid::new_v4(),
+            profile: Profile::new("host", "host", "user"),
+            status: TabStatus::Connected,
+            host_key_warning: None,
+            ssh_cmd_tx: mpsc::unbounded_channel().0,
+            ssh_ev_rx: mpsc::unbounded_channel().1,
+            panel,
+            cmd_tx,
+            cmd_rx: None,
+            ev_tx: None,
+            ev_rx: mpsc::unbounded_channel().1,
+        });
+        test_frame(&mut app);
+        let shapes = render(&mut app, vec![]);
+        let mut right = click_at(text_rect(&shapes, "a-dir").unwrap().center());
+        for ev in &mut right {
+            if let egui::Event::PointerButton { button, .. } = ev {
+                *button = egui::PointerButton::Secondary;
+            }
+        }
+        render(&mut app, right);
+        test_frame(&mut app);
+        let shapes = render(&mut app, vec![]);
+        assert!(text_rect(&shapes, "打开目录").is_some());
+        assert!(text_rect(&shapes, "下载到本地").is_none());
+        render(
+            &mut app,
+            click_at(text_rect(&shapes, "删除…").unwrap().center()),
+        );
+        assert_eq!(app.sftp_confirm_delete.as_deref(), Some("/a-dir"));
         assert!(rx.try_recv().is_err());
     }
 
