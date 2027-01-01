@@ -131,6 +131,7 @@ struct SftpSession {
     ssh_ev_rx: UnboundedReceiver<SessionEvent>,
     panel: SftpPanel,
     transfers: transfers::Queue,
+    pending_drop: Option<(String, Vec<std::path::PathBuf>)>,
     cmd_tx: UnboundedSender<SftpRequest>,
     cmd_rx: Option<UnboundedReceiver<SftpRequest>>,
     ev_tx: Option<UnboundedSender<SftpResponse>>,
@@ -953,6 +954,7 @@ impl SunApp {
             host_key_warning: None,
             ssh_cmd_tx,
             ssh_ev_rx,
+            pending_drop: None,
             transfers: Default::default(),
             panel: SftpPanel::default(),
             cmd_tx,
@@ -2433,6 +2435,8 @@ impl SunApp {
         let total_w = ui.available_width();
         let total_h = ui.available_height();
         let pane_w = ((total_w - 1.0) / 2.0).floor();
+        let mut remote_rect = ui.available_rect_before_wrap();
+        remote_rect.min.x = remote_rect.max.x - pane_w;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -3172,6 +3176,8 @@ impl SunApp {
                 },
             );
         });
+
+        self.file_drop(ui, remote_rect);
 
         // ---------- 应用动作 ----------
         if let Some(k) = local_sort_click {
@@ -9157,6 +9163,7 @@ mod tests {
             ssh_cmd_tx: mpsc::unbounded_channel().0,
             ssh_ev_rx: mpsc::unbounded_channel().1,
             panel,
+            pending_drop: None,
             transfers: Default::default(),
             cmd_tx,
             cmd_rx: None,
@@ -9202,6 +9209,7 @@ mod tests {
             host_key_warning: None,
             ssh_cmd_tx: mpsc::unbounded_channel().0,
             ssh_ev_rx: mpsc::unbounded_channel().1,
+            pending_drop: None,
             transfers: Default::default(),
             panel: SftpPanel::default(),
             cmd_tx,

@@ -227,6 +227,125 @@ impl SftpSession {
     }
 }
 
+impl Queue {
+    fn drop_files(&mut self, paths: Vec<std::path::PathBuf>, dir: &str) -> usize {
+        let mut skipped = 0;
+        for local in paths {
+            if !local.symlink_metadata().is_ok_and(|m| m.is_file())
+                || local.file_name().and_then(|s| s.to_str()).is_none()
+            {
+                skipped += 1;
+                continue;
+            }
+            self.enqueue(SftpCommand::Upload {
+                local,
+                remote_dir: dir.into(),
+                overwrite: false,
+            });
+        }
+        skipped
+    }
+}
+
+impl SunApp {
+    pub(super) fn file_drop(&mut self, ui: &mut Ui, rect: Rect) {
+        let (hover, pos, paths) = ui.input_mut(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.pointer.hover_pos(),
+                std::mem::take(&mut i.raw.dropped_files)
+                    .into_iter()
+                    .map(|f| f.path().to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let inside = pos.is_some_and(|p| rect.contains(p));
+        let available = self.sftp_session.as_ref().filter(|s| {
+            !self.sftp_selecting_host && s.status == TabStatus::Connected && !s.panel.loading
+        });
+        let blocked = ui.ctx().memory(|m| m.top_modal_layer().is_some());
+        if hover && !blocked {
+            let hint = match available {
+                Some(s) if inside || pos.is_none() => format!(
+                    "释放以上传到 {}\n{}",
+                    s.profile.display_target(),
+                    s.panel.cwd
+                ),
+                Some(_) => "拖到右侧远端窗格上传".into(),
+                None => "请先连接 SFTP 并等候目录加载".into(),
+            };
+            let paint = ui.painter_at(rect);
+            paint.rect_filled(rect, 8., Palette::BG_PANEL.gamma_multiply(0.92));
+            paint.rect_stroke(
+                rect.shrink(3.),
+                8.,
+                Stroke::new(2., Palette::CYAN),
+                StrokeKind::Inside,
+            );
+            paint.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                hint,
+                FontId::proportional(16.),
+                Palette::TEXT,
+            );
+        }
+        let dropped_inside = !paths.is_empty() && !blocked && inside;
+        if !paths.is_empty() && !blocked {
+            if available.is_none() {
+                self.toast("请先连接 SFTP 并等候目录加载", true);
+                return;
+            }
+            if !inside && pos.is_some() {
+                self.toast("请拖到右侧远端窗格上传", true);
+                return;
+            }
+            if let Some(sess) = &mut self.sftp_session {
+                sess.pending_drop = Some((sess.panel.cwd.clone(), paths));
+            }
+        }
+        let Some(sess) = self.sftp_session.as_mut() else {
+            return;
+        };
+        let Some((dir, paths)) = sess.pending_drop.take() else {
+            return;
+        };
+        if self.sftp_selecting_host
+            || sess.status != TabStatus::Connected
+            || sess.panel.cwd != dir
+            || sess.panel.loading
+        {
+            self.toast("目标已变化，已取消上传", true);
+            return;
+        }
+        // 部分系统在拖放时不提供鼠标位置，此时先确认实际目标。
+        if !dropped_inside {
+            let mut yes = false;
+            let mut no = false;
+            let modal = egui::Modal::new(Id::unique(("drop", sess.id))).show(ui.ctx(), |ui| {
+                ui.heading(format!("上传 {} 个文件？", paths.len()));
+                ui.label(format!("{} · {}", sess.profile.display_target(), dir));
+                ui.horizontal(|ui| {
+                    no = ui.button("取消").clicked();
+                    yes = ui.button("加入队列").clicked();
+                });
+            });
+            if no || modal.should_close() {
+                return;
+            }
+            if !yes {
+                sess.pending_drop = Some((dir, paths));
+                return;
+            }
+        }
+        let skipped = sess.transfers.drop_files(paths, &dir);
+        if skipped > 0 {
+            self.toast(format!("已跳过 {skipped} 个目录、链接或无效文件"), true);
+        }
+        ui.request_repaint();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +360,7 @@ mod tests {
                 ssh_cmd_tx: mpsc::unbounded_channel().0,
                 ssh_ev_rx: mpsc::unbounded_channel().1,
                 panel: Default::default(),
+                pending_drop: None,
                 transfers: Default::default(),
                 cmd_tx,
                 cmd_rx: None,
@@ -250,6 +370,27 @@ mod tests {
             rx,
         )
     }
+    #[test]
+    fn drop_queues_only_regular_files_without_implicit_overwrite() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let first = dir.join("example");
+        std::fs::write(&first, b"example").unwrap();
+        let mut q = Queue::default();
+        assert_eq!(
+            q.drop_files(
+                vec![first.clone(), dir.clone(), dir.join("missing")],
+                "/chosen"
+            ),
+            2
+        );
+        assert_eq!(q.0.len(), 1);
+        assert!(
+            matches!(&q.0[0].cmd,SftpCommand::Upload{local,remote_dir,overwrite:false} if local==&first && remote_dir=="/chosen")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn queue_is_serial_cancellable_and_never_moves_to_a_new_session() {
         let ctx = egui::Context::default();
