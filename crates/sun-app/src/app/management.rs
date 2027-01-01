@@ -225,6 +225,31 @@ mod tests {
     const SIZES: [Vec2; 2] = [Vec2::new(980., 640.), Vec2::new(1280., 820.)];
 
     #[test]
+    fn empty_state_actions_open_hosts_and_snippet_editor() {
+        let mut app = test_app();
+        app.view = View::PortForwarding;
+        let shapes = render(&mut app, vec![]);
+        render(
+            &mut app,
+            click_at(text_rect(&shapes, "前往主机").unwrap().center()),
+        );
+        assert!(app.view == View::Hosts);
+        app.view = View::Snippets;
+        let shapes = render(&mut app, vec![]);
+        render(
+            &mut app,
+            click_at(text_rect(&shapes, "新建片段").unwrap().center()),
+        );
+        let shapes = render(&mut app, vec![]);
+        assert!(text_rect(&shapes, "保存片段").is_some());
+        render(
+            &mut app,
+            click_at(text_rect(&shapes, "取消").unwrap().center()),
+        );
+        assert!(text_rect(&render(&mut app, vec![]), "还没有代码片段").is_some());
+    }
+
+    #[test]
     fn key_grid_preserves_the_fingerprint_and_link_menu_for_long_names() {
         let mut app = test_app();
         app.view = View::Keychain;
