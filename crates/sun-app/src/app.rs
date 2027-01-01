@@ -42,6 +42,7 @@ use crate::theme::{self, Palette, TERM_THEMES};
 mod approvals;
 mod diagnostics;
 mod jobs;
+mod keys;
 mod logs;
 mod pairing;
 mod policy;
@@ -492,7 +493,7 @@ pub struct SunApp {
     known_hosts_cache: Option<std::io::Result<ssh::hosts::HostFile>>,
     host_search: String,
     host_remove: Option<usize>,
-    keychain_cache: Option<Vec<(String, u64)>>,
+    keys: keys::KeyPage,
     sftp_local_dir: std::path::PathBuf,
     sftp_local_entries: Vec<LocalEntry>,
     sftp_local_selected: Option<usize>,
@@ -598,6 +599,16 @@ fn dispatch_sftp_session(sess: &mut SftpSession, cmd: SftpCommand) -> Result<(),
         sess.panel.fail_command(req_id, is_listing, error.clone());
     }
     result
+}
+
+fn needs_credential(p: &Profile) -> bool {
+    match &p.auth {
+        AuthMethod::Password => p.password.as_deref().is_none_or(str::is_empty),
+        AuthMethod::PrivateKey {
+            key_path,
+            passphrase,
+        } => passphrase.is_none() && ssh::keys::needs_passphrase(key_path),
+    }
 }
 
 fn build_session_params(profile: &Profile) -> SessionParams {
@@ -856,7 +867,7 @@ impl SunApp {
             known_hosts_cache: None,
             host_search: String::new(),
             host_remove: None,
-            keychain_cache: None,
+            keys: keys::KeyPage::default(),
             sftp_local_dir: dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
             sftp_local_entries: Vec::new(),
             sftp_local_selected: None,
@@ -913,13 +924,7 @@ impl SunApp {
         // 发起新连接时收起之前遗留的密码输入框。
         self.password_prompt = None;
         // 密码认证但内存中没有密码（未保存或密钥不匹配无法解密）→ 弹窗询问。
-        if matches!(profile.auth, AuthMethod::Password)
-            && profile
-                .password
-                .as_deref()
-                .map(|p| p.is_empty())
-                .unwrap_or(true)
-        {
+        if needs_credential(&profile) {
             self.password_prompt = Some(PasswordPrompt {
                 profile,
                 target: PasswordPromptTarget::Terminal,
@@ -977,13 +982,7 @@ impl SunApp {
     /// 在 SFTP 视图中手动选择主机并建立独立 SFTP 会话。
     fn connect_sftp_profile(&mut self, profile: Profile) -> Uuid {
         self.password_prompt = None;
-        if matches!(profile.auth, AuthMethod::Password)
-            && profile
-                .password
-                .as_deref()
-                .map(|p| p.is_empty())
-                .unwrap_or(true)
-        {
+        if needs_credential(&profile) {
             self.password_prompt = Some(PasswordPrompt {
                 profile,
                 target: PasswordPromptTarget::Sftp,
@@ -1564,7 +1563,7 @@ impl SunApp {
                 self.view = view;
                 match view {
                     View::KnownHosts => self.known_hosts_cache = None,
-                    View::Keychain => self.keychain_cache = None,
+                    View::Keychain => self.keys.cache = None,
                     View::Mcp => self.mcp_client_statuses = None,
                     _ => {}
                 }
@@ -3475,163 +3474,6 @@ impl SunApp {
         }
     }
 
-    fn keychain_page(&mut self, ui: &mut Ui) {
-        if self.keychain_cache.is_none() {
-            self.keychain_cache = Some(load_ssh_keys());
-        }
-        let entries = self.keychain_cache.clone().unwrap_or_default();
-        let ssh_dir = dirs::home_dir()
-            .map(|h| h.join(".ssh").display().to_string())
-            .unwrap_or_else(|| "~/.ssh".into());
-        let mut refresh = false;
-
-        Frame::new()
-            .fill(Palette::BG_SIDEBAR)
-            .inner_margin(Margin::symmetric(16, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if small_button(ui, "刷新", true).clicked() {
-                        refresh = true;
-                    }
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("{} 个文件", entries.len()))
-                            .size(12.0)
-                            .color(Palette::TEXT_SUB),
-                    );
-                });
-            });
-
-        Frame::new()
-            .inner_margin(Margin::symmetric(16, 0))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("keychain_list")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        ui.add_space(14.0);
-                        ui.label(theme::semibold("密钥", 13.0, Palette::TEXT));
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{ssh_dir} 下的密钥文件 · 新建主机时可直接填写路径"
-                            ))
-                            .size(11.5)
-                            .color(Palette::TEXT_SUB),
-                        );
-                        ui.add_space(10.0);
-                        if entries.is_empty() {
-                            ui.add_space(60.0);
-                            ui.vertical_centered(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-                                ui.painter().rect_filled(rect, 14.0, Palette::BG_CARD);
-                                icons::key(ui.painter(), rect.shrink(16.0), Palette::TEXT_SUB);
-                                ui.add_space(14.0);
-                                ui.label(theme::semibold(
-                                    "~/.ssh 下还没有密钥文件",
-                                    15.0,
-                                    Palette::TEXT,
-                                ));
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(
-                                        "可以用 ssh-keygen 生成，或在新建主机时选择私钥认证",
-                                    )
-                                    .size(12.0)
-                                    .color(Palette::TEXT_SUB),
-                                );
-                            });
-                            return;
-                        }
-                        let gap = 12.0;
-                        let avail = ui.available_width();
-                        let cols = (((avail + gap) / (340.0 + gap)).floor() as usize).clamp(1, 4);
-                        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32)
-                            .floor()
-                            .max(220.0);
-                        for chunk in entries.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for (name, size) in chunk {
-                                    let is_pub = name.ends_with(".pub");
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(card_w, 60.0),
-                                        Sense::click(),
-                                    );
-                                    let t = theme::anim(
-                                        ui,
-                                        ("key_card", name.as_str()),
-                                        resp.hovered(),
-                                    );
-                                    let painter = ui.painter_at(rect);
-                                    painter.rect_filled(
-                                        rect,
-                                        8.0,
-                                        theme::lerp_color(
-                                            Palette::BG_CARD,
-                                            Palette::BG_CARD_HOVER,
-                                            t,
-                                        ),
-                                    );
-                                    let tile = Rect::from_min_size(
-                                        Pos2::new(rect.min.x + 14.0, rect.center().y - 16.0),
-                                        Vec2::splat(32.0),
-                                    );
-                                    painter.rect_filled(
-                                        tile,
-                                        8.0,
-                                        if is_pub {
-                                            Color32::from_rgb(0x3B, 0x41, 0x58)
-                                        } else {
-                                            Palette::ACCENT
-                                        },
-                                    );
-                                    icons::key(
-                                        &painter,
-                                        tile.shrink(8.0),
-                                        if is_pub {
-                                            Palette::TEXT_DIM
-                                        } else {
-                                            Color32::WHITE
-                                        },
-                                    );
-                                    let text_x = tile.max.x + 12.0;
-                                    let max_chars = (((rect.max.x - text_x - 12.0) / 13.0).floor()
-                                        as usize)
-                                        .max(5);
-                                    painter.text(
-                                        Pos2::new(text_x, rect.center().y - 9.0),
-                                        Align2::LEFT_CENTER,
-                                        elide(name, max_chars),
-                                        theme::font_semibold(13.0),
-                                        Palette::TEXT,
-                                    );
-                                    painter.text(
-                                        Pos2::new(text_x, rect.center().y + 9.0),
-                                        Align2::LEFT_CENTER,
-                                        format!(
-                                            "{} · {}",
-                                            if is_pub { "公钥" } else { "私钥" },
-                                            crate::sftp_panel::format_size(*size)
-                                        ),
-                                        theme::font_medium(11.5),
-                                        Palette::TEXT_SUB,
-                                    );
-                                    let _ = resp;
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                        ui.add_space(8.0);
-                    });
-            });
-        if refresh {
-            self.keychain_cache = None;
-        }
-    }
-
     fn mcp_page(&mut self, ui: &mut Ui) {
         if self.mcp_client_statuses.is_none() {
             let statuses = MCP_CLIENTS
@@ -5147,7 +4989,10 @@ impl SunApp {
                 PasswordDecision::Cancel => {}
                 PasswordDecision::Submit(password) => {
                     let mut profile = prompt.profile.clone();
-                    profile.password = Some(password);
+                    match &mut profile.auth {
+                        AuthMethod::PrivateKey { passphrase, .. } => *passphrase = Some(password),
+                        AuthMethod::Password => profile.password = Some(password),
+                    }
                     if let Err(e) = self.store.upsert_and_save(profile.clone()) {
                         prompt.error = Some(format!("保存凭据失败：{e:#}"));
                         self.password_prompt = Some(prompt);
@@ -7179,34 +7024,6 @@ fn known_hosts_file_path() -> std::path::PathBuf {
         .unwrap_or_else(known_hosts_path)
 }
 
-/// 列出 ~/.ssh 下的密钥文件：(文件名, 大小)。
-fn load_ssh_keys() -> Vec<(String, u64)> {
-    let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")) else {
-        return Vec::new();
-    };
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        if matches!(
-            name.as_str(),
-            "known_hosts" | "known_hosts.old" | "config" | "authorized_keys" | "authorized_keys2"
-        ) || name.ends_with(".old")
-        {
-            continue;
-        }
-        out.push((name, meta.len()));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
 /// 窗格标题栏的小图标按钮。
 fn pane_icon_button(ui: &mut Ui, icon: fn(&Painter, Rect, Color32), tooltip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
@@ -7549,6 +7366,11 @@ enum PasswordDecision {
 
 /// 密码输入弹窗：凭据不落盘，连接前若内存中没有密码则在此输入（仅保留在内存中）。
 fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordDecision {
+    let credential = if matches!(prompt.profile.auth, AuthMethod::PrivateKey { .. }) {
+        "私钥口令"
+    } else {
+        "密码"
+    };
     let mut decision = PasswordDecision::None;
     let modal = egui::Modal::new(Id::unique("password_modal")).show(ctx, |ui| {
         ui.set_width(400.0);
@@ -7556,12 +7378,16 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
             icons::lock(ui.painter(), rect.shrink(5.0), Palette::ACCENT_HOVER);
             ui.add_space(4.0);
-            ui.label(theme::semibold("输入密码", 16.5, Palette::TEXT));
+            ui.label(theme::semibold(
+                format!("输入{credential}"),
+                16.5,
+                Palette::TEXT,
+            ));
         });
         ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
-                "{}（{}）需要密码认证。",
+                "{}（{}）需要{credential}。",
                 prompt.profile.name,
                 prompt.profile.display_target()
             ))
@@ -7588,7 +7414,9 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
                                 .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
                                 .align(Align2::LEFT_CENTER)
                                 .password(true)
-                                .hint_text(RichText::new("密码").font(FontId::proportional(13.0)))
+                                .hint_text(
+                                    RichText::new(credential).font(FontId::proportional(13.0)),
+                                )
                                 .font(FontId::proportional(13.0))
                                 .text_color(Palette::TEXT)
                                 .desired_width(f32::INFINITY),
@@ -7646,7 +7474,7 @@ fn password_modal(ctx: &egui::Context, prompt: &mut PasswordPrompt) -> PasswordD
                 action_button(ui, "连接", 88.0, 34.0, ActionKind::Primary).clicked() || enter;
             if submit {
                 if prompt.input.is_empty() {
-                    prompt.error = Some("请输入密码".into());
+                    prompt.error = Some(format!("请输入{credential}"));
                 } else {
                     decision = PasswordDecision::Submit(prompt.input.clone());
                 }

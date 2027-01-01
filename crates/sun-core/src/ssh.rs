@@ -98,6 +98,7 @@ pub fn persist_known_host_key(
 pub type ClientHandle = Handle<ClientHandler>;
 
 pub mod hosts;
+pub mod keys;
 
 /// 客户端回调处理器：负责主机密钥校验。
 pub struct ClientHandler {
