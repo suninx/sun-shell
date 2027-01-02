@@ -14,6 +14,18 @@ mod theme;
 
 use eframe::egui;
 
+fn brand_icon() -> egui::IconData {
+    let image = image::load_from_memory(include_bytes!("../assets/sun-shell-icon.png"))
+        .expect("加载 Sun Shell 图标失败")
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    }
+}
+
 fn main() -> eframe::Result {
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
@@ -30,6 +42,7 @@ fn main() -> eframe::Result {
             .with_title_shown(false)
             .with_movable_by_background(false);
     }
+    viewport = viewport.with_icon(brand_icon());
 
     let options = eframe::NativeOptions {
         viewport,

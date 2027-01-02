@@ -1970,8 +1970,8 @@ impl SunApp {
                                     ui.painter(),
                                     rect.center(),
                                     17.0,
-                                    colors.amber,
-                                    colors.amber.gamma_multiply(0.85),
+                                    theme::SUN_YELLOW,
+                                    theme::SUN_ORANGE,
                                 );
                                 ui.add_space(12.0);
                                 ui.label(theme::semibold("还没有保存的主机", 16.0, colors.text));

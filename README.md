@@ -108,6 +108,8 @@ cargo test --workspace --locked
 
 Release 构建默认在 `target/release/` 下生成桌面程序 `sun-shell` 和 stdio 桥接程序 `sun-shell-mcp`，Windows 下均带 `.exe` 后缀。在仓库根目录运行 `cargo run --release --locked -p sun-mcp -- tools` 可查看工具清单。
 
+在 macOS 上需要带应用图标的 `.app` 包时，运行 `scripts/package-macos.sh`。脚本会把同一套太阳标识写入 Dock、菜单和原生「关于」窗口。
+
 | 模块 | 职责 |
 | --- | --- |
 | [sun-app](crates/sun-app) | 基于 egui / eframe 的桌面界面、终端渲染、多窗口和传输队列 |

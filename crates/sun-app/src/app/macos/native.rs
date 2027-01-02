@@ -8,7 +8,7 @@ use objc2_app_kit::{
     NSApplication, NSEventModifierFlags as Flags, NSImage, NSMenu, NSMenuItem,
     NSMenuItemValidation, NSWindow,
 };
-use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSString};
 use std::cell::{Cell, RefCell};
 
 /// 只在用户选择粘贴且焦点核对通过后读取纯文本，校验菜单时不访问剪贴板。
@@ -267,6 +267,7 @@ impl Menu {
         // Sun Shell 自行管理会话标签，系统合并窗口会额外产生一套无关的标签操作。
         NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
         let app = NSApplication::sharedApplication(mtm);
+        install_brand_icon(&app);
         let bar = NSMenu::new(mtm);
         let mut items = Vec::new();
         let mut commands = Vec::new();
@@ -366,6 +367,32 @@ impl Menu {
 
     pub(super) fn take(&self) -> Vec<(Command, Focus)> {
         self.target.ivars().pending.take()
+    }
+}
+
+/// 让 Dock、菜单栏和 macOS 原生“关于”窗口使用与界面一致的太阳标识。
+fn install_brand_icon(app: &NSApplication) {
+    use objc2::AnyThread as _;
+
+    const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../assets/sun-shell-icon.png");
+    let data = unsafe {
+        NSData::dataWithBytes_length(BRAND_ICON_PNG.as_ptr().cast(), BRAND_ICON_PNG.len())
+    };
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        image.setTemplate(false);
+        // SAFETY: 传入的是刚创建且仍由当前作用域持有的 NSImage，AppKit 会保留它。
+        unsafe { app.setApplicationIconImage(Some(&image)) };
+        return;
+    }
+    if objc2::available!(macos = 11.0) {
+        if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("sun.max.fill"),
+            Some(&NSString::from_str("Sun Shell")),
+        ) {
+            image.setTemplate(false);
+            // SAFETY: 传入的是刚创建且仍由当前作用域持有的 NSImage，AppKit 会保留它。
+            unsafe { app.setApplicationIconImage(Some(&image)) };
+        }
     }
 }
 
