@@ -10,7 +10,6 @@ name = "sun-shell"
 path = "src/main.rs"
 
 [dependencies]
-betamax-fonts = "0.7.1"
 skrifa = "0.49"
 sun-core = { path = "../sun-core" }
 anyhow.workspace = true

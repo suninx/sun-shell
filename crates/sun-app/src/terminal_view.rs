@@ -79,13 +79,12 @@ impl TerminalView {
         connected: bool,
         allow_input: bool,
         font_size: &mut f32,
-        ligatures: bool,
         theme: &TermTheme,
     ) -> bool {
         let mut sent = false;
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
 
-        let font_id = theme::terminal_font(*font_size, ligatures);
+        let font_id = theme::terminal_font(*font_size);
         let (cell_w, cell_h) = ui
             .ctx()
             .fonts_mut(|f| (f.glyph_width(&font_id, 'M'), f.row_height(&font_id)));
@@ -341,7 +340,7 @@ impl TerminalView {
                     Pos2::new(origin.x + run.start as f32 * cell_w, y),
                     Vec2::new(cell_w * run.columns as f32, cell_h),
                 );
-                run.paint(&painter, rect, &font_id, ligatures);
+                run.paint(&painter, rect, &font_id);
             }
         }
 
@@ -435,13 +434,13 @@ struct TextRun {
 }
 
 impl TextRun {
-    fn paint(self, painter: &Painter, rect: Rect, font: &FontId, ligatures: bool) {
+    fn paint(self, painter: &Painter, rect: Rect, font: &FontId) {
         let color = self.style.fg;
         if !self.text.trim().is_empty() {
             let mut format = TextFormat::simple(font.clone(), color);
             format.line_height = Some(rect.height());
             if self.style.italic {
-                let italic = theme::terminal_italic(font.size, ligatures);
+                let italic = theme::terminal_italic(font.size);
                 let available = painter.ctx().fonts_mut(|fonts| {
                     fonts.definitions().families.contains_key(&italic.family)
                         && fonts.has_glyphs(&italic, &self.text)
@@ -461,10 +460,10 @@ impl TextRun {
                 // 给倾斜后的全角字形留出侧边空间。
                 format.font_id.size /= theme::TERMINAL_CJK_SCALE;
             }
-            let job = if ligatures || !self.joinable || self.columns == 1 {
+            let job = if !self.joinable || self.columns == 1 {
                 LayoutJob::simple_format(self.text, format)
             } else {
-                // egui 只在同一 section 内塑形。关闭连字仍批量绘制整段 ASCII。
+                // 每个终端单元单独塑形，避免符号跨单元触发编程连字。
                 let sections = (0..self.text.len())
                     .map(|i| LayoutSection::new(ByteIndex(i)..ByteIndex(i + 1), format.clone()))
                     .collect();
@@ -650,7 +649,6 @@ mod tests {
         ctx: &egui::Context,
         view: &mut TerminalView,
         term: &mut Terminal,
-        ligatures: bool,
         events: Vec<Event>,
     ) -> egui::FullOutput {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -661,16 +659,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                view.show(
-                    ui,
-                    term,
-                    &tx,
-                    true,
-                    true,
-                    &mut 14.0,
-                    ligatures,
-                    &theme::TERM_THEMES[0],
-                );
+                view.show(ui, term, &tx, true, true, &mut 14.0, &theme::TERM_THEMES[0]);
             },
         );
         output.textures_delta.clear();
@@ -689,35 +678,27 @@ mod tests {
     }
 
     #[test]
-    fn ligature_shapes_two_columns_and_splits_at_cursor() {
+    fn ascii_shapes_stay_in_separate_terminal_cells() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut term = Terminal::new(3, 20);
         let mut view = TerminalView::default();
         term.process(b"->");
-        let off = frame(&ctx, &mut view, &mut term, false, vec![]);
-        assert_eq!(texts(&off)[0].galley.job.sections.len(), 2);
-
-        let on = frame(&ctx, &mut view, &mut term, true, vec![]);
-        let arrow = texts(&on)[0];
+        let output = frame(&ctx, &mut view, &mut term, vec![]);
+        let arrow = texts(&output)[0];
         assert_eq!(arrow.galley.text(), "->");
-        assert_eq!(arrow.galley.job.sections.len(), 1);
-        let w = ctx.fonts_mut(|fonts| fonts.glyph_width(&theme::terminal_font(14.0, true), 'M'));
+        assert_eq!(arrow.galley.job.sections.len(), 2);
+        let w = ctx.fonts_mut(|fonts| fonts.glyph_width(&theme::terminal_font(14.0), 'M'));
         assert!((arrow.galley.size().x - 2.0 * w).abs() < 0.1);
         assert_eq!(term.screen().cursor_position(), (0, 2));
 
         term.process(b"\x1b[D");
-        let split = frame(&ctx, &mut view, &mut term, true, vec![]);
+        let split = frame(&ctx, &mut view, &mut term, vec![]);
         let parts = texts(&split);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].galley.text(), "-");
         assert_eq!(parts[1].galley.text(), ">");
         assert!((parts[1].pos.x - arrow.pos.x - w).abs() < 0.1);
-        // 同一字体的实际光栅字形发生改变，排除仅合并绘制调用的情况。
-        assert!(parts
-            .iter()
-            .zip(&arrow.galley.rows[0].glyphs)
-            .any(|(part, glyph)| part.galley.rows[0].glyphs[0].uv_rect.size != glyph.uv_rect.size));
         assert_eq!(term.screen().contents(), "->");
     }
 
@@ -728,9 +709,9 @@ mod tests {
         let mut term = Terminal::new(3, 20);
         let mut view = TerminalView::default();
         term.process("中->x".as_bytes());
-        let first = frame(&ctx, &mut view, &mut term, true, vec![]);
+        let first = frame(&ctx, &mut view, &mut term, vec![]);
         let arrow = texts(&first)[1];
-        let w = ctx.fonts_mut(|fonts| fonts.glyph_width(&theme::terminal_font(14.0, true), 'M'));
+        let w = ctx.fonts_mut(|fonts| fonts.glyph_width(&theme::terminal_font(14.0), 'M'));
         let pos = |col: f32| arrow.pos + Vec2::new(w * (col + 0.5), 6.);
         let button = |pressed, pos| Event::PointerButton {
             pos,
@@ -738,7 +719,7 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         };
-        let mut drag = |events| frame(&ctx, &mut view, &mut term, true, events);
+        let mut drag = |events| frame(&ctx, &mut view, &mut term, events);
         drag(vec![Event::PointerMoved(pos(1.)), button(true, pos(1.))]);
         drag(vec![Event::PointerMoved(pos(-1.))]);
         drag(vec![Event::PointerMoved(pos(0.))]);
@@ -752,7 +733,7 @@ mod tests {
             .any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s=="->")));
         view.selection = Some(Selection::from_drag(term.screen(), (0, 1), (0, 2)));
         assert_eq!(view.selection_text(&term).as_deref(), Some("中-"));
-        let partial = frame(&ctx, &mut view, &mut term, true, vec![]);
+        let partial = frame(&ctx, &mut view, &mut term, vec![]);
         assert_eq!(texts(&partial)[1].galley.text(), "-");
         assert_eq!(texts(&partial)[2].galley.text(), ">x");
     }
@@ -767,14 +748,14 @@ mod tests {
             ..Default::default()
         };
         term.process("A\x1b[3;4mf->中e\u{301}\x1b[23mB\x1b[24mC\x1b[1;5H".as_bytes());
-        let output = frame(&ctx, &mut view, &mut term, true, vec![]);
+        let output = frame(&ctx, &mut view, &mut term, vec![]);
         let parts = texts(&output);
         assert_eq!(
             parts.iter().map(|t| t.galley.text()).collect::<Vec<_>>(),
             ["A", "f->", "中", "e\u{301}", "B", "C"]
         );
-        let regular = theme::terminal_font(14., true);
-        let italic = theme::terminal_italic(14., true);
+        let regular = theme::terminal_font(14.);
+        let italic = theme::terminal_italic(14.);
         let (w, h) = ctx.fonts_mut(|f| (f.glyph_width(&regular, 'M'), f.row_height(&regular)));
         let format = |i: usize| &parts[i].galley.job.sections[0].format;
         assert_eq!(format(0).font_id, regular);
@@ -818,7 +799,7 @@ mod tests {
         let mut term = Terminal::new(3, 20);
         let mut view = TerminalView::default();
         term.process(b"R\x1b[3mfi\x1b[23mR\x1b[3mI\x1b[0mR");
-        let output = frame(&ctx, &mut view, &mut term, false, vec![]);
+        let output = frame(&ctx, &mut view, &mut term, vec![]);
         let parts = texts(&output);
         assert_eq!(parts.len(), 5);
         for (part, expected) in parts.iter().zip([false, true, false, true, false]) {

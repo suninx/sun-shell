@@ -507,7 +507,6 @@ pub struct SunApp {
     app_theme: AppTheme,
     terminal_theme: usize,
     terminal_font_size: f32,
-    terminal_ligatures: bool,
     terminal_settings_open: bool,
     settings: Option<settings::Page>,
     split: Option<split::Split>,
@@ -830,6 +829,19 @@ fn build_profile_from_args(existing: Option<Profile>, args: &Value) -> Result<Pr
 }
 
 impl SunApp {
+    fn software_palette(&self) -> theme::Palette {
+        *self.app_theme.palette()
+    }
+
+    fn active_palette(&self) -> theme::Palette {
+        if self.view == View::Terminal {
+            let index = self.terminal_theme.min(TERM_THEMES.len() - 1);
+            TERM_THEMES[index].ui_palette()
+        } else {
+            self.software_palette()
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::with_store(
             cc.egui_ctx.clone(),
@@ -924,9 +936,8 @@ impl SunApp {
             view: View::Hosts,
             host_group_filter: None,
             app_theme: AppTheme::default(),
-            terminal_theme: 0,
+            terminal_theme: theme::DEFAULT_TERMINAL_THEME,
             terminal_font_size: 14.0,
-            terminal_ligatures: false,
             terminal_settings_open: false,
             settings: None,
             split: None,
@@ -2220,7 +2231,6 @@ impl SunApp {
                         connected,
                         allow_input && !tab.just_reconnected,
                         font_size,
-                        self.terminal_ligatures,
                         theme,
                     ) && tab.access == Access::Open
                         && (mcp_active || tab.mcp_brave || tab.mcp_last_client.is_some())
@@ -2343,24 +2353,9 @@ impl SunApp {
                 }
             });
         });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.terminal_ligatures, "编程连字")
-                .on_hover_text("使用 JetBrains Mono 合并 ->、=> 等符号，复制时保留原字符。");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("字体许可", |ui| {
-                    ui.set_width(450.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
-                        .show(ui, |ui| {
-                            ui.add(egui::Label::new(theme::FONT_LICENSE).wrap());
-                        });
-                });
-            });
-        });
     }
 
-    /// 终端外观抽屉：字号、连字和主题列表。
+    /// 终端外观抽屉：字号和主题列表。
     fn terminal_settings_ui(&mut self, ui: &mut Ui) {
         let colors = theme::palette(ui.ctx());
         // 标题
@@ -2400,7 +2395,21 @@ impl SunApp {
             .id_salt("theme_list")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                for (i, t) in TERM_THEMES.iter().enumerate() {
+                let mut category = None;
+                for &i in &theme::TERM_THEME_ORDER {
+                    let t = &TERM_THEMES[i];
+                    if category != Some(t.category) {
+                        if category.is_some() {
+                            ui.add_space(6.0);
+                        }
+                        ui.label(
+                            RichText::new(t.category)
+                                .size(11.5)
+                                .color(colors.text_faint),
+                        );
+                        ui.add_space(3.0);
+                        category = Some(t.category);
+                    }
                     let selected = self.terminal_theme == i;
                     let (rect, resp) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
@@ -5423,9 +5432,6 @@ impl SunApp {
                 if let Some(size) = args.get("font_size").and_then(|v| v.as_f64()) {
                     self.terminal_font_size = (size as f32).clamp(9.0, 28.0);
                 }
-                if let Some(enabled) = args.get("ligatures").and_then(|v| v.as_bool()) {
-                    self.terminal_ligatures = enabled;
-                }
                 if let Some(g) = args.get("group_filter") {
                     self.host_group_filter =
                         g.as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
@@ -5459,7 +5465,6 @@ impl SunApp {
                     "settings_open": self.terminal_settings_open,
                     "theme": TERM_THEMES[self.terminal_theme.min(TERM_THEMES.len() - 1)].name,
                     "font_size": self.terminal_font_size,
-                    "ligatures": self.terminal_ligatures,
                     "group_filter": self.host_group_filter,
                 }))
             }
@@ -6319,7 +6324,10 @@ impl eframe::App for SunApp {
             self.lock_app();
         }
         if self.screen_lock.visible() {
-            theme::LOCK_SCREEN.apply(ui);
+            // 锁屏是应用级保护界面，始终跟随软件主题。终端页的调色板只作用于
+            // 终端页本身，不能把锁屏切换成终端配色。
+            let colors = self.software_palette();
+            colors.apply(ui);
             self.desktop_windows(&ctx);
             self.pump_control(&ctx);
             self.pump_waits();
@@ -6331,9 +6339,15 @@ impl eframe::App for SunApp {
         if ctx.input_mut(|i| i.consume_key(mods, egui::Key::S)) {
             self.request_shot(None);
         }
-        let colors = self.app_theme.palette();
+        let terminal_page = self.view == View::Terminal;
+        let colors = self.active_palette();
         colors.apply(ui);
-        theme::background(ui, self.app_theme);
+        if terminal_page {
+            let terminal_theme_index = self.terminal_theme.min(TERM_THEMES.len() - 1);
+            theme::terminal_background(ui, &TERM_THEMES[terminal_theme_index]);
+        } else {
+            theme::background(ui, self.app_theme);
+        }
         let top_resp = egui::Panel::top("topbar")
             .exact_size(TOP_BAR_H)
             .show_separator_line(false)
@@ -8549,7 +8563,6 @@ mod tests {
         );
         app.terminal_theme = 4;
         app.terminal_font_size = 16.;
-        app.terminal_ligatures = true;
         app.tabs[0].term.process(b"hello");
         test_frame(&mut app);
         let initial = text_rect(&render(&mut app, vec![]), "hello").unwrap();
@@ -8559,7 +8572,6 @@ mod tests {
             assert_eq!(app.tabs[app.active.unwrap()].id, id);
             assert_eq!(app.terminal_theme, 4);
             assert_eq!(app.terminal_font_size, 16.);
-            assert!(app.terminal_ligatures);
             assert_eq!(text_rect(&shapes, "hello"), Some(initial));
             assert!(shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Rect(r) if r.fill == TERM_THEMES[4].bg && r.rect.height() > 500.
@@ -8568,7 +8580,33 @@ mod tests {
     }
 
     #[test]
-    fn terminal_settings_toggle_ligatures_on_the_active_tab() {
+    fn terminal_page_uses_terminal_ui_colors_and_other_pages_restore_app_theme() {
+        let mut app = test_app();
+        app.attach_tab(
+            Profile::new("demo", "localhost", "u"),
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().1,
+        );
+        app.terminal_theme = 12;
+        app.view = View::Terminal;
+        test_frame(&mut app);
+        assert_eq!(
+            theme::palette(&app.ctx),
+            TERM_THEMES[12].ui_palette(),
+            "terminal page should use the selected terminal palette"
+        );
+
+        app.view = View::Hosts;
+        test_frame(&mut app);
+        assert_eq!(
+            theme::palette(&app.ctx),
+            *app.app_theme.palette(),
+            "non-terminal pages should restore the software theme"
+        );
+    }
+
+    #[test]
+    fn terminal_settings_keep_ascii_cells_separate_and_hide_removed_controls() {
         let mut app = test_app();
         app.attach_tab(
             Profile::new("demo", "localhost", "u"),
@@ -8578,21 +8616,14 @@ mod tests {
         app.terminal_settings_open = true;
         app.tabs[0].term.process(b"=>");
         test_frame(&mut app);
-        let mut shapes = render(&mut app, vec![]);
-        assert!(!app.terminal_ligatures);
-        for enabled in [true, false] {
-            let pos = text_rect(&shapes, "编程连字").unwrap().center();
-            shapes = render(&mut app, click_at(pos));
-            assert_eq!(app.terminal_ligatures, enabled);
-            assert!(shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::Text(t) if t.galley.text() == "=>"
-                    && t.galley.job.sections.len() == if enabled { 1 } else { 2 }
-            )));
-        }
-        let pos = text_rect(&shapes, "字体许可").unwrap().center();
-        render(&mut app, click_at(pos));
-        let opened = render(&mut app, vec![]);
-        assert!(text_rect(&opened, "Copyright 2020 The JetBrains Mono").is_some());
+        let shapes = render(&mut app, vec![]);
+        assert!(text_rect(&shapes, "字号").is_some());
+        assert!(text_rect(&shapes, "编程连字").is_none());
+        assert!(text_rect(&shapes, "字体许可").is_none());
+        assert!(shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "=>"
+                && t.galley.job.sections.len() == 2
+        )));
     }
 
     #[test]

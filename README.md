@@ -42,7 +42,7 @@ cargo run --release --locked -p sun-app
 | 同时查看两个会话 | 打开两个终端标签，在顶栏选择左右或上下分屏。拖动分隔线调整比例，也可将标签移到独立窗口。 |
 | 经跳板机连接 | 在目标主机配置中选择一台已保存的跳板机。SSH 和 SFTP 均支持单跳 ProxyJump，分别校验跳板机和目标主机。 |
 | 转发端口 | 连接 SSH 后，在「端口转发」中创建本地、远程或动态 SOCKS5 转发。动态转发仅支持 TCP，转发规则随会话结束而停止。 |
-| 调整外观 | 在「设置 → 软件主题」选择现代黑、现代白、暮蓝玻璃或晨光玻璃。在「终端外观」单独调整字号、编程连字和终端配色。 |
+| 调整外观 | 在「设置 → 软件主题」选择现代黑、现代白、暮蓝玻璃或晨光玻璃。在「终端外观」单独调整字号和终端配色。 |
 
 SSH 终端意外掉线后，Sun Shell 会依次等待 2、5、10 秒重试，可随时取消。重连会在原标签页中建立新会话，不会重放之前的输入。首次连接失败、认证失败和主机密钥校验失败时不会自动重试。
 
@@ -118,4 +118,4 @@ Release 构建默认在 `target/release/` 下生成桌面程序 `sun-shell` 和 
 
 Sun Shell 提供 [GPL-3.0-only](LICENSE) 开源许可和单独的商业授权。如需在 GPLv3 条款之外使用或分发，请联系项目维护者洽谈商业授权。
 
-内置字体 Inter 和 JetBrains Mono 采用 [SIL Open Font License 1.1](crates/sun-app/assets/fonts/Inter-LICENSE.txt)。完整字体声明可在「设置 → 关于 Sun Shell」中查看。
+内置字体 Inter 采用 [SIL Open Font License 1.1](crates/sun-app/assets/fonts/Inter-LICENSE.txt)。完整字体声明可在「设置 → 关于 Sun Shell」中查看。

@@ -47,10 +47,11 @@ impl SunApp {
     }
 
     pub(super) fn desktop_windows(&mut self, ctx: &egui::Context) {
-        let colors = theme::palette(ctx);
         if !self.tabs.iter().any(|t| t.detached) {
             return;
         }
+        let terminal_theme_index = self.terminal_theme.min(TERM_THEMES.len() - 1);
+        let terminal_colors = TERM_THEMES[terminal_theme_index].ui_palette();
         // 主视口销毁会导致整个 eframe 退出，保留它以维持其他系统窗口。
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -93,12 +94,16 @@ impl SunApp {
                     child.send_viewport_cmd(ViewportCommand::Title("Sun Shell".into()));
                 }
                 if self.screen_lock.visible() {
-                    lock_screen::locked_window(ui, self.screen_lock.setting_up());
+                    // 独立终端被锁定时也使用软件主题，避免把终端调色板带到锁屏。
+                    let colors = self.software_palette();
+                    lock_screen::locked_window(ui, self.screen_lock.setting_up(), &colors);
                     return;
                 }
+                terminal_colors.apply(ui);
+                theme::terminal_background(ui, &TERM_THEMES[terminal_theme_index]);
                 self.mcp_pause_banner(ui);
                 egui::CentralPanel::no_frame()
-                    .frame(Frame::new().fill(colors.bg_window))
+                    .frame(Frame::new().fill(terminal_colors.bg_window))
                     .show(ui, |ui| {
                         action = self.terminal_pane(ui, i, child.input(|i| i.focused));
                     });

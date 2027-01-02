@@ -193,7 +193,7 @@ impl LockScreen {
             let save = ui
                 .horizontal_wrapped(|ui| {
                     let save = self.submit_button(ui, label, 120.);
-                    let (notice, color) = self.notice(colors);
+                    let (notice, color) = self.notice(&colors);
                     ui.label(theme::medium(notice, 12., color));
                     save
                 })
@@ -297,7 +297,8 @@ impl SunApp {
             {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
-            glass::background(ui, self.view);
+            let colors = theme::palette(ui.ctx());
+            glass::background(ui, self.view, &colors);
             self.screen_lock.panel(ui);
         });
         if !self.screen_lock.visible() {
@@ -336,7 +337,8 @@ impl LockScreen {
         } else {
             ("Sun Shell 已锁定", "后台任务继续运行，新的 AI 请求已暂停")
         };
-        glass::panel(ui, rect, title, subtitle);
+        let colors = theme::palette(ui.ctx());
+        glass::panel(ui, rect, title, subtitle, &colors);
         if broken {
             return;
         }
@@ -348,7 +350,7 @@ impl LockScreen {
                 self.fields(ui, false)
             })
             .inner;
-        let (notice, color) = self.notice(&theme::LOCK_SCREEN);
+        let (notice, color) = self.notice(&colors);
         ui.painter().text(
             Pos2::new(rect.center().x, inner.bottom() - 59.),
             Align2::CENTER_CENTER,
@@ -388,18 +390,18 @@ impl LockScreen {
     }
 }
 
-pub(super) fn locked_window(ui: &mut Ui, setup: bool) {
+pub(super) fn locked_window(ui: &mut Ui, setup: bool, colors: &theme::Palette) {
     // 独立终端也可以在主窗口开始绘制之后发起锁屏。
-    theme::LOCK_SCREEN.apply(ui);
+    colors.apply(ui);
     egui::CentralPanel::no_frame().show(ui, |ui| {
-        glass::background(ui, View::Terminal);
+        glass::background(ui, View::Terminal, colors);
         let card = Rect::from_center_size(ui.max_rect().center(), Vec2::new(308., 218.));
         let title = if setup {
             "正在设置锁屏密码"
         } else {
             "Sun Shell 已锁定"
         };
-        glass::panel(ui, card, title, "请在主窗口中继续");
+        glass::panel(ui, card, title, "请在主窗口中继续", colors);
         let button =
             Rect::from_center_size(card.center() + Vec2::new(0., 68.), Vec2::new(138., 36.));
         ui.scope_builder(egui::UiBuilder::new().max_rect(button), |ui| {
@@ -427,15 +429,15 @@ mod tests {
     }
 
     #[test]
-    fn lock_screen_stays_dark_and_restores_the_selected_light_theme() {
+    fn lock_screen_follows_the_selected_theme_and_restores_it() {
         let mut app = test_app();
         app.app_theme = AppTheme::ModernLight;
         render(&mut app, vec![]);
         assert!(!app.ctx.global_style().visuals.dark_mode);
         app.lock_app();
         render(&mut app, vec![]);
-        assert!(app.ctx.global_style().visuals.dark_mode);
-        assert_eq!(theme::palette(&app.ctx).accent, theme::LOCK_SCREEN.accent);
+        assert!(!app.ctx.global_style().visuals.dark_mode);
+        assert_eq!(theme::palette(&app.ctx), *app.app_theme.palette());
         render(&mut app, vec![press(Key::Escape)]);
         render(&mut app, vec![]);
         assert_eq!(app.app_theme, AppTheme::ModernLight);
@@ -444,6 +446,25 @@ mod tests {
             theme::palette(&app.ctx).bg_window,
             app.app_theme.palette().bg_window
         );
+    }
+
+    #[test]
+    fn lock_screen_uses_the_software_theme_on_the_terminal_page() {
+        let mut app = test_app();
+        app.attach_tab(
+            Profile::new("demo", "localhost", "u"),
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().1,
+        );
+        app.app_theme = AppTheme::ModernLight;
+        app.terminal_theme = 1;
+        app.view = View::Terminal;
+        render(&mut app, vec![]);
+        let expected = *app.app_theme.palette();
+        app.lock_app();
+        render(&mut app, vec![]);
+        assert_eq!(theme::palette(&app.ctx), expected);
+        assert!(!app.ctx.global_style().visuals.dark_mode);
     }
 
     #[test]

@@ -252,7 +252,7 @@ fn about_ui(ui: &mut Ui) {
     ui.add_space(16.);
     management::card(ui, |ui| {
         ui.label(theme::semibold("字体许可", 13., colors.text));
-        management::caption(ui, "Inter 与 JetBrains Mono");
+        management::caption(ui, "Inter");
         ui.collapsing("SIL Open Font License 1.1", |ui| {
             ui.add(egui::Label::new(theme::FONT_LICENSE).wrap());
         });
@@ -332,6 +332,9 @@ mod tests {
         let shapes = frame(&mut app, click_at(about.center()));
         assert_eq!(app.settings, Some(Page::About));
         assert!(text_rect(&shapes, "内置主题").is_none());
+        assert!(text_rect(&shapes, "字体许可").is_some());
+        assert!(text_rect(&shapes, "Inter").is_some());
+        assert!(text_rect(&shapes, "JetBrains Mono").is_none());
         let themes = text_rect(&shapes, Page::Themes.title()).unwrap();
         assert!(themes.right() < 176.);
         let shapes = frame(&mut app, click_at(themes.center()));
@@ -351,7 +354,6 @@ mod tests {
             app.open_settings(None);
             app.terminal_theme = 2;
             app.terminal_font_size = 16.;
-            app.terminal_ligatures = true;
             let frame = |app: &mut SunApp, events| render_at(app, size, events).shapes;
             let shapes = frame(&mut app, vec![]);
             let heading = text_rect(&shapes, "内置主题").unwrap();
@@ -383,7 +385,6 @@ mod tests {
                 assert_eq!(cards(&applied), positions);
                 assert_eq!(app.terminal_theme, 2);
                 assert_eq!(app.terminal_font_size, 16.);
-                assert!(app.terminal_ligatures);
             }
         }
     }

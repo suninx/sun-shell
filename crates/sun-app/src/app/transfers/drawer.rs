@@ -335,7 +335,7 @@ impl Queue {
         if active.is_some() || panel.progress.is_some() {
             let (title, color) = if let Some(j) = active {
                 let (action, name, _) = j.info();
-                let (state, color) = j.status(colors);
+                let (state, color) = j.status(&colors);
                 let verb = match &j.state {
                     State::Running(_, cancel, false) if !cancel.load(Ordering::Relaxed) => {
                         if panel.progress.as_ref().is_some_and(|p| p.verifying) {
@@ -575,7 +575,7 @@ impl Queue {
                     &dir,
                     colors.text_dim,
                 );
-                let (label, color) = j.status(colors);
+                let (label, color) = j.status(&colors);
                 p.circle_filled(Pos2::new(state + 3., y), 3., color);
                 cell(&p, span(r, state + 13., state + 76.), label, color);
                 let result = span(r, progress, speed_left - 16.);
